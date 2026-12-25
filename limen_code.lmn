@@ -9,6 +9,9 @@ use work
 fn main(root: Root) -> Result[(), IoError] {
     // letters whose width the app knows, so that it can place them
     ui.code_font(root.ui, [embed_bytes("assets/JetBrainsMonoNL-Regular.ttf"), embed_bytes("assets/JetBrainsMonoNL-Bold.ttf")])?
+    // Apple's blue. Without an accent of the program's own, limen 0.9 stops on a
+    // Mac when a toolbar's toggle is on
+    ui.palette(root.ui, [(ui.Accent, ui.Rgb(0, 122, 255), ui.Rgb(10, 132, 255))])?
     ui.soon(root.ui, "Limen Code")?
     // a program started from a terminal was given the folder it is in
     let here = match root.fs.full_path("x") {
