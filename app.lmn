@@ -367,6 +367,8 @@ pub fn view(a: App) -> ui.Node[Msg] {
             ], |i| In(i)),
             ui.Note(status(a, t)),
         ]),
+        // a window that starts with a drawing alone starts large
+        None if a.name == "" => ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i)),
         None => ui.Column(welcome(a)),
     }
     let searched = ui.Searched(a.query, match a.side {
@@ -392,17 +394,35 @@ pub fn view(a: App) -> ui.Node[Msg] {
 }
 
 fn welcome(a: App) -> List[ui.Node[Msg]] {
-    let mut out: List[ui.Node[Msg]] = []
-    if a.name == "" {
-        out.push(ui.Heading("Limen Code"))
-        out.push(ui.Label("Open a git repository to see what changed in it, or any other folder to read its files."))
-        out.push(ui.Row([ui.DefaultButton("Open Folder…", Pick)]))
-        out.push(ui.Note("The app can read the folder you pick and nothing else. It never writes to it, runs no other program and has no network."))
-    } else {
-        out.push(ui.Heading(a.name))
-        out.push(ui.Label(if !a.is_repo { "Pick a file at the left." } else if a.staged.len() + a.changed.len() == 0 { "Nothing has changed since the last commit." } else { "Pick a change at the left." }))
-    }
+    let mut out: List[ui.Node[Msg]] = [
+        ui.Heading(a.name),
+        ui.Label(if !a.is_repo { "Pick a file at the left." } else if a.staged.len() + a.changed.len() == 0 { "Nothing has changed since the last commit." } else { "Pick a change at the left." }),
+    ]
     if a.trouble != "" { out.push(ui.Note(a.trouble)) }
+    out
+}
+
+// Where the button of the start page is.
+fn button(a: App) -> (Float, Float, Float, Float) {
+    let (wide, tall) = (130.0, 30.0)
+    ((a.area.0 - wide) / 2.0, a.area.1 * 0.4 + 40.0, wide, tall)
+}
+
+fn start(a: App) -> List[ui.Shape] {
+    let (w, h) = a.area
+    let middle = w / 2.0
+    let top = h * 0.4
+    let (x, y, wide, tall) = button(a)
+    let line = |at: Float, text: Str, ink: ui.Ink| ui.Words(middle, at, text, 13.0, ui.Around, ink)
+    let mut out = [
+        ui.Box(0.0, 0.0, w, h, ui.Paper),
+        ui.Words(middle, top - 34.0, "Limen Code", 26.0, ui.Around, ui.Plain),
+        line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
+        ui.Box(x, y, wide, tall, ui.Accent),
+        line(y + tall / 2.0, "Open Folder…", ui.Rgb(255, 255, 255)),
+        line(y + tall + 34.0, "It only reads the folder you pick. It never writes, runs no other program and has no network.", ui.Faint),
+    ]
+    if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
     out
 }
 
@@ -862,6 +882,13 @@ fn hear(mut a: App, what: ui.Input) {
         a.area = (w, h)
         return
     }
+    if a.name == "" {
+        let (left, top, wide, tall) = button(a)
+        if let ui.Down(x, y, _, _) = what && x >= left && x < left + wide && y >= top && y < top + tall {
+            a.asks.push(AskFolder)
+        }
+        return
+    }
     if a.at >= a.tabs.len() { return }
     match what {
         ui.Wheel(dx, dy) => {
@@ -1045,7 +1072,11 @@ fn no_keys() -> ui.Held { ui.held(false, false, false) }
 
 test "a folder opens on what changed in it" {
     let mut empty = ui.start(first(), view, step)
-    assert(empty.click("Open Folder…"))
+    assert(empty.hear("Start", ui.Sized(800.0, 600.0)))
+    let (x, y, _, _) = button(empty.state)
+    assert(empty.hear("Start", ui.Down(x - 5.0, y + 5.0, 1, no_keys())))
+    assert_eq(empty.state.asks, [])
+    assert(empty.hear("Start", ui.Down(x + 5.0, y + 5.0, 1, no_keys())))
     assert_eq(empty.state.asks, [AskFolder])
     let mut t = began()
     assert(lists(t.state, "a.go"))
