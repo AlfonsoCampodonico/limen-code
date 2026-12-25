@@ -4,6 +4,10 @@ A desktop app for reading diffs, written in [Limen](https://github.com/AlfonsoCa
 It opens a git repository and shows what changed: what is staged, what is
 not, and every commit. macOS on Apple silicon comes first.
 
+![A commit side by side, with the words that changed marked](docs/side-by-side.png)
+
+![The same commit in one column, in the dark](docs/one-column-dark.png)
+
 - Side by side or in one column, with the words that changed marked in their
   lines and code coloured for about 40 kinds of file.
 - All of a commit's files in one scroll, with unchanged lines folded away. A
