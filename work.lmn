@@ -1,0 +1,160 @@
+// What the window asks for and must not wait for: reading the repository and
+// comparing files. It runs in a task of its own.
+use app
+use diff
+use doc
+use git
+use ui
+
+// What is open: a folder, and the repository in it if there is one.
+struct Desk {
+    fs: Fs,
+    repo: Option[git.Repo],
+    // what the window was last told
+    told: Option[git.Status],
+}
+
+// Answers the window until `asks` is closed. `here` is a folder to begin
+// with, for a program started in one. Between questions it looks at the
+// files again, so what the window shows is never old for long.
+pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
+    let mut on: Option[Desk] = None
+    if let Some((name, fs)) = here {
+        on = open(fs, name, inbox)
+    }
+    let mut pause = 1500ms
+    while true {
+        let ask = select {
+            a = asks.recv() => match a {
+                Some(a) => a,
+                None => { return },
+            },
+            clock.after(pause) => app.Ask.Look,
+        }
+        let start = clock.now_ms()
+        match ask {
+            AskFolder => match ui.open_folder(desk, "Open a folder", []) {
+                Ok(Some(f)) => {
+                    let name = f.path.slice((f.path.last_index_of("/") ?? -1) + 1, f.path.len())
+                    on = open(f.fs, name, inbox)
+                },
+                Ok(None) => {},
+                Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+            },
+            ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
+            _ => {
+                if let Some(d) = on {
+                    let mut d = d
+                    if let Err(e) = answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
+                    on = Some(d)
+                }
+            },
+        }
+        // a large repository is not looked at all the time
+        if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
+    }
+}
+
+fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
+    let fs = fs.read_only()
+    let mut trouble = ""
+    let repo = match git.open(fs) {
+        Ok(r) => r,
+        Err(e) => {
+            trouble = e
+            None
+        },
+    }
+    let mut d = Desk { fs: fs, repo: repo, told: None }
+    inbox.send(app.Msg.Opened(name, repo.is_some()))
+    if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
+    if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+    Some(d)
+}
+
+fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
+    let Some(r) = d.repo else {
+        match ask {
+            Look => if d.told.is_none() {
+                inbox.send(app.Msg.FoundFiles(git.files(d.fs)))
+                d.told = Some(git.Status { head: git.Head { branch: "", commit: "" }, staged: [], changed: [], files: [] })
+            },
+            Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path)])),
+            _ => {},
+        }
+        return Ok(())
+    }
+    // the repository goes back in the desk with what it has read since
+    let mut r = r
+    d.repo = None
+    let done = from(mut r, mut d.told, ask, inbox)
+    d.repo = Some(r)
+    done
+}
+
+fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
+    match ask {
+        Look => {
+            let s = r.status()?
+            if told != Some(s) {
+                // whatever went wrong before is over
+                inbox.send(app.Msg.Trouble(""))
+                inbox.send(app.Msg.Found(s))
+                told = Some(s)
+            }
+        },
+        Log(n) => {
+            let mut w = r.walk((r.head()?).commit)?
+            let some = r.more(mut w, n)
+            inbox.send(app.Msg.Logged(some, w.is_done()))
+        },
+        ListFiles(c) => inbox.send(app.Msg.Touched(c.id, r.changes(c)?)),
+        Load(of, changes) => inbox.send(app.Msg.Loaded(of, changes, sections(mut r, changes))),
+        Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(r.work, path)])),
+        _ => {},
+    }
+    Ok(())
+}
+
+fn read(fs: Fs, path: Str) -> doc.Section {
+    match fs.read(path) {
+        Ok(s) => doc.whole(path, s.to_bytes()),
+        Err(e) => doc.said(path, path, "", e.message()),
+    }
+}
+
+// So much of a commit is compared at once, in files and in bytes; the rest
+// can be opened by itself.
+fn enough() -> (Int, Int) { (500, 32 * 1024 * 1024) }
+
+pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section] {
+    let mut weight = 0
+    let mut both: List[Result[(Bytes, Bytes), Str]] = []
+    for (i, c) in changes.with_index() {
+        if i >= enough().0 || weight > enough().1 {
+            both.push(Err("Not compared here, there is too much: open the file by itself"))
+            continue
+        }
+        let old = r.content(c, false)
+        let new = r.content(c, true)
+        both.push(match (old, new) {
+            (Ok(a), Ok(b)) => {
+                weight = weight + a.len() + b.len()
+                Ok((a, b))
+            },
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        })
+    }
+    // a few files a task: most are small
+    group g {
+        for some in changes.zip(both).chunks(8) {
+            g.go(|| some.map(|p| {
+                let (c, texts) = p
+                match texts {
+                    Ok((a, b)) => doc.section(c.path, c.was, app.letter(c.how), a, b),
+                    Err(e) => doc.said(c.path, c.was, app.letter(c.how), e),
+                }
+            }))
+        }
+    }.flat_map(|x| x)
+}

@@ -1,0 +1,622 @@
+// What changed between two texts, by lines and then by words. Everything here
+// only computes: texts go in, and which lines went and came is what comes out.
+//
+// The search is Myers' O(ND) algorithm in linear space, as git's: from both
+// ends at once, split where they meet, each half on its own. Lines that are
+// on one side alone are changed whatever the search finds, so it never sees
+// them, and a search that gets too long settles for the best split so far.
+
+// Lines that stayed, `n` of them on both sides from `a` and `b`; or lines
+// `a` to `a + n` that `b` to `b + m` replaced, where one of the two may be 0.
+pub struct Run {
+    pub same: Bool,
+    pub a: Int,
+    pub b: Int,
+    pub n: Int,
+    pub m: Int,
+}
+
+// The lines of a text, without their breaks. The last may have none.
+pub struct Text {
+    pub lines: List[Str],
+    // the text ends without a line break
+    pub open: Bool,
+}
+
+pub fn text(s: Str) -> Text {
+    if s == "" {
+        return Text { lines: [], open: false }
+    }
+    let mut lines = s.split("\n")
+    let open = !s.ends_with("\n")
+    if !open {
+        let _ = lines.pop()
+    }
+    Text { lines: lines, open: open }
+}
+
+pub fn runs(a: Text, b: Text) -> List[Run] {
+    // each different line gets a number; a last line without a break is
+    // another line than the same words with one
+    let mut names: Map[Str, Int] = map()
+    let x = numbers(a, mut names)
+    let y = numbers(b, mut names)
+    let (gone, came) = changed(x, y, names.len())
+    slide(gather(gone, came), a.lines, b.lines, x, y)
+}
+
+fn numbers(t: Text, mut names: Map[Str, Int]) -> List[Int] {
+    let last = t.lines.len() - 1
+    let mut out: List[Int] = []
+    for (i, line) in t.lines.with_index() {
+        let name = if t.open && i == last { "{line}\n" } else { line }
+        out.push(match names.get(name) {
+            Some(n) => n,
+            None => {
+                let n = names.len()
+                names[name] = n
+                n
+            },
+        })
+    }
+    out
+}
+
+// Which items of `x` are gone and which of `y` are new. Items are numbers
+// below `names`.
+fn changed(x: List[Int], y: List[Int], names: Int) -> (List[Bool], List[Bool]) {
+    let mut gone = x.map(|_| false)
+    let mut came = y.map(|_| false)
+    // what starts and ends the same is out of the way first
+    let mut lo = 0
+    while lo < x.len() && lo < y.len() && x[lo] == y[lo] {
+        lo = lo + 1
+    }
+    let mut hx = x.len()
+    let mut hy = y.len()
+    while hx > lo && hy > lo && x[hx - 1] == y[hy - 1] {
+        hx = hx - 1
+        hy = hy - 1
+    }
+    let mut in_x = (0..<names).map(|_| false)
+    let mut in_y = in_x
+    for i in lo..<hx { in_x[x[i]] = true }
+    for i in lo..<hy { in_y[y[i]] = true }
+    // the items both sides have, and where they are
+    let mut s = Search { a: [], b: [], at_a: [], at_b: [], fore: [], back: [], gone: gone, came: came, off: 0, most: 0 }
+    for i in lo..<hx {
+        if in_y[x[i]] {
+            s.a.push(x[i])
+            s.at_a.push(i)
+        } else {
+            s.gone[i] = true
+        }
+    }
+    for i in lo..<hy {
+        if in_x[y[i]] {
+            s.b.push(y[i])
+            s.at_b.push(i)
+        } else {
+            s.came[i] = true
+        }
+    }
+    let ways = s.a.len() + s.b.len() + 3
+    s.fore = (0..<ways).map(|_| 0)
+    s.back = s.fore
+    s.off = s.b.len() + 1
+    s.most = ways.to_float().sqrt().to_int().max(256)
+    s.walk(0, s.a.len(), 0, s.b.len())
+    (s.gone, s.came)
+}
+
+struct Search {
+    a: List[Int],
+    b: List[Int],
+    at_a: List[Int],
+    at_b: List[Int],
+    // how far along `a` each diagonal got, from the start and from the end;
+    // diagonal `a - b` is at that plus `off`
+    fore: List[Int],
+    back: List[Int],
+    gone: List[Bool],
+    came: List[Bool],
+    off: Int,
+    // how many steps a search takes before it settles
+    most: Int,
+}
+
+fn walk(mut self: Search, a0: Int, a1: Int, b0: Int, b1: Int) {
+    let mut a0 = a0
+    let mut a1 = a1
+    let mut b0 = b0
+    let mut b1 = b1
+    while a0 < a1 && b0 < b1 && self.a[a0] == self.b[b0] {
+        a0 = a0 + 1
+        b0 = b0 + 1
+    }
+    while a0 < a1 && b0 < b1 && self.a[a1 - 1] == self.b[b1 - 1] {
+        a1 = a1 - 1
+        b1 = b1 - 1
+    }
+    if a0 == a1 {
+        for j in b0..<b1 { self.came[self.at_b[j]] = true }
+    } else if b0 == b1 {
+        for i in a0..<a1 { self.gone[self.at_a[i]] = true }
+    } else {
+        let (i, j) = self.split(a0, a1, b0, b1)
+        self.walk(a0, i, b0, j)
+        self.walk(i, a1, j, b1)
+    }
+}
+
+// A place on a shortest way through the box, or on a good one when that takes
+// too long to find.
+fn split(mut self: Search, a0: Int, a1: Int, b0: Int, b1: Int) -> (Int, Int) {
+    let off = self.off
+    let far = 0x3fff_ffff_ffff_ffff
+    let (least, last) = (a0 - b1, a1 - b0)
+    let (fmid, bmid) = (a0 - b0, a1 - b1)
+    let odd = (fmid - bmid) & 1 == 1
+    let mut fmin = fmid
+    let mut fmax = fmid
+    let mut bmin = bmid
+    let mut bmax = bmid
+    self.fore[fmid + off] = a0
+    self.back[bmid + off] = a1
+    let mut cost = 0
+    while true {
+        cost = cost + 1
+        if fmin > least {
+            fmin = fmin - 1
+            self.fore[fmin - 1 + off] = -1
+        } else {
+            fmin = fmin + 1
+        }
+        if fmax < last {
+            fmax = fmax + 1
+            self.fore[fmax + 1 + off] = -1
+        } else {
+            fmax = fmax - 1
+        }
+        let mut d = fmax
+        while d >= fmin {
+            let (under, over) = (self.fore[d - 1 + off], self.fore[d + 1 + off])
+            let mut i = if under >= over { under + 1 } else { over }
+            let mut j = i - d
+            while i < a1 && j < b1 && self.a[i] == self.b[j] {
+                i = i + 1
+                j = j + 1
+            }
+            self.fore[d + off] = i
+            if odd && bmin <= d && d <= bmax && self.back[d + off] <= i {
+                return (i, j)
+            }
+            d = d - 2
+        }
+        if bmin > least {
+            bmin = bmin - 1
+            self.back[bmin - 1 + off] = far
+        } else {
+            bmin = bmin + 1
+        }
+        if bmax < last {
+            bmax = bmax + 1
+            self.back[bmax + 1 + off] = far
+        } else {
+            bmax = bmax - 1
+        }
+        d = bmax
+        while d >= bmin {
+            let (under, over) = (self.back[d - 1 + off], self.back[d + 1 + off])
+            let mut i = if under < over { under } else { over - 1 }
+            let mut j = i - d
+            while i > a0 && j > b0 && self.a[i - 1] == self.b[j - 1] {
+                i = i - 1
+                j = j - 1
+            }
+            self.back[d + off] = i
+            if !odd && fmin <= d && d <= fmax && i <= self.fore[d + off] {
+                return (i, j)
+            }
+            d = d - 2
+        }
+        if cost >= self.most {
+            return self.settle((a0, a1, b0, b1), (fmin, fmax), (bmin, bmax))
+        }
+    }
+    (a0, b0)
+}
+
+// The furthest any diagonal got, from the start or from the end.
+fn settle(self: Search, area: (Int, Int, Int, Int), f: (Int, Int), b: (Int, Int)) -> (Int, Int) {
+    let (a0, a1, b0, b1) = area
+    let mut ahead = (-1, a0)
+    let mut d = f.1
+    while d >= f.0 {
+        let mut i = self.fore[d + self.off].min(a1)
+        if i - d > b1 { i = b1 + d }
+        if i >= a0 && i - d >= b0 && i + i - d > ahead.0 {
+            ahead = (i + i - d, i)
+        }
+        d = d - 2
+    }
+    let mut behind = (a1 + b1 + 1, a1)
+    d = b.1
+    while d >= b.0 {
+        let mut i = self.back[d + self.off].max(a0)
+        if i - d < b0 { i = b0 + d }
+        if i <= a1 && i - d <= b1 && i + i - d < behind.0 {
+            behind = (i + i - d, i)
+        }
+        d = d - 2
+    }
+    if a1 + b1 - behind.0 < ahead.0 - (a0 + b0) {
+        (ahead.1, ahead.0 - ahead.1)
+    } else {
+        (behind.1, behind.0 - behind.1)
+    }
+}
+
+fn gather(gone: List[Bool], came: List[Bool]) -> List[Run] {
+    let mut out: List[Run] = []
+    let mut i = 0
+    let mut j = 0
+    while i < gone.len() || j < came.len() {
+        let (a, b) = (i, j)
+        while i < gone.len() && j < came.len() && !gone[i] && !came[j] {
+            i = i + 1
+            j = j + 1
+        }
+        if i > a {
+            out.push(Run { same: true, a: a, b: b, n: i - a, m: i - a })
+        }
+        let (c, d) = (i, j)
+        while i < gone.len() && gone[i] { i = i + 1 }
+        while j < came.len() && came[j] { j = j + 1 }
+        if i > c || j > d {
+            out.push(Run { same: false, a: c, b: d, n: i - c, m: j - d })
+        }
+    }
+    out
+}
+
+// Lines that only came, or only went, can often stand a little higher or lower
+// and say the same change: `}` and the function after it, or the function and
+// its own `}`. They go where a reader would put them.
+fn slide(runs: List[Run], a: List[Str], b: List[Str], x: List[Int], y: List[Int]) -> List[Run] {
+    let mut out = runs
+    for k in 1..<runs.len() - 1 {
+        let r = out[k]
+        if r.same || r.n > 0 && r.m > 0 {
+            continue
+        }
+        let (lines, ids, from, n) = if r.n > 0 { (a, x, r.a, r.n) } else { (b, y, r.b, r.m) }
+        let mut up = 0
+        while up < out[k - 1].n - 1 && ids[from - up - 1] == ids[from + n - up - 1] { up = up + 1 }
+        let mut down = 0
+        while down < out[k + 1].n - 1 && ids[from + down] == ids[from + n + down] { down = down + 1 }
+        if up + down == 0 {
+            continue
+        }
+        let mut best = (0, 1000000)
+        let mut by = down
+        while by >= -up {
+            let how = awkward(lines, from + by, n)
+            if how < best.1 { best = (by, how) }
+            by = by - 1
+        }
+        by = best.0
+        out[k - 1].n = out[k - 1].n + by
+        out[k - 1].m = out[k - 1].n
+        out[k].a = r.a + by
+        out[k].b = r.b + by
+        let next = out[k + 1]
+        out[k + 1] = { next with a: next.a + by, b: next.b + by, n: next.n - by, m: next.n - by }
+    }
+    out
+}
+
+// How odd it looks for a change to start at line `at` and be `n` long.
+fn awkward(lines: List[Str], at: Int, n: Int) -> Int {
+    let first = lines[at]
+    let words = first.trim()
+    if words == "" {
+        return 10000
+    }
+    let mut much = indent(first) * 10
+    if words.starts_with("\}") || words.starts_with(")") || words.starts_with("]") || words == "end" || words == "fi" || words == "done" {
+        much = much + 8
+    }
+    // best with room above it, or as its own block
+    if at > 0 && lines[at - 1].trim() != "" { much = much + 4 }
+    if lines[at + n - 1].trim() != "" && at + n < lines.len() && lines[at + n].trim() != "" { much = much + 2 }
+    much
+}
+
+fn indent(line: Str) -> Int {
+    let mut n = 0
+    for i in 0..<line.len().min(200) {
+        match line.slice(i, i + 1) {
+            " " => { n = n + 1 },
+            "\t" => { n = n + 4 },
+            _ => { return n },
+        }
+    }
+    n
+}
+
+// ---------- within changed lines ----------
+
+// Parts of a line, each from one byte to another.
+pub type Parts = List[(Int, Int)]
+
+// The lines of a change side by side: which line replaced which. -1 stands
+// for none.
+pub struct Match {
+    pub a: Int,
+    pub b: Int,
+    // the parts that differ, when the two lines are one line changed
+    pub old: List[(Int, Int)],
+    pub new: List[(Int, Int)],
+}
+
+// Pairs the lines that went with those that came. Lines that are alike go
+// together, in order, and what is between two such pairs fills up from the top.
+pub fn pairs(a: List[Str], b: List[Str], r: Run) -> List[Match] {
+    let mut out: List[Match] = []
+    let mut i = 0
+    let mut j = 0
+    for (p, q) in alike(a, b, r) + [(r.n, r.m)] {
+        while i < p || j < q {
+            out.push(Match { a: if i < p { r.a + i } else { -1 }, b: if j < q { r.b + j } else { -1 }, old: [], new: [] })
+            if i < p { i = i + 1 }
+            if j < q { j = j + 1 }
+        }
+        if p < r.n {
+            let (old, new) = words(a[r.a + p], b[r.b + q])
+            out.push(Match { a: r.a + p, b: r.b + q, old: old, new: new })
+            i = p + 1
+            j = q + 1
+        }
+    }
+    out
+}
+
+// The best set of pairs of lines that are more alike than not, by their places
+// in the run, both going up.
+fn alike(a: List[Str], b: List[Str], r: Run) -> List[(Int, Int)] {
+    let (n, m) = (r.n, r.m)
+    if n == 0 || m == 0 {
+        return []
+    }
+    if n * m > 4096 {
+        // too many to try them all: each with the one beside it
+        return (0..<n.min(m)).filter(|i| likeness(tally(a[r.a + i]), tally(b[r.b + i])) >= 500).map(|i| (i, i))
+    }
+    let left = (0..<n).map(|i| tally(a[r.a + i]))
+    let right = (0..<m).map(|j| tally(b[r.b + j]))
+    // best[i][j]: what the lines from i and from j on can get
+    let wide = m + 1
+    let mut best = (0..<(n + 1) * wide).map(|_| 0)
+    let mut like = best
+    let mut i = n - 1
+    while i >= 0 {
+        let mut j = m - 1
+        while j >= 0 {
+            let s = likeness(left[i], right[j])
+            like[i * wide + j] = s
+            let skip = best[(i + 1) * wide + j].max(best[i * wide + j + 1])
+            best[i * wide + j] = if s >= 500 { skip.max(best[(i + 1) * wide + j + 1] + s) } else { skip }
+            j = j - 1
+        }
+        i = i - 1
+    }
+    let mut out: List[(Int, Int)] = []
+    let mut p = 0
+    let mut q = 0
+    while p < n && q < m {
+        let s = like[p * wide + q]
+        if s >= 500 && best[p * wide + q] == best[(p + 1) * wide + q + 1] + s {
+            out.push((p, q))
+            p = p + 1
+            q = q + 1
+        } else if best[(p + 1) * wide + q] >= best[p * wide + q + 1] {
+            p = p + 1
+        } else {
+            q = q + 1
+        }
+    }
+    out
+}
+
+// The words of a line, sorted, and how many bytes they are together.
+struct Tally {
+    words: List[Str],
+    size: Int,
+}
+
+fn tally(line: Str) -> Tally {
+    let words = tokens(line.slice(0, 400)).map(|t| line.slice(t.0, t.1)).filter(|w| w.trim() != "").sort()
+    Tally { words: words, size: words.sum_by(|w| w.len()) }
+}
+
+// How much of two lines is the same, of 1000.
+fn likeness(a: Tally, b: Tally) -> Int {
+    if a.size + b.size == 0 {
+        return 1000
+    }
+    let mut i = 0
+    let mut j = 0
+    let mut same = 0
+    while i < a.words.len() && j < b.words.len() {
+        if a.words[i] == b.words[j] {
+            same = same + a.words[i].len()
+            i = i + 1
+            j = j + 1
+        } else if a.words[i] < b.words[j] {
+            i = i + 1
+        } else {
+            j = j + 1
+        }
+    }
+    same * 2000 / (a.size + b.size)
+}
+
+// The parts of two lines that differ, by words.
+pub fn words(a: Str, b: Str) -> (List[(Int, Int)], List[(Int, Int)]) {
+    if a.len() > 4000 || b.len() > 4000 {
+        return ([], [])
+    }
+    let (left, right) = (tokens(a), tokens(b))
+    let mut names: Map[Str, Int] = map()
+    let x = name_all(a, left, mut names)
+    let y = name_all(b, right, mut names)
+    let (gone, came) = changed(x, y, names.len())
+    (joined(a, left, gone), joined(b, right, came))
+}
+
+fn name_all(line: Str, parts: List[(Int, Int)], mut names: Map[Str, Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    for (from, to) in parts {
+        let w = line.slice(from, to)
+        if !names.contains(w) {
+            names[w] = names.len()
+        }
+        out.push(names[w])
+    }
+    out
+}
+
+// Runs of letters and digits, runs of spaces, and every other sign alone.
+fn tokens(line: Str) -> List[(Int, Int)] {
+    let b = line.to_bytes()
+    let mut out: List[(Int, Int)] = []
+    let mut i = 0
+    while i < b.len() {
+        let from = i
+        let kind = sort_of(b[i])
+        i = i + 1
+        if kind > 0 {
+            while i < b.len() && sort_of(b[i]) == kind { i = i + 1 }
+        }
+        out.push((from, i))
+    }
+    out
+}
+
+fn sort_of(c: Int) -> Int {
+    if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128 {
+        1
+    } else if c == 32 || c == 9 {
+        2
+    } else {
+        0
+    }
+}
+
+// Parts that touch are one, and so are two with only a space between.
+fn joined(line: Str, parts: List[(Int, Int)], on: List[Bool]) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    for (i, (from, to)) in parts.with_index() {
+        if !on[i] {
+            continue
+        }
+        let n = out.len()
+        if n > 0 && line.slice(out[n - 1].1, from).trim() == "" {
+            out[n - 1] = (out[n - 1].0, to)
+        } else {
+            out.push((from, to))
+        }
+    }
+    out
+}
+
+// How many lines came and how many went.
+pub fn count(runs: List[Run]) -> (Int, Int) {
+    let changes = runs.filter(|r| !r.same)
+    (changes.sum_by(|r| r.m), changes.sum_by(|r| r.n))
+}
+
+// ---------- tests ----------
+
+// The second text, made again from the first and the runs; and the lines that
+// stayed are the same on both sides.
+fn holds(a: Str, b: Str) -> Bool {
+    let (x, y) = (text(a), text(b))
+    let mut i = 0
+    let mut j = 0
+    for r in runs(x, y) {
+        if r.a != i || r.b != j || r.n + r.m == 0 { return false }
+        if r.same {
+            for k in 0..<r.n {
+                if x.lines[r.a + k] != y.lines[r.b + k] { return false }
+            }
+            if r.n != r.m { return false }
+        }
+        i = i + r.n
+        j = j + r.m
+    }
+    i == x.lines.len() && j == y.lines.len()
+}
+
+fn said(a: Str, b: Str) -> Str {
+    let (x, y) = (text(a), text(b))
+    runs(x, y).map(|r| if r.same { "={r.n}" } else { "-{r.n}+{r.m}" }).join(" ")
+}
+
+test "runs" for (a, b, want) in [
+    ("", "", ""),
+    ("a\nb\n", "a\nb\n", "=2"),
+    ("", "a\n", "-0+1"),
+    ("a\n", "", "-1+0"),
+    ("a\nb\nc\n", "a\nx\nc\n", "=1 -1+1 =1"),
+    ("a\nb\nc\nd\n", "a\nc\nd\ne\n", "=1 -1+0 =2 -0+1"),
+    ("a\nb", "a\nb\n", "=1 -1+1"),
+    ("a\nb\nc\na\nb\nb\na\n", "c\nb\na\nb\na\nc\n", "-2+0 =1 -1+0 =1 -0+1 =2 -0+1"),
+] {
+    assert_eq(said(a, b), want)
+}
+
+test "a function that came is whole" {
+    let a = "fn a() \{\n    x\n\}\n\nfn c() \{\n    x\n\}\n"
+    let b = "fn a() \{\n    x\n\}\n\nfn b() \{\n    x\n\}\n\nfn c() \{\n    x\n\}\n"
+    let r = runs(text(a), text(b))
+    assert_eq(r[1], Run { same: false, a: 4, b: 4, n: 0, m: 4 })
+}
+
+test "any two texts" for all (a: List[Bool], b: List[Bool]) {
+    let say = |xs: List[Bool]| xs.map(|x| if x { "one\n" } else { "two\n" }).join("")
+    assert(holds(say(a), say(b)))
+}
+
+test "any two texts of a few lines" for all (a: List[UInt8], b: List[UInt8]) {
+    let say = |xs: List[UInt8]| xs.map(|x| "{x.to_int() % 7}\n").join("")
+    assert(holds(say(a), say(b)))
+}
+
+test "long texts with little in common" {
+    let mut a = ""
+    let mut b = ""
+    let mut seed = 7
+    for _ in 0..<20000 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        a = "{a}{seed / 65536 % 50}\n"
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        b = "{b}{seed / 65536 % 50}\n"
+    }
+    assert(holds(a, b))
+}
+
+test "words that changed" {
+    let (old, new) = words("let x = load(path)", "let y = load(path, 3)")
+    assert_eq(old, [(4, 5)])
+    assert_eq(new, [(4, 5), (17, 20)])
+}
+
+test "a changed line finds the one it was" {
+    let a = ["let total = a + b"]
+    let b = ["// the sum of both", "let total = a + b + c"]
+    let got = pairs(a, b, Run { same: false, a: 0, b: 0, n: 1, m: 2 })
+    assert_eq(got.map(|m| (m.a, m.b)), [(-1, 0), (0, 1)])
+    assert_eq(got[1].new, [(17, 21)])
+}

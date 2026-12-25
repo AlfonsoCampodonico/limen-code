@@ -1,0 +1,42 @@
+// Times the drawing of a commit, and prints what the window's canvas would show
+// for dev/svg.py to make an SVG of: to look at it without a window.
+//   build/shot --grant fs=REPO:ro -- COMMIT split|inline [WIDTH HEIGHT TOP] | dev/svg.py > shot.svg
+use app
+use git
+use ui
+use work
+
+fn main(root: Root) -> Result[(), Str] {
+    let args = root.args()
+    let Some(r) = git.open(root.fs)? else { return Err("no repository") }
+    let mut r = r
+    let ms = |t: Int[ns]| "{(root.clock.now_ns() - t).to_float() / 1000000.0}"
+    let c = r.commit(args[0])?
+    let start = root.clock.now_ns()
+    let changes = r.changes(c)?
+    let sections = work.sections(mut r, changes)
+    root.stderr.print("compare {ms(start)}")
+    let size = |i: Int, other: Int| (args.get(i) ?? "").parse_int() ?? other
+    let mut a = app.first()
+    app.step(mut a, app.Msg.Opened("demo", true))
+    app.step(mut a, app.Msg.In(ui.Sized(size(2, 1100).to_float(), size(3, 700).to_float())))
+    if args.get(1) != Some("split") { app.step(mut a, app.Msg.Split) }
+    app.step(mut a, app.Msg.Logged([c], true))
+    app.step(mut a, app.Msg.Show(app.Side.History))
+    app.step(mut a, app.Msg.Go(0))
+    let laid = root.clock.now_ns()
+    app.step(mut a, app.Msg.Loaded(app.Target.Made(c.id), changes, sections))
+    root.stderr.print("lay out {ms(laid)}")
+    let turned = root.clock.now_ns()
+    let steps = 200
+    for _ in 0..<steps {
+        app.step(mut a, app.Msg.In(ui.Wheel(0.0, 30.0)))
+        keep(app.view(a))
+    }
+    root.stderr.print("{steps} steps of the wheel {ms(turned)}")
+    app.step(mut a, app.Msg.In(ui.Pressed("Home", ui.held(false, false, false))))
+    app.step(mut a, app.Msg.In(ui.Wheel(0.0, size(4, 0).to_float())))
+    // dev/svg.py makes an SVG of it
+    root.stdout.print("{ui.picture(size(2, 1100).to_float(), size(3, 700).to_float(), app.board(a))}")
+    Ok(())
+}

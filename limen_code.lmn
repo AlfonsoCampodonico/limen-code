@@ -1,0 +1,36 @@
+// Limen Code: a desktop app for reading diffs.
+//
+//   limen run limen_code.lmn                       pick a folder in the window
+//   limen run limen_code.lmn --grant fs=REPO:ro    start with one
+use app
+use ui
+use work
+
+fn main(root: Root) -> Result[(), IoError] {
+    // letters whose width the app knows, so that it can place them
+    ui.code_font(root.ui, [embed_bytes("assets/JetBrainsMonoNL-Regular.ttf"), embed_bytes("assets/JetBrainsMonoNL-Bold.ttf")])?
+    ui.soon(root.ui, "Limen Code")?
+    // a program started from a terminal was given the folder it is in
+    let here = match root.fs.full_path("x") {
+        Ok(path) => Some((name_of(path.slice(0, path.len() - 2)), root.fs)),
+        Err(_) => None,
+    }
+    let asks: Chan[app.Ask] = channel(4096)
+    let inbox: Chan[app.Msg] = channel(0)
+    let closed: Chan[()] = channel(0)
+    let end: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g until closed.recv() {
+        g.go(|| work.run(root.ui, root.clock, here, asks, inbox))
+        end.set(ui.run(root.ui, "Limen Code", app.first(), inbox, app.view, |mut a: app.App, m: app.Msg| {
+            app.step(mut a, m)
+            for ask in a.asks { asks.send(ask) }
+            a.asks = []
+        }).map(|_| ()))
+        closed.close()
+    }
+    end.get()
+}
+
+fn name_of(path: Str) -> Str {
+    path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+}

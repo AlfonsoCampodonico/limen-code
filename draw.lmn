@@ -1,0 +1,282 @@
+// Draws the rows of a document. What is in sight is made of pictures of a few
+// rows each, kept from one frame to the next: scrolling only moves them.
+use diff
+use doc
+use paint
+use ui
+
+// Where everything is.
+pub struct Frame {
+    pub width: Float,
+    pub height: Float,
+    // the letters' size, and what comes of it: a row's height, a letter's width
+    pub size: Float,
+    pub tall: Float,
+    pub letter: Float,
+    pub split: Bool,
+    // a file and no changes: one number a line is enough
+    pub plain: Bool,
+    pub digits: Int,
+    // how many columns are out of sight at the left
+    pub left: Int,
+}
+
+pub fn frame(width: Float, height: Float, size: Float, split: Bool, plain: Bool, digits: Int, left: Int) -> Frame {
+    // JetBrains Mono's letters are 0.6 of its size wide
+    Frame { width: width, height: height, size: size, tall: (size * 1.6 + 0.5).to_int().to_float(), letter: size * 0.6, split: split, plain: plain, digits: digits, left: left }
+}
+
+// The strip at the right that shows where the changes are.
+pub fn strip() -> Float { 14.0 }
+
+fn body(self: Frame) -> Float { self.width - strip() }
+
+// The room for a line's number.
+fn gutter(self: Frame) -> Float { (self.digits + 2).to_float() * self.letter }
+
+// Where the new text's numbers stand, in one column.
+fn second(self: Frame) -> Float {
+    if self.plain { 0.0 } else { self.gutter() }
+}
+
+// Where a side's text starts and how wide it is. In one column both sides are
+// in the same place.
+pub fn pane(self: Frame, old: Bool) -> (Float, Float) {
+    let g = self.gutter()
+    if self.split {
+        let half = (self.body() / 2.0).to_int().to_float()
+        let x = if old { 0.0 } else { half + 1.0 }
+        (x + g + self.letter, half - g - self.letter * 1.5)
+    } else {
+        let x = self.second() + g + self.letter * 2.0
+        (x, self.body() - x - self.letter)
+    }
+}
+
+// Columns in sight.
+pub fn columns(self: Frame, old: Bool) -> Int {
+    (self.pane(old).1 / self.letter).to_int().max(1)
+}
+
+fn ink(p: paint.Paint) -> ui.Ink {
+    match p {
+        Word => ui.Purple,
+        Quoted => ui.Orange,
+        Number => ui.Pink,
+        Comment => ui.Grey,
+        Type => ui.Teal,
+        Call => ui.Blue,
+        Key => ui.Blue,
+    }
+}
+
+pub fn mark_ink(mark: Str) -> ui.Ink {
+    match mark {
+        "A" | "?" => ui.Green,
+        "D" => ui.Red,
+        "R" => ui.Blue,
+        "U" => ui.Purple,
+        _ => ui.Orange,
+    }
+}
+
+// How many rows a picture has.
+pub fn batch() -> Int { 32 }
+
+// The picture of rows `from` and on.
+pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int) -> ui.Picture {
+    let to = (from + batch()).min(l.rows.len())
+    let mut out: List[ui.Shape] = []
+    for r in from..<to {
+        row(f, sections, l, r, (r - from).to_float() * f.tall, mut out)
+    }
+    if f.split {
+        // the line between the sides, where there are sides
+        let half = (f.body() / 2.0).to_int().to_float()
+        for r in from..<to {
+            if let Same(..) | Changed(..) = l.rows[r] {
+                out.push(ui.Box(half, (r - from).to_float() * f.tall, 1.0, f.tall, ui.Sheer(ui.Grey, 0.3)))
+            }
+        }
+    }
+    ui.picture(f.body(), (to - from).to_float() * f.tall, out)
+}
+
+fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, mut out: List[ui.Shape]) {
+    let middle = y + f.tall / 2.0
+    match l.rows[r] {
+        Blank => {},
+        Head(i) => head(f, sections[i], y, mut out),
+        Say(i) => out.push(ui.Words(f.letter * 2.0, middle, sections[i].note, f.size, ui.Beside, ui.Faint)),
+        Gap(_, _, n) => {
+            out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Blue, 0.08)))
+            out.push(ui.Words(f.gutter(), middle, "⋯  {n} unchanged lines", f.size - 1.5, ui.Beside, ui.Faint))
+        },
+        Same(i, a, b) => {
+            let s = sections[i]
+            if f.split {
+                number(f, 0.0, middle, a, ui.Faint, mut out)
+                side(f, s, true, a, [], false, middle, mut out)
+                number(f, (f.body() / 2.0).to_int().to_float() + 1.0, middle, b, ui.Faint, mut out)
+            } else {
+                if !f.plain { number(f, 0.0, middle, a, ui.Faint, mut out) }
+                number(f, f.second(), middle, b, ui.Faint, mut out)
+            }
+            side(f, s, false, b, [], false, middle, mut out)
+        },
+        Changed(i, ..) => {
+            for old in [true, false] {
+                let ground = if old { ui.Red } else { ui.Green }
+                let half = (f.body() / 2.0).to_int().to_float()
+                let (x, wide) = if !f.split { (0.0, f.body()) } else if old { (0.0, half) } else { (half + 1.0, f.body() - half - 1.0) }
+                if let Some(line) = l.line(sections, r, old) {
+                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ground, 0.13)))
+                    // the numbers stand on a little more of it
+                    out.push(ui.Box(x, y, if f.split { f.gutter() } else { f.gutter() * 2.0 }, f.tall, ui.Sheer(ground, 0.13)))
+                    number(f, if f.split || old { x } else { f.gutter() }, middle, line.at, ground, mut out)
+                    if !f.split {
+                        out.push(ui.Coded(f.gutter() * 2.0 + f.letter, middle, if old { "-" } else { "+" }, f.size, false, false, ui.Around, ground))
+                    }
+                    let s = sections[i]
+                    let text = if old { s.old.lines[line.at] } else { s.new.lines[line.at] }
+                    let (at, _) = f.pane(old)
+                    for (from, to) in line.parts {
+                        let a = (doc.column(text, from) - f.left).max(0)
+                        let b = (doc.column(text, to) - f.left).min(f.columns(old) + 1)
+                        if b > a {
+                            out.push(ui.Box(at + a.to_float() * f.letter, y + 1.0, (b - a).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ground, 0.28)))
+                        }
+                    }
+                    side(f, s, old, line.at, line.parts, true, middle, mut out)
+                } else if f.split {
+                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ui.Grey, 0.09)))
+                }
+            }
+        },
+    }
+}
+
+fn number(f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: List[ui.Shape]) {
+    out.push(ui.Coded(x + f.gutter() - f.letter * 0.7, middle, "{line + 1}", f.size - 1.0, false, false, ui.Before, ink))
+}
+
+// A file's name over its lines, with how many came and went.
+pub fn head(f: Frame, s: doc.Section, y: Float, mut out: List[ui.Shape]) {
+    let middle = y + f.tall / 2.0
+    out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Grey, 0.18)))
+    let mut x = f.letter
+    if s.mark != "" {
+        out.push(ui.Coded(x, middle, s.mark, f.size, true, false, ui.Beside, mark_ink(s.mark)))
+        x = x + f.letter * 2.0
+    }
+    let name = if s.was != s.path { "{s.was} → {s.path}" } else { s.path }
+    let counts = f.letter * 14.0
+    out.push(ui.Within(x, y, f.body() - x - counts, f.tall, [ui.Coded(x, middle, name, f.size, true, false, ui.Beside, ui.Plain)]))
+    if s.came + s.gone > 0 {
+        let gone = "-{s.gone}"
+        out.push(ui.Coded(f.body() - f.letter, middle, gone, f.size, false, false, ui.Before, ui.Red))
+        out.push(ui.Coded(f.body() - f.letter * (gone.len() + 2).to_float(), middle, "+{s.came}", f.size, false, false, ui.Before, ui.Green))
+    }
+}
+
+// One side's text of a line.
+fn side(f: Frame, s: doc.Section, old: Bool, at: Int, parts: List[(Int, Int)], changed: Bool, middle: Float, mut out: List[ui.Shape]) {
+    let t = if old { s.old } else { s.new }
+    let spans = if old { s.old_ink[at] } else { s.new_ink[at] }
+    let (x, _) = f.pane(old)
+    let mut end = letters(f, t.lines[at], spans, x, middle, f.columns(old), changed, mut out)
+    if changed && t.open && at == t.lines.len() - 1 {
+        end = (end - f.left).max(0)
+        out.push(ui.Words(x + (end + 1).to_float() * f.letter, middle, "no line break at the end", f.size - 2.5, ui.Beside, ui.Faint))
+    }
+}
+
+// The part of a line that is in sight, in its colours. Gives how many columns
+// the line has, or as many as were looked at.
+fn letters(f: Frame, line: Str, spans: List[paint.Span], x: Float, middle: Float, columns: Int, signs: Bool, mut out: List[ui.Shape]) -> Int {
+    let b = line.to_bytes()
+    let last = f.left + columns + 1
+    let mut col = 0
+    let mut i = 0
+    let mut k = 0
+    while i < b.len() && col < last {
+        while k < spans.len() && spans[k].to <= i { k = k + 1 }
+        let inside = k < spans.len() && spans[k].from <= i
+        let stop = if inside { spans[k].to } else if k < spans.len() { spans[k].from } else { b.len() }
+        let colour = if inside { ink(spans[k].paint) } else { ui.Plain }
+        if b[i] == 32 {
+            i = i + 1
+            col = col + 1
+        } else if b[i] > 32 && b[i] < 127 {
+            // plain letters go together, each as wide as the next
+            let from = i
+            while i < stop && b[i] >= 32 && b[i] < 127 && i - from < 600 { i = i + 1 }
+            let end = col + i - from
+            if end > f.left {
+                let skip = (f.left - col).max(0)
+                let words = line.slice(from + skip, i.min(from + last - col))
+                out.push(ui.Coded(x + (col + skip - f.left).to_float() * f.letter, middle, words, f.size, false, false, ui.Beside, colour))
+            }
+            col = end
+        } else {
+            let (wide, n) = doc.step(b, i, col)
+            // what draws nothing by itself goes with the letter before it
+            let mut to = i + n
+            while to < b.len() && b[to] >= 128 {
+                let (more, m) = doc.step(b, to, col)
+                if more > 0 { break }
+                to = to + m
+            }
+            if col >= f.left {
+                let at = x + (col - f.left).to_float() * f.letter
+                if b[i] >= 128 {
+                    out.push(ui.Coded(at, middle, line.slice(i, to), f.size, false, false, ui.Beside, colour))
+                } else if b[i] != 9 && (signs || b[i] != 13) {
+                    // a line's old ending, or another sign that cannot be seen
+                    out.push(ui.Coded(at, middle, if b[i] == 13 { "␍" } else { "·" }, f.size, false, false, ui.Beside, ui.Faint))
+                }
+            }
+            i = to
+            col = col + wide
+        }
+    }
+    col
+}
+
+// The strip at the right: where the changes are in the whole document.
+pub fn overview(f: Frame, l: doc.Layout) -> ui.Picture {
+    let mut out: List[ui.Shape] = [ui.Box(0.0, 0.0, 1.0, f.height, ui.Sheer(ui.Grey, 0.3))]
+    let scale = f.scale(l)
+    // changes that would touch are one box: there can be many thousands
+    let mut last = -10.0
+    for b in l.blocks {
+        let y = b.from.to_float() * scale
+        let end = b.to.to_float() * scale
+        if end < last + 1.0 { continue }
+        let tall = if end - y > 2.0 { end - y } else { 2.0 }
+        if b.gone { out.push(ui.Box(3.0, y, 4.0, tall, ui.Sheer(ui.Red, 0.8))) }
+        if b.came { out.push(ui.Box(8.0, y, 4.0, tall, ui.Sheer(ui.Green, 0.8))) }
+        last = y + tall
+    }
+    ui.picture(strip(), f.height, out)
+}
+
+// Points in the strip for each row. A short document is not stretched.
+pub fn scale(self: Frame, l: doc.Layout) -> Float {
+    let all = l.rows.len().max(1).to_float()
+    let fit = self.height / all
+    if fit < self.tall { fit } else { self.tall }
+}
+
+test "a line is drawn in pieces, where it is in sight" {
+    let f = { frame(400.0, 300.0, 10.0, false, false, 3, 2) with letter: 10.0 }
+    let mut out: List[ui.Shape] = []
+    let spans = [paint.Span { from: 0, to: 3, paint: Word }]
+    let end = letters(f, "let\tx = é", spans, 0.0, 5.0, 40, false, mut out)
+    assert_eq(end, 9)
+    assert_eq(out, [
+        ui.Coded(0.0, 5.0, "t", 10.0, false, false, ui.Beside, ui.Purple),
+        ui.Coded(20.0, 5.0, "x = ", 10.0, false, false, ui.Beside, ui.Plain),
+        ui.Coded(60.0, 5.0, "é", 10.0, false, false, ui.Beside, ui.Plain),
+    ])
+}

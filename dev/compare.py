@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Hold what git.lmn and diff.lmn find against git itself.
+
+    limen build probe.lmn -o build/probe
+    python3 dev/compare.py REPO [COMMITS]
+
+Checks the branch, what is staged and changed, the files, and for each of the
+last COMMITS commits its author, title and files, with their added and
+removed lines against `git diff --minimal --numstat`. Files that moved are
+reported, not failed: git and this app guess those in their own ways.
+"""
+import os, subprocess, sys
+
+repo, n = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "50"
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def git(*a):
+    return subprocess.run(["git", "-c", "core.quotepath=off", "-C", repo, *a], capture_output=True, check=True).stdout.decode("utf8", "replace")
+
+
+def probe(*a):
+    r = subprocess.run([here + "/build/probe", "--grant", f"fs={repo}:ro", "--", *a], capture_output=True)
+    if r.returncode:
+        sys.exit("probe: " + r.stderr.decode() + r.stdout.decode()[-500:])
+    return r.stdout.decode("utf8", "replace").splitlines()
+
+
+bad = 0
+
+
+def same(what, got, want):
+    global bad
+    if got != want:
+        bad += 1
+        print("DIFFERENT", what)
+        if isinstance(got, set):
+            print("  only here:", sorted(got - want)[:8])
+            print("  only git: ", sorted(want - got)[:8])
+        else:
+            print("  here:", got, "\n  git: ", want)
+
+
+lines = probe("status")
+staged, changed = set(), set()
+for l in git("status", "--porcelain", "--no-renames", "-uall").splitlines():
+    x, y, path = l[0], l[1], l[3:].strip('"')
+    if path.endswith("/"):
+        continue  # a repository of its own: left out here
+    if x == "?":
+        changed.add("? " + path)
+    elif "U" in (x, y) or x + y in ("AA", "DD"):
+        changed.add("U " + path)
+    else:
+        if x != " ":
+            staged.add(x + " " + path)
+        if y != " ":
+            changed.add(y + " " + path)
+mine = set()
+for l in lines:
+    if l.startswith("staged "):
+        k, was, path = l[7:].split("\t")
+        mine |= {"D " + was, "A " + path} if k == "R" else {k + " " + path}
+same("staged", mine, staged)
+same("changed", {l[8:] for l in lines if l.startswith("changed ")}, changed)
+branch = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True).stdout.decode().strip()
+if subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode:
+    print("no commits yet")
+else:
+    same("head", lines[0], f"branch {branch} {git('rev-parse', 'HEAD').strip()}")
+    commits, now = {}, None
+    for l in probe("log", n, "--files"):
+        if l.startswith("commit "):
+            now = l[7:47]
+            commits[now] = (l[48:], [])
+        else:
+            commits[now][1].append(l)
+    want = git("log", "--format=%H %at %an: %s", "-n", n).splitlines()
+    same("the commits", set(commits), {w[:40] for w in want})
+    more = files = 0
+    for w in want:
+        if w[:40] not in commits:
+            continue
+        head, got = commits[w[:40]]
+        same(w[:40], head.split(": ")[0], w[41:].split(": ")[0])
+        parents = git("rev-list", "--parents", "-n1", w[:40]).split()[1:]
+        base = parents[0] if parents else git("hash-object", "-t", "tree", "/dev/null").strip()
+        theirs = {}
+        for l in git("diff", "--minimal", "--numstat", "--no-renames", base, w[:40]).splitlines():
+            a, d, path = l.split("\t")
+            theirs[path] = (a, d)
+        seen = set()
+        for l in got:
+            k, was, path, *c = l.split("\t")
+            if k == "R":
+                seen |= {was, path}
+                continue
+            files += 1
+            c = ("-", "-") if c == ["binary"] else tuple(c)
+            seen.add(path)
+            g = theirs.get(path)
+            if g and g != c and "-" not in g + c:
+                # both changes must lead from one text to the other
+                if int(c[0]) - int(c[1]) != int(g[0]) - int(g[1]):
+                    same(f"{w[:10]} {path}", c, g)
+                else:
+                    more += int(c[0]) - int(g[0])
+        same(w[:10] + " files", seen, set(theirs))
+    print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal")
+print("FAILED" if bad else "ok")
+sys.exit(bool(bad))

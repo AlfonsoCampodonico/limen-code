@@ -1,0 +1,62 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Limen
+        run: brew install AlfonsoCampodonico/limen/limen
+
+      - name: Test
+        run: |
+          failed=0
+          for f in *.lmn; do
+            echo "== $f"
+            limen check "$f" || failed=1
+            limen test "$f" || failed=1
+          done
+          exit $failed
+
+      - name: Compare with git
+        run: |
+          limen build probe.lmn -o build/probe
+          sh dev/hard_repo.sh "$RUNNER_TEMP/hard"
+          python3 dev/compare.py "$RUNNER_TEMP/hard"
+          sh dev/hard_repo.sh "$RUNNER_TEMP/sha256" sha256
+          python3 dev/compare.py "$RUNNER_TEMP/sha256"
+
+      - name: Build the app
+        run: sh dev/mac_app.sh
+
+      # Pictures of the real window, worked by limen-lang's own script
+      - uses: actions/checkout@v7
+        with:
+          repository: AlfonsoCampodonico/limen-lang
+          ref: v0.9.20
+          path: build/limen-lang
+      - name: Take pictures
+        continue-on-error: true
+        run: sh dev/pictures.sh build/limen-lang "$RUNNER_TEMP/hard"
+
+      - name: Pack the app
+        run: ditto -c -k --keepParent "build/Limen Code.app" build/limen-code.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limen-code
+          path: |
+            build/limen-code.zip
+            build/pictures/*.png
