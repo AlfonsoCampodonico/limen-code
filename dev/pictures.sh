@@ -8,6 +8,6 @@ mkdir -p build/pictures
 for look in light dark; do
   # the first change; one column; the last commit
   UI_LOOK=$look UI_BEHIND=1 UI_SHOT="$PWD/build/pictures/$look" sh "$drive" "$limen" limen_code.lmn \
-    "2500 s 1;3500 p;3700 b Side by side;4500 p;4700 b History;5200 s 0;6500 p;7500 q" --grant "fs=$repo:ro"
+    "2500 s 1;3500 p;3700 bSide by side;4500 p;4700 bHistory;5200 s 0;6500 p;7500 q" --grant "fs=$repo:ro"
 done
 ls build/pictures
