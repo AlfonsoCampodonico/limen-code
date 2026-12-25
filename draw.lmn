@@ -183,11 +183,13 @@ pub fn head(f: Frame, s: doc.Section, y: Float, mut out: List[ui.Shape]) {
 fn side(f: Frame, s: doc.Section, old: Bool, at: Int, parts: List[(Int, Int)], changed: Bool, middle: Float, mut out: List[ui.Shape]) {
     let t = if old { s.old } else { s.new }
     let spans = if old { s.old_ink[at] } else { s.new_ink[at] }
-    let (x, _) = f.pane(old)
+    let (x, wide) = f.pane(old)
     let mut end = letters(f, t.lines[at], spans, x, middle, f.columns(old), changed, mut out)
     if changed && t.open && at == t.lines.len() - 1 {
         end = (end - f.left).max(0)
-        out.push(ui.Words(x + (end + 1).to_float() * f.letter, middle, "no line break at the end", f.size - 2.5, ui.Beside, ui.Faint))
+        // no further than its side goes
+        let note = ui.Words(x + (end + 1).to_float() * f.letter, middle, "no line break at the end", f.size - 2.5, ui.Beside, ui.Faint)
+        out.push(ui.Within(x, middle - f.tall / 2.0, wide, f.tall, [note]))
     }
 }
 
@@ -279,4 +281,16 @@ test "a line is drawn in pieces, where it is in sight" {
         ui.Coded(20.0, 5.0, "x = ", 10.0, false, false, ui.Beside, ui.Plain),
         ui.Coded(60.0, 5.0, "é", 10.0, false, false, ui.Beside, ui.Plain),
     ])
+}
+
+test "what is said after a line stays on its side" {
+    let f = frame(400.0, 300.0, 10.0, true, false, 3, 0)
+    let s = doc.section("a", "a", "M", "a line that is long".to_bytes(), "b\n".to_bytes())
+    let mut out: List[ui.Shape] = []
+    side(f, s, true, 0, [], true, 8.0, mut out)
+    let (x, wide) = f.pane(true)
+    assert(out.any(|o| match o {
+        Within(at, _, room, _, [Words(..)]) => at == x && room == wide,
+        _ => false,
+    }))
 }
