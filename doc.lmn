@@ -1,0 +1,311 @@
+// What a tab shows: files with what changed in them, and the rows they make.
+// A row is a line of the window; all are the same height, so finding the ones
+// in sight takes no search however long the document is.
+use diff
+use paint
+
+pub struct Section {
+    pub path: Str,
+    // where the file was, when it moved
+    pub was: Str,
+    // "A", "M", "D", "R", "U" or "?", and "" for a file that is only shown
+    pub mark: Str,
+    pub old: diff.Text,
+    pub new: diff.Text,
+    pub old_ink: List[List[paint.Span]],
+    pub new_ink: List[List[paint.Span]],
+    pub runs: List[diff.Run],
+    // for each run that is a change, which lines go side by side
+    pub pairs: List[List[diff.Match]],
+    pub came: Int,
+    pub gone: Int,
+    // said in place of the lines, "" when they are there
+    pub note: Str,
+}
+
+fn longest() -> Int { 20 * 1024 * 1024 }
+
+// What changed in a file.
+pub fn section(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Section {
+    if is_binary(old) || is_binary(new) {
+        return said(path, was, mark, "Binary file, {size(old.len())} before and {size(new.len())} now")
+    }
+    if old.len() > longest() || new.len() > longest() {
+        return said(path, was, mark, "Too large to compare: {size(old.len())} before and {size(new.len())} now")
+    }
+    let a = diff.text(old.to_str())
+    let b = diff.text(new.to_str())
+    let runs = diff.runs(a, b)
+    let (came, gone) = diff.count(runs)
+    let note = if came + gone > 0 { "" } else if was != path { "Moved from {was}, with the same content" } else if new.is_empty() && old.is_empty() { "Empty file" } else { "Only the file's mode changed" }
+    Section {
+        path: path,
+        was: was,
+        mark: mark,
+        old_ink: paint.lines(was, a.lines),
+        new_ink: paint.lines(path, b.lines),
+        pairs: runs.map(|r| if r.same { [] } else { diff.pairs(a.lines, b.lines, r) }),
+        old: a,
+        new: b,
+        runs: runs,
+        came: came,
+        gone: gone,
+        note: note,
+    }
+}
+
+// A file as it is.
+pub fn whole(path: Str, data: Bytes) -> Section {
+    if is_binary(data) || data.len() > longest() {
+        return said(path, path, "", if is_binary(data) { "Binary file, {size(data.len())}" } else { "Too large to show: {size(data.len())}" })
+    }
+    let t = diff.text(data.to_str())
+    let n = t.lines.len()
+    let ink = paint.lines(path, t.lines)
+    Section {
+        path: path,
+        was: path,
+        mark: "",
+        old: t,
+        new: t,
+        old_ink: ink,
+        new_ink: ink,
+        runs: if n == 0 { [] } else { [diff.Run { same: true, a: 0, b: 0, n: n, m: n }] },
+        pairs: [[]],
+        came: 0,
+        gone: 0,
+        note: if n == 0 { "Empty file" } else { "" },
+    }
+}
+
+// A file with only words to say about it.
+pub fn said(path: Str, was: Str, mark: Str, note: Str) -> Section {
+    let none = diff.text("")
+    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note }
+}
+
+fn is_binary(b: Bytes) -> Bool {
+    b.slice(0, 8000).to_str().contains("\0")
+}
+
+pub fn size(n: Int) -> Str {
+    if n < 1024 {
+        "{n} bytes"
+    } else if n < 1024 * 1024 {
+        "{n.to_float() / 1024.0:.1} KB"
+    } else {
+        "{n.to_float() / 1048576.0:.1} MB"
+    }
+}
+
+// ---------- rows ----------
+
+pub enum Row {
+    // room between one file and the next
+    Blank,
+    // a file's name
+    Head(Int),
+    // words in place of lines
+    Say(Int),
+    // lines that did not change and are not shown: which section, which run,
+    // and how many
+    Gap(Int, Int, Int),
+    // a line that stayed: its section and its number on each side
+    Same(Int, Int, Int),
+    // a line that changed: its section and run, and which of the run's pairs.
+    // Then which sides of the pair the row shows
+    Changed(Int, Int, Int, Bool, Bool),
+}
+
+pub struct Layout {
+    pub rows: List[Row],
+    // the row of each section's name
+    pub heads: List[Int],
+    // the changes, each from one row to another, and whether something went
+    // in it and something came
+    pub blocks: List[Block],
+    // how many digits the longest line number has
+    pub digits: Int,
+}
+
+pub struct Block {
+    pub from: Int,
+    pub to: Int,
+    pub gone: Bool,
+    pub came: Bool,
+}
+
+// How a document is to be shown.
+pub struct Look {
+    // the old text and the new one side by side
+    pub split: Bool,
+    // with all that did not change
+    pub whole: Bool,
+    // gaps that were opened, by section and run
+    pub open: Map[(Int, Int), Bool],
+    // sections of which only the name shows
+    pub shut: Map[Int, Bool],
+}
+
+// Lines shown around a change.
+fn around() -> Int { 3 }
+
+pub fn layout(sections: List[Section], look: Look) -> Layout {
+    let mut out = Layout { rows: [], heads: [], blocks: [], digits: 3 }
+    for (i, s) in sections.with_index() {
+        out.digits = out.digits.max("{s.old.lines.len().max(s.new.lines.len())}".len())
+        // a file alone has its name in the window's title
+        if i > 0 { out.rows.push(Blank) }
+        out.heads.push(out.rows.len())
+        out.rows.push(Head(i))
+        if look.shut.contains(i) { continue }
+        if s.note != "" { out.rows.push(Say(i)) }
+        let last = s.runs.len() - 1
+        for (k, r) in s.runs.with_index() {
+            if r.same {
+                let top = if k == 0 { 0 } else { around() }
+                let end = if k == last { 0 } else { around() }
+                let hidden = r.n - top - end
+                let all = look.whole || s.mark == "" || hidden < 2 || look.open.contains((i, k))
+                for j in 0..<if all { r.n } else { top } { out.rows.push(Same(i, r.a + j, r.b + j)) }
+                if !all {
+                    out.rows.push(Gap(i, k, hidden))
+                    for j in r.n - end..<r.n { out.rows.push(Same(i, r.a + j, r.b + j)) }
+                }
+            } else {
+                let from = out.rows.len()
+                let pairs = s.pairs[k]
+                if look.split {
+                    for j in 0..<pairs.len() { out.rows.push(Changed(i, k, j, true, true)) }
+                } else {
+                    for (j, p) in pairs.with_index() {
+                        if p.a >= 0 { out.rows.push(Changed(i, k, j, true, false)) }
+                    }
+                    for (j, p) in pairs.with_index() {
+                        if p.b >= 0 { out.rows.push(Changed(i, k, j, false, true)) }
+                    }
+                }
+                out.blocks.push(Block { from: from, to: out.rows.len(), gone: r.n > 0, came: r.m > 0 })
+            }
+        }
+    }
+    out
+}
+
+// Which section a row is in.
+pub fn section_at(self: Layout, row: Int) -> Int {
+    self.heads.partition_point(|h| h <= row).max(1) - 1
+}
+
+// The line a row shows on a side, as its section, its number and what in it
+// changed; `None` where there is none.
+pub struct Line {
+    pub section: Int,
+    pub at: Int,
+    pub changed: Bool,
+    pub parts: List[(Int, Int)],
+}
+
+pub fn line(self: Layout, sections: List[Section], row: Int, old: Bool) -> Option[Line] {
+    match self.rows.get(row)? {
+        Same(i, a, b) => Some(Line { section: i, at: if old { a } else { b }, changed: false, parts: [] }),
+        Changed(i, k, j, has_old, has_new) => {
+            let p = sections[i].pairs[k][j]
+            let at = if old { p.a } else { p.b }
+            if at < 0 || !if old { has_old } else { has_new } { return None }
+            Some(Line { section: i, at: at, changed: true, parts: if old { p.old } else { p.new } })
+        },
+        _ => None,
+    }
+}
+
+// ---------- columns ----------
+
+// A tab goes to the next of these.
+fn tab() -> Int { 4 }
+
+// How many columns the character that starts at byte `i` takes, when it
+// starts at column `col`, and how many bytes it is.
+pub fn step(b: Bytes, i: Int, col: Int) -> (Int, Int) {
+    let c = b[i]
+    if c == 9 { return (tab() - col % tab(), 1) }
+    if c < 128 { return (1, 1) }
+    let n = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+    if n == 1 || i + n > b.len() { return (1, 1) }
+    let mut code = c & (0xff >> (n + 1))
+    for k in 1..<n {
+        if b[i + k] & 0xc0 != 0x80 { return (1, 1) }
+        code = code << 6 | b[i + k] & 0x3f
+    }
+    let wide = if code >= 0x300 && code < 0x370 || code == 0x200d || code >= 0xfe00 && code < 0xfe10 || code >= 0x200b && code < 0x2010 {
+        0
+    } else if code >= 0x1100 && code < 0x1160 || code >= 0x2e80 && code < 0xa4d0 || code >= 0xac00 && code < 0xd7a4 || code >= 0xf900 && code < 0xfb00 || code >= 0xfe30 && code < 0xfe70 || code >= 0xff00 && code < 0xff61 || code >= 0x1f300 && code < 0x1fb00 || code >= 0x20000 {
+        2
+    } else {
+        1
+    }
+    (wide, n)
+}
+
+// The column byte `at` of a line is in.
+pub fn column(s: Str, at: Int) -> Int {
+    let b = s.to_bytes()
+    let mut i = 0
+    let mut col = 0
+    while i < b.len() && i < at {
+        let (wide, n) = step(b, i, col)
+        i = i + n
+        col = col + wide
+    }
+    col
+}
+
+// The byte of a line that is nearest to a column.
+pub fn byte_at(s: Str, column: Int) -> Int {
+    let b = s.to_bytes()
+    let mut i = 0
+    let mut col = 0
+    while i < b.len() {
+        let (wide, n) = step(b, i, col)
+        if col + wide > column { return i }
+        i = i + n
+        col = col + wide
+    }
+    i
+}
+
+// ---------- tests ----------
+
+fn plain(split: Bool) -> Look {
+    Look { split: split, whole: false, open: map(), shut: map() }
+}
+
+fn some_lines(n: Int, but: Int) -> Bytes {
+    (0..<n).map(|i| if i == but { "changed\n" } else { "line {i}\n" }).join("").to_bytes()
+}
+
+test "a change with what is around it" {
+    let s = section("a.txt", "a.txt", "M", some_lines(20, -1), some_lines(20, 10))
+    let l = layout([s], plain(true))
+    assert_eq(l.rows.len(), 1 + 1 + 3 + 1 + 3 + 1)
+    assert_eq(l.rows[1], Gap(0, 0, 7))
+    assert_eq(l.blocks, [Block { from: 5, to: 6, gone: true, came: true }])
+    assert_eq(layout([s], plain(false)).rows.len(), l.rows.len() + 1)
+    let open = { plain(true) with open: map([((0, 0), true)]) }
+    assert_eq(layout([s], open).rows.len(), l.rows.len() + 6)
+    assert_eq(l.line([s], 5, false).map(|x| x.at), Some(10))
+    assert_eq(l.line([s], 1, false).map(|x| x.at), None)
+}
+
+test "files one after the other" {
+    let s = section("a.txt", "a.txt", "A", bytes([]), some_lines(2, -1))
+    let l = layout([s, s, said("x", "x", "M", "Binary")], plain(true))
+    assert_eq(l.heads, [0, 4, 8])
+    assert_eq([0, 3, 4, 7, 9].map(|r| l.section_at(r)), [0, 0, 1, 1, 2])
+    assert_eq(layout([s, s], { plain(true) with shut: map([(0, true)]) }).heads, [0, 2])
+}
+
+test "columns" for (s, at, want) in [("a\tb", 2, 4), ("é1", 2, 1), ("日本", 3, 2), ("abc", 9, 3)] {
+    assert_eq(column(s, at), want)
+    assert_eq(column(s, byte_at(s, want)), want)
+}

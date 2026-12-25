@@ -1,0 +1,153 @@
+// What `.gitignore` files say to leave out, as git reads them.
+
+pub struct Rules {
+    all: List[Rule],
+}
+
+struct Rule {
+    // the folder of the file it is in, "" or ending in "/"
+    under: Str,
+    sign: Str,
+    // `!`: what it names is not ignored after all
+    not: Bool,
+    // only folders
+    folder: Bool,
+    // it has a "/" in it, so it goes by the path and not the name
+    path: Bool,
+    // no signs that stand for others
+    plain: Bool,
+}
+
+pub fn none() -> Rules {
+    Rules { all: [Rule { under: "", sign: ".DS_Store", not: false, folder: false, path: false, plain: true }] }
+}
+
+// These rules and then those of a `.gitignore` in the folder `under`.
+pub fn with_file(self: Rules, under: Str, text: Str) -> Rules {
+    let mut all = self.all
+    for line in text.lines() {
+        let mut s = line
+        while s.ends_with(" ") && !s.ends_with("\\ ") { s = s.slice(0, s.len() - 1) }
+        if s == "" || s.starts_with("#") { continue }
+        let not = s.starts_with("!")
+        if not { s = s.slice(1, s.len()) }
+        let folder = s.ends_with("/")
+        if folder { s = s.slice(0, s.len() - 1) }
+        let path = s.contains("/")
+        if s.starts_with("/") { s = s.slice(1, s.len()) }
+        if s == "" { continue }
+        let plain = !["*", "?", "[", "\\"].any(|c| s.contains(c))
+        all.push(Rule { under: under, sign: s, not: not, folder: folder, path: path, plain: plain })
+    }
+    Rules { all: all }
+}
+
+// The last rule that names it decides.
+pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool {
+    let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    let mut i = self.all.len() - 1
+    while i >= 0 {
+        let r = self.all[i]
+        i = i - 1
+        if r.folder && !folder || !path.starts_with(r.under) { continue }
+        let what = if r.path { path.slice(r.under.len(), path.len()) } else { name }
+        if if r.plain { what == r.sign } else { fits(r.sign.to_bytes(), 0, what.to_bytes(), 0) } {
+            return !r.not
+        }
+    }
+    false
+}
+
+// `*` and `?` stay within a name, `**` does not.
+fn fits(sign: Bytes, at: Int, s: Bytes, from: Int) -> Bool {
+    let mut i = at
+    let mut j = from
+    while i < sign.len() {
+        let c = sign[i]
+        if c == 42 {
+            if i + 1 < sign.len() && sign[i + 1] == 42 {
+                let mut next = i + 2
+                // `**/` is any folders, or none
+                if next < sign.len() && sign[next] == 47 {
+                    next = next + 1
+                    if fits(sign, next, s, j) { return true }
+                    for k in j..<s.len() {
+                        if s[k] == 47 && fits(sign, next, s, k + 1) { return true }
+                    }
+                    return false
+                }
+                for k in j..<s.len() + 1 {
+                    if fits(sign, next, s, k) { return true }
+                }
+                return false
+            }
+            let mut k = j
+            while true {
+                if fits(sign, i + 1, s, k) { return true }
+                if k >= s.len() || s[k] == 47 { return false }
+                k = k + 1
+            }
+        }
+        if j >= s.len() { return false }
+        if c == 63 {
+            if s[j] == 47 { return false }
+        } else if c == 91 {
+            let (ok, end) = one_of(sign, i, s[j])
+            if !ok { return false }
+            i = end
+        } else {
+            if c == 92 && i + 1 < sign.len() { i = i + 1 }
+            if sign[i] != s[j] { return false }
+        }
+        i = i + 1
+        j = j + 1
+    }
+    j == s.len()
+}
+
+// Whether `[...]` has the byte, and where its `]` is.
+fn one_of(sign: Bytes, at: Int, c: Int) -> (Bool, Int) {
+    let mut i = at + 1
+    let not = i < sign.len() && (sign[i] == 33 || sign[i] == 94)
+    if not { i = i + 1 }
+    let first = i
+    let mut found = false
+    while i < sign.len() && (sign[i] != 93 || i == first) {
+        if i + 2 < sign.len() && sign[i + 1] == 45 && sign[i + 2] != 93 {
+            found = found || c >= sign[i] && c <= sign[i + 2]
+            i = i + 3
+        } else {
+            found = found || c == sign[i]
+            i = i + 1
+        }
+    }
+    (i < sign.len() && found != not && c != 47, i)
+}
+
+test "rules" for (text, path, folder, want) in [
+    ("*.o", "a/b.o", false, true),
+    ("*.o\n!keep.o", "a/keep.o", false, false),
+    ("build/", "a/build", true, true),
+    ("build/", "a/build", false, false),
+    ("/build", "a/build", true, false),
+    ("a/*.txt", "a/x.txt", false, true),
+    ("a/*.txt", "a/b/x.txt", false, false),
+    ("a/**/x", "a/x", false, true),
+    ("a/**/x", "a/b/c/x", false, true),
+    ("**/node_modules", "p/q/node_modules", true, true),
+    ("logs/**", "logs/a/b", false, true),
+    ("[a-c]?.md", "b1.md", false, true),
+    ("[!a-c].md", "b.md", false, false),
+    ("# no\n\\#yes", "#yes", false, true),
+    ("name", "a/b/name", false, true),
+] {
+    assert_eq(none().with_file("", text).ignores(path, folder), want)
+}
+
+test "a folder's own rules stay in it" {
+    let r = none().with_file("a/", "/x\n*.log")
+    assert(r.ignores("a/x", false))
+    assert(!r.ignores("x", false))
+    assert(r.ignores("a/b/c.log", false))
+    assert(!r.ignores("c.log", false))
+}

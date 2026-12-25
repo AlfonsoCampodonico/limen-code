@@ -1,0 +1,52 @@
+// Prints what git.lmn and diff.lmn find, for dev/compare.py to hold against
+// git itself:
+//   limen build probe.lmn -o build/probe
+//   build/probe --grant fs=REPO:ro -- status
+use diff
+use git
+
+fn letter(h: git.How) -> Str {
+    match h {
+        Added => "A",
+        Deleted => "D",
+        Modified => "M",
+        Renamed => "R",
+        Conflicted => "U",
+        Untracked => "?",
+    }
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    let args = root.args()
+    let Some(r) = git.open(root.fs)? else { return Err("no repository") }
+    let mut r = r
+    match args.get(0) ?? "" {
+        "status" => {
+            let s = r.status()?
+            out.print("branch {s.head.branch} {s.head.commit}")
+            for c in s.staged { out.print("staged {letter(c.how)}\t{c.was}\t{c.path}") }
+            for c in s.changed { out.print("changed {letter(c.how)} {c.path}") }
+            out.print("files {s.files.len()}")
+        },
+        "log" => {
+            let mut w = r.walk((r.head()?).commit)?
+            for c in r.more(mut w, (args.get(1) ?? "100").parse_int() ?? 100) {
+                out.print("commit {c.id} {c.time} {c.author}: {c.title}")
+                if args.contains("--files") {
+                    for f in r.changes(c)? {
+                        let (a, b) = (r.content(f, false)?, r.content(f, true)?)
+                        if git.is_binary(a) || git.is_binary(b) {
+                            out.print("{letter(f.how)}\t{f.was}\t{f.path}\tbinary")
+                        } else {
+                            let (came, gone) = diff.count(diff.runs(diff.text(a.to_str()), diff.text(b.to_str())))
+                            out.print("{letter(f.how)}\t{f.was}\t{f.path}\t{came}\t{gone}")
+                        }
+                    }
+                }
+            }
+        },
+        _ => { return Err("status or log") },
+    }
+    Ok(())
+}

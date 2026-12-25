@@ -1,0 +1,972 @@
+// Reads a git repository from its files: what `git status`, `git log` and
+// `git show` find, without running git. It takes an `Fs` and never writes.
+//
+// Not read: reftable refs, split indexes, and objects borrowed from another
+// repository (alternates). Filters are not run either,
+// so a file that git changes on its way in (autocrlf, LFS) shows as changed
+// once it has been touched.
+use compress
+use hash
+use ignore
+
+pub struct Repo {
+    // the folder that is looked at, and `.git` in it
+    pub work: Fs,
+    git: Fs,
+    // how many bytes an object's name has: 20 of SHA-1, or 32 of SHA-256
+    wide: Int,
+    packs: List[Pack],
+    // objects read lately, by name, and what they weigh
+    kept: Map[Str, Object],
+    weight: Int,
+}
+
+pub enum Kind {
+    Commit,
+    Tree,
+    Blob,
+    Tag,
+}
+
+pub struct Object {
+    pub kind: Kind,
+    pub data: Bytes,
+}
+
+struct Pack {
+    // its path without the ending
+    path: Str,
+    index: Bytes,
+    count: Int,
+    wide: Int,
+    // where its objects start, sorted, and then where they end
+    starts: List[Int],
+}
+
+// What git holds at most of one object here.
+fn most() -> Int {
+    256 * 1024 * 1024
+}
+
+// The repository in this folder, `None` when there is none.
+pub fn open(work: Fs) -> Result[Option[Repo], Str] {
+    if !work.exists(".git") {
+        return Ok(None)
+    }
+    let work = work.read_only()
+    let git = if work.is_dir(".git") { work.under(".git") } else {
+        let to = (work.read(".git").map_error(|e| e.message())?).trim()
+        return Err("this folder's git data is elsewhere ({to}): open the repository it belongs to")
+    }
+    let config = git.read("config") ?? ""
+    let plain = config.to_lower().replace(" ", "")
+    let wide = if plain.contains("objectformat=sha256") { 32 } else { 20 }
+    if plain.contains("refstorage=reftable") {
+        return Err("this repository keeps its branches in a reftable, which is not read yet")
+    }
+    let mut r = Repo { work: work, git: git, wide: wide, packs: [], kept: map(), weight: 0 }
+    r.find_packs()
+    Ok(Some(r))
+}
+
+// The packs there are: git makes new ones and drops old ones as it tidies up.
+fn find_packs(mut self: Repo) {
+    let mut packs: List[Pack] = []
+    for name in self.git.list("objects/pack") ?? [] {
+        if !name.ends_with(".idx") {
+            continue
+        }
+        let path = "objects/pack/{name.slice(0, name.len() - 4)}"
+        if let Some(p) = self.packs.find(|p| p.path == path) {
+            packs.push(p)
+        } else if let Ok(text) = self.git.read("{path}.idx") {
+            let index = text.to_bytes()
+            if index.len() >= 1032 + 2 * self.wide && index.u32_be(0).to_int() == 0xff744f63 && index.u32_be(4).to_int() == 2 {
+                packs.push(Pack { path: path, index: index, count: index.u32_be(8 + 255 * 4).to_int(), wide: self.wide, starts: [] })
+            }
+        }
+    }
+    self.packs = packs
+}
+
+// ---------- objects ----------
+
+pub fn read(mut self: Repo, id: Str) -> Result[Object, Str] {
+    if let Some(o) = self.kept.get(id) {
+        return Ok(o)
+    }
+    let found = match self.look(id)? {
+        Some(o) => Some(o),
+        None => {
+            // git may have packed it since
+            self.find_packs()
+            self.look(id)?
+        },
+    }
+    let Some(o) = found else { return Err("object {id} is not in this repository") }
+    self.keep(id, o)
+    Ok(o)
+}
+
+fn keep(mut self: Repo, id: Str, o: Object) {
+    let size = o.data.len() + 200
+    if size > 8 * 1024 * 1024 {
+        return
+    }
+    if self.weight + size > 96 * 1024 * 1024 {
+        self.kept = map()
+        self.weight = 0
+    }
+    if !self.kept.contains(id) { self.weight = self.weight + size }
+    self.kept[id] = o
+}
+
+fn look(mut self: Repo, id: Str) -> Result[Option[Object], Str] {
+    let Some(name) = unhex(id, self.wide) else { return Err("`{id}` is no object's name") }
+    for i in 0..<self.packs.len() {
+        if let Some(at) = self.packs[i].find(name) {
+            return self.unpack(i, at).map(|o| Some(o))
+        }
+    }
+    let path = "objects/{id.slice(0, 2)}/{id.slice(2, id.len())}"
+    let Ok(raw) = self.git.read(path) else { return Ok(None) }
+    let all = compress.unzlib(raw.to_bytes(), most()).map_error(|e| "object {id}: {e}")?
+    let mut end = 0
+    while end < all.len() && end < 40 && all[end] != 0 { end = end + 1 }
+    let head = all.slice(0, end).to_str()
+    let kind = match head.split(" ")[0] {
+        "commit" => Commit,
+        "tree" => Tree,
+        "blob" => Blob,
+        "tag" => Tag,
+        _ => { return Err("object {id} is of no known kind") },
+    }
+    Ok(Some(Object { kind: kind, data: all.slice(end + 1, all.len()) }))
+}
+
+// Where an object starts in the pack.
+fn find(self: Pack, name: Bytes) -> Option[Int] {
+    let b = self.index
+    let w = self.wide
+    let first = name[0]
+    let mut lo = if first == 0 { 0 } else { b.u32_be(8 + (first - 1) * 4).to_int() }
+    let mut hi = b.u32_be(8 + first * 4).to_int()
+    let names = 8 + 1024
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let here = b.slice(names + mid * w, names + mid * w + w)
+        if here == name {
+            return Some(self.start(mid))
+        }
+        if here < name { lo = mid + 1 } else { hi = mid }
+    }
+    None
+}
+
+fn start(self: Pack, i: Int) -> Int {
+    let near = 8 + 1024 + self.count * (self.wide + 4)
+    let at = self.index.u32_be(near + i * 4).to_int()
+    if at < 0x8000_0000 {
+        at
+    } else {
+        self.index.i64_be(near + self.count * 4 + (at - 0x8000_0000) * 8)
+    }
+}
+
+// The bytes from one object's start to the next one's.
+fn raw(mut self: Repo, pack: Int, at: Int) -> Result[Bytes, Str] {
+    let path = "{self.packs[pack].path}.pack"
+    if self.packs[pack].starts.is_empty() {
+        let size = (self.git.info(path).map_error(|e| e.message())?).size
+        let p = self.packs[pack]
+        self.packs[pack].starts = (0..<p.count).map(|i| p.start(i)).sort() + [size - p.wide]
+    }
+    let next = self.packs[pack].starts.partition_point(|s| s <= at)
+    let Some(end) = self.packs[pack].starts.get(next) else { return Err("{path}: cut short") }
+    self.git.read_at(path, at, end - at).map_error(|e| e.message())
+}
+
+// An object in a pack is there whole, or as what to change in another one.
+fn unpack(mut self: Repo, pack: Int, at: Int) -> Result[Object, Str] {
+    let mut changes: List[Bytes] = []
+    let mut from = at
+    let mut base: Option[Object] = None
+    while base.is_none() {
+        if let Some(o) = self.kept.get("{pack} {from}") && changes.len() > 0 {
+            base = Some(o)
+            break
+        }
+        let b = self.raw(pack, from)?
+        if b.len() < 3 { return Err("a pack ends too soon") }
+        let mut i = 1
+        let mut c = b[0]
+        let kind = c >> 4 & 7
+        let mut size = c & 15
+        let mut shift = 4
+        while c >= 128 && i < b.len() {
+            c = b[i]
+            size = size | (c & 127) << shift
+            shift = shift + 7
+            i = i + 1
+        }
+        if size > most() || size < 0 { return Err("an object of {size} bytes is too large to show") }
+        let mut next = -1
+        let mut named = ""
+        if kind == 6 {
+            c = b[i]
+            i = i + 1
+            let mut back = c & 127
+            while c >= 128 && i < b.len() {
+                c = b[i]
+                i = i + 1
+                back = (back + 1) << 7 | c & 127
+            }
+            next = from - back
+            if back <= 0 || next < 0 { return Err("a pack points outside itself") }
+        } else if kind == 7 {
+            named = hash.hex(b.slice(i, i + self.wide))
+            i = i + self.wide
+        }
+        let data = compress.unzlib(b.slice(i, b.len()), size)?
+        let whole = |k: Kind| Some(Object { kind: k, data: data })
+        match kind {
+            1 => { base = whole(Commit) },
+            2 => { base = whole(Tree) },
+            3 => { base = whole(Blob) },
+            4 => { base = whole(Tag) },
+            6 => {
+                changes.push(data)
+                from = next
+            },
+            7 => {
+                changes.push(data)
+                base = Some(self.read(named)?)
+            },
+            _ => { return Err("a pack holds an object of no known kind") },
+        }
+        if base.is_some() && kind != 7 && changes.len() > 0 {
+            self.keep("{pack} {from}", base ?? panic("there"))
+        }
+    }
+    let Some(o) = base else { return Err("an object without a base") }
+    let mut data = o.data
+    while let Some(change) = changes.pop() {
+        data = patched(data, change)?
+    }
+    Ok(Object { kind: o.kind, data: data })
+}
+
+// A delta: pieces to copy from the base, and pieces of its own.
+fn patched(base: Bytes, change: Bytes) -> Result[Bytes, Str] {
+    let bad = "a pack holds a change that does not fit"
+    let (from, after) = number(change, 0)
+    let (to, start) = number(change, after)
+    if from != base.len() || to > most() || to < 0 {
+        return Err(bad)
+    }
+    let mut out = bytes([])
+    out.reserve(to)
+    let mut i = start
+    let n = change.len()
+    while i < n {
+        let c = change[i]
+        i = i + 1
+        if c >= 128 {
+            let mut at = 0
+            let mut size = 0
+            for k in 0..<4 {
+                if c >> k & 1 == 1 {
+                    if i >= n { return Err(bad) }
+                    at = at | change[i] << (k * 8)
+                    i = i + 1
+                }
+            }
+            for k in 0..<3 {
+                if c >> (4 + k) & 1 == 1 {
+                    if i >= n { return Err(bad) }
+                    size = size | change[i] << (k * 8)
+                    i = i + 1
+                }
+            }
+            if size == 0 { size = 65536 }
+            if at + size > base.len() { return Err(bad) }
+            out.push_all(base.slice(at, at + size))
+        } else {
+            if c == 0 || i + c > n { return Err(bad) }
+            out.push_all(change.slice(i, i + c))
+            i = i + c
+        }
+    }
+    if out.len() != to { Err(bad) } else { Ok(out) }
+}
+
+// A number of seven bits a byte, the lowest first, and where it ends.
+fn number(b: Bytes, at: Int) -> (Int, Int) {
+    let mut n = 0
+    let mut shift = 0
+    let mut i = at
+    while i < b.len() && shift < 63 {
+        let c = b[i]
+        i = i + 1
+        n = n | (c & 127) << shift
+        shift = shift + 7
+        if c < 128 { break }
+    }
+    (n, i)
+}
+
+fn unhex(s: Str, wide: Int) -> Option[Bytes] {
+    if s.len() != wide * 2 {
+        return None
+    }
+    let b = s.to_bytes()
+    let mut out = bytes([])
+    for i in 0..<wide {
+        let (hi, lo) = (digit(b[i * 2]), digit(b[i * 2 + 1]))
+        if hi < 0 || lo < 0 { return None }
+        out.push(hi * 16 + lo)
+    }
+    Some(out)
+}
+
+fn digit(c: Int) -> Int {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
+}
+
+// ---------- branches ----------
+
+// Where the repository is: its branch, `""` when it is at a commit alone, and
+// that commit, `""` before the first one.
+pub struct Head {
+    pub branch: Str,
+    pub commit: Str,
+}
+
+pub fn head(self: Repo) -> Result[Head, Str] {
+    let text = (self.git.read("HEAD").map_error(|e| e.message())?).trim()
+    if !text.starts_with("ref: ") {
+        return Ok(Head { branch: "", commit: text })
+    }
+    let name = text.slice(5, text.len()).trim()
+    let short = if name.starts_with("refs/heads/") { name.slice(11, name.len()) } else { name }
+    Ok(Head { branch: short, commit: self.resolve(name) })
+}
+
+fn resolve(self: Repo, name: Str) -> Str {
+    if let Ok(text) = self.git.read(name) {
+        return text.trim()
+    }
+    for line in (self.git.read("packed-refs") ?? "").lines() {
+        if line.ends_with(" {name}") { return line.slice(0, self.wide * 2) }
+    }
+    ""
+}
+
+// ---------- commits ----------
+
+pub struct Commit {
+    pub id: Str,
+    pub tree: Str,
+    pub parents: List[Str],
+    pub author: Str,
+    // when it was made, in seconds since 1970, and the author's zone, in minutes
+    pub time: Int,
+    pub zone: Int,
+    pub title: Str,
+    pub message: Str,
+}
+
+pub fn commit(mut self: Repo, id: Str) -> Result[Commit, Str] {
+    let o = self.read(id)?
+    if o.kind != Kind.Commit {
+        return Err("{id} is not a commit")
+    }
+    let text = o.data.to_str()
+    let end = text.index_of("\n\n") ?? text.len()
+    let mut c = Commit { id: id, tree: "", parents: [], author: "", time: 0, zone: 0, title: "", message: text.slice(end + 2, text.len()).trim() }
+    for line in text.slice(0, end).split("\n") {
+        if line.starts_with("tree ") {
+            c.tree = line.slice(5, line.len())
+        } else if line.starts_with("parent ") {
+            c.parents.push(line.slice(7, line.len()))
+        } else if line.starts_with("author ") {
+            let who = line.slice(7, line.len())
+            let mail = who.last_index_of(" <") ?? who.len()
+            c.author = who.slice(0, mail)
+            let when = who.slice((who.last_index_of("> ") ?? who.len()) + 2, who.len()).split(" ")
+            c.time = (when.get(0) ?? "").parse_int() ?? 0
+            let zone = (when.get(1) ?? "").parse_int() ?? 0
+            c.zone = zone / 100 * 60 + zone % 100
+        }
+    }
+    c.title = c.message.split("\n")[0]
+    Ok(c)
+}
+
+// A walk through the commits before one, the newest first.
+pub struct Walk {
+    next: List[Commit],
+    seen: Map[Str, Bool],
+}
+
+pub fn walk(mut self: Repo, from: Str) -> Result[Walk, Str] {
+    if from == "" {
+        return Ok(Walk { next: [], seen: map() })
+    }
+    Ok(Walk { next: [self.commit(from)?], seen: map([(from, true)]) })
+}
+
+// Up to `n` more of them.
+pub fn more(mut self: Repo, mut w: Walk, n: Int) -> List[Commit] {
+    let mut out: List[Commit] = []
+    while out.len() < n && w.next.len() > 0 {
+        let mut at = 0
+        for i in 1..<w.next.len() {
+            if w.next[i].time > w.next[at].time { at = i }
+        }
+        let c = w.next[at]
+        let last = w.next.pop() ?? c
+        if at < w.next.len() { w.next[at] = last }
+        for p in c.parents {
+            if !w.seen.contains(p) {
+                w.seen[p] = true
+                // a shallow clone ends before the first commit
+                if let Ok(parent) = self.commit(p) { w.next.push(parent) }
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+pub fn is_done(self: Walk) -> Bool {
+    self.next.is_empty()
+}
+
+// ---------- trees ----------
+
+struct Entry {
+    mode: Int,
+    name: Str,
+    id: Str,
+}
+
+fn tree(mut self: Repo, id: Str) -> Result[List[Entry], Str] {
+    if id == "" {
+        return Ok([])
+    }
+    let o = self.read(id)?
+    if o.kind != Kind.Tree {
+        return Err("{id} is not a tree")
+    }
+    let b = o.data
+    let mut out: List[Entry] = []
+    let mut i = 0
+    while i < b.len() {
+        let mut mode = 0
+        while i < b.len() && b[i] != 32 {
+            mode = mode * 8 + (b[i] - 48)
+            i = i + 1
+        }
+        let from = i + 1
+        while i < b.len() && b[i] != 0 { i = i + 1 }
+        if i + 1 + self.wide > b.len() { return Err("tree {id} is cut short") }
+        out.push(Entry { mode: mode, name: b.slice(from, i).to_str(), id: hash.hex(b.slice(i + 1, i + 1 + self.wide)) })
+        i = i + 1 + self.wide
+    }
+    Ok(out)
+}
+
+// What a mode says an entry is: git writes 40000, 120000 and 160000 in base 8.
+fn is_tree(mode: Int) -> Bool { mode == 16384 }
+
+fn is_link(mode: Int) -> Bool { mode == 40960 }
+
+fn is_module(mode: Int) -> Bool { mode == 57344 }
+
+// ---------- changes ----------
+
+pub enum How {
+    Added,
+    Deleted,
+    Modified,
+    Renamed,
+    Conflicted,
+    Untracked,
+}
+
+// A file that changed.
+pub struct Change {
+    pub how: How,
+    pub path: Str,
+    // where it was, for one that moved
+    pub was: Str,
+    // what it held and holds, as objects, "" for nothing. The new side can be
+    // the file as it is on the disk instead
+    pub old: Str,
+    pub new: Str,
+    pub on_disk: Bool,
+    // changes when the file on the disk does
+    pub stamp: Int,
+    old_mode: Int,
+    new_mode: Int,
+}
+
+// What a commit changed from its first parent.
+pub fn changes(mut self: Repo, c: Commit) -> Result[List[Change], Str] {
+    let before = match c.parents.first() {
+        // a shallow clone does not have it
+        Some(p) => self.commit(p).map(|x| x.tree) ?? "",
+        None => "",
+    }
+    let mut out: List[Change] = []
+    self.between(before, c.tree, "", mut out)?
+    let found = self.moved(out)
+    Ok(found.sort_by(|x| x.path))
+}
+
+fn between(mut self: Repo, old: Str, new: Str, under: Str, mut out: List[Change]) -> Result[(), Str] {
+    if old == new {
+        return Ok(())
+    }
+    let was = self.tree(old)?
+    let mut by_name = map((self.tree(new)?).map(|e| (e.name, e)))
+    for o in was {
+        let n = by_name.get(o.name)
+        by_name.remove(o.name)
+        match n {
+            Some(n) if n.id == o.id && n.mode == o.mode => {},
+            Some(n) if is_tree(o.mode) == is_tree(n.mode) => {
+                if is_tree(o.mode) {
+                    self.between(o.id, n.id, "{under}{o.name}/", mut out)?
+                } else {
+                    out.push(change(Modified, "{under}{o.name}", (o.id, o.mode), (n.id, n.mode)))
+                }
+            },
+            _ => {
+                self.whole(o, under, false, mut out)?
+                if let Some(e) = n { self.whole(e, under, true, mut out)? }
+            },
+        }
+    }
+    for e in by_name.values() {
+        self.whole(e, under, true, mut out)?
+    }
+    Ok(())
+}
+
+// All of an entry came, or went.
+fn whole(mut self: Repo, e: Entry, under: Str, came: Bool, mut out: List[Change]) -> Result[(), Str] {
+    let path = "{under}{e.name}"
+    if is_tree(e.mode) {
+        let (old, new) = if came { ("", e.id) } else { (e.id, "") }
+        return self.between(old, new, "{path}/", mut out)
+    }
+    out.push(if came { change(Added, path, ("", 0), (e.id, e.mode)) } else { change(Deleted, path, (e.id, e.mode), ("", 0)) })
+    Ok(())
+}
+
+fn change(how: How, path: Str, old: (Str, Int), new: (Str, Int)) -> Change {
+    Change { how: how, path: path, was: path, old: old.0, new: new.0, on_disk: false, stamp: 0, old_mode: old.1, new_mode: new.1 }
+}
+
+// Files that went and came as they were, or nearly, have moved.
+fn moved(mut self: Repo, all: List[Change]) -> List[Change] {
+    let gone = all.filter(|c| c.how == Deleted && !is_module(c.old_mode))
+    let came = all.filter(|c| c.how == Added && !is_module(c.new_mode))
+    if gone.is_empty() || came.is_empty() {
+        return all
+    }
+    // the path a file came to, and the change it came from
+    let mut from: Map[Str, Change] = map()
+    let mut taken: Map[Str, Bool] = map()
+    let same = gone.group_by(|c| c.old)
+    for c in came {
+        let ways = (same.get(c.new) ?? []).filter(|g| !taken.contains(g.path))
+        if let Some(first) = ways.first() {
+            let g = ways.find(|g| base(g.path) == base(c.path)) ?? first
+            from[c.path] = g
+            taken[g.path] = true
+        }
+    }
+    let gone = gone.filter(|g| !taken.contains(g.path))
+    let came = came.filter(|c| !from.contains(c.path))
+    if gone.len() * came.len() <= 2500 {
+        let mut olds: List[Map[Str, Int]] = []
+        for g in gone { olds.push(self_lines(self.content(g, false) ?? bytes([]))) }
+        for c in came {
+            let new = self_lines(self.content(c, true) ?? bytes([]))
+            let mut best = (499, -1)
+            for (i, old) in olds.with_index() {
+                if taken.contains(gone[i].path) { continue }
+                let much = overlap(old, new) + if base(gone[i].path) == base(c.path) { 1 } else { 0 }
+                if much > best.0 { best = (much, i) }
+            }
+            if best.1 >= 0 {
+                from[c.path] = gone[best.1]
+                taken[gone[best.1].path] = true
+            }
+        }
+    }
+    let mut out: List[Change] = []
+    for c in all {
+        if c.how == Deleted && taken.contains(c.path) {
+            continue
+        }
+        out.push(match from.get(c.path) {
+            Some(g) if c.how == Added => { c with how: Renamed, was: g.path, old: g.old, old_mode: g.old_mode },
+            _ => c,
+        })
+    }
+    out
+}
+
+// How often each line is there, with how many bytes; nothing for what is no
+// text or too long to compare here.
+fn self_lines(b: Bytes) -> Map[Str, Int] {
+    if b.len() > 512 * 1024 || is_binary(b) { map() } else { b.to_str().split("\n").tally() }
+}
+
+// How much of two files is the same, of 1000.
+fn overlap(a: Map[Str, Int], b: Map[Str, Int]) -> Int {
+    let size = |m: Map[Str, Int]| m.entries().sum_by(|e| (e.0.len() + 1) * e.1)
+    let all = size(a) + size(b)
+    let same = a.entries().sum_by(|e| (e.0.len() + 1) * e.1.min(b.get(e.0) ?? 0))
+    if all < 4 { 0 } else { same * 2000 / all }
+}
+
+fn base(path: Str) -> Str {
+    path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+}
+
+// As git has it: a zero byte near the start.
+pub fn is_binary(b: Bytes) -> Bool {
+    b.slice(0, 8000).to_str().contains("\0")
+}
+
+// What a changed file held before, or holds now.
+pub fn content(mut self: Repo, c: Change, new: Bool) -> Result[Bytes, Str] {
+    let (id, mode) = if new { (c.new, c.new_mode) } else { (c.old, c.old_mode) }
+    if new && c.on_disk {
+        if c.how == Deleted { return Ok(bytes([])) }
+        if is_link(mode) { return self.work.read_link(c.path).map(|s| s.to_bytes()).map_error(|e| e.message()) }
+        return self.work.read(c.path).map(|s| s.to_bytes()).map_error(|e| e.message())
+    }
+    if id == "" {
+        return Ok(bytes([]))
+    }
+    if is_module(mode) {
+        return Ok("Subproject commit {id}\n".to_bytes())
+    }
+    self.read(id).map(|o| o.data)
+}
+
+// ---------- the index, and the files on the disk ----------
+
+// A file git knows of, as it was when git last looked.
+struct Known {
+    path: Str,
+    id: Str,
+    mode: Int,
+    size: Int,
+    modified: Int,
+    // 0, or which side of a conflict it is
+    stage: Int,
+    // told to leave it out of sight, or not to look at it
+    away: Bool,
+}
+
+struct Index {
+    files: List[Known],
+    // the trees git has already made of whole folders, by path
+    trees: Map[Str, Str],
+    // when it was written
+    written: Int,
+}
+
+pub struct Status {
+    pub head: Head,
+    pub staged: List[Change],
+    pub changed: List[Change],
+    // every file but the ignored ones
+    pub files: List[Str],
+}
+
+fn index(self: Repo) -> Result[Index, Str] {
+    let nothing = Index { files: [], trees: map(), written: 0 }
+    let Ok(info) = self.git.info("index") else { return Ok(nothing) }
+    let b = (self.git.read("index").map_error(|e| e.message())?).to_bytes()
+    if b.len() < 32 || b.slice(0, 4).to_str() != "DIRC" {
+        return Err("the index is not one that can be read")
+    }
+    let version = b.u32_be(4).to_int()
+    if version < 2 || version > 4 {
+        return Err("the index has version {version}, which is not read yet")
+    }
+    // where an entry's flags are, after its name
+    let mark = 40 + self.wide
+    let mut files: List[Known] = []
+    let mut i = 12
+    let mut last = ""
+    for _ in 0..<b.u32_be(8).to_int() {
+        let from = i
+        if i + mark + 3 > b.len() { return Err("the index is cut short") }
+        let flags = b.u16_be(i + mark).to_int()
+        let modified = b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000
+        let mode = b.u32_be(i + 24).to_int()
+        let size = b.u32_be(i + 36).to_int()
+        let id = hash.hex(b.slice(i + 40, i + mark))
+        i = i + mark + 2
+        let mut away = flags & 0x8000 != 0
+        if flags & 0x4000 != 0 {
+            away = away || b.u16_be(i).to_int() & 0x4000 != 0
+            i = i + 2
+        }
+        let mut path = ""
+        if version == 4 {
+            // what it shares with the path before it is left out
+            let mut c = b[i]
+            i = i + 1
+            let mut drop = c & 127
+            while c >= 128 && i < b.len() {
+                c = b[i]
+                i = i + 1
+                drop = (drop + 1) << 7 | c & 127
+            }
+            let end = zero(b, i)
+            path = last.slice(0, last.len() - drop) + b.slice(i, end).to_str()
+            i = end + 1
+        } else {
+            let end = if flags & 0xfff < 0xfff { i + (flags & 0xfff) } else { zero(b, i) }
+            path = b.slice(i, end).to_str()
+            i = from + (end - from + 8) / 8 * 8
+        }
+        last = path
+        // a whole folder, in a sparse checkout
+        if !is_tree(mode) {
+            files.push(Known { path: path, id: id, mode: mode, size: size, modified: modified, stage: flags >> 12 & 3, away: away })
+        }
+    }
+    let mut trees: Map[Str, Str] = map()
+    while i + 8 + self.wide <= b.len() {
+        let name = b.slice(i, i + 4).to_str()
+        let size = b.u32_be(i + 4).to_int()
+        i = i + 8
+        if name == "link" { return Err("this repository uses a split index, which is not read yet") }
+        if name == "TREE" {
+            let _ = tree_cache(b, i, i + size, self.wide, "", mut trees)
+        }
+        i = i + size
+    }
+    Ok(Index { files: files, trees: trees, written: info.modified_ms.value() })
+}
+
+fn zero(b: Bytes, at: Int) -> Int {
+    let mut i = at
+    while i < b.len() && b[i] != 0 { i = i + 1 }
+    i
+}
+
+// A folder's part of the TREE extension: its name, how many files are under it
+// (-1 when that is out of date), how many folders, and its tree's name. Gives
+// where the next one starts.
+fn tree_cache(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[Str, Str]) -> Int {
+    let name_end = zero(b, at)
+    let mut i = name_end + 1
+    while i < end && b[i] != 10 { i = i + 1 }
+    let counts = b.slice(name_end + 1, i).to_str().split(" ")
+    i = i + 1
+    let files = (counts.get(0) ?? "").parse_int() ?? -1
+    let path = "{under}{b.slice(at, name_end).to_str()}"
+    let here = if path == "" { "" } else { "{path}/" }
+    if files >= 0 {
+        out[here] = hash.hex(b.slice(i, i + wide))
+        i = i + wide
+    }
+    for _ in 0..<(counts.get(1) ?? "").parse_int() ?? 0 {
+        if i >= end { break }
+        i = tree_cache(b, i, end, wide, here, mut out)
+    }
+    i
+}
+
+// What is staged, what changed since, and what is new.
+pub fn status(mut self: Repo) -> Result[Status, Str] {
+    let head = self.head()?
+    let index = self.index()?
+    let mut staged = self.staged(head, index)?
+    let mut changed: List[Change] = []
+    let mut known: Map[Str, Bool] = map()
+    let mut torn: Map[Str, Bool] = map()
+    for f in index.files {
+        if f.stage > 0 && torn.contains(f.path) { continue }
+        known[f.path] = true
+        if f.stage > 0 {
+            torn[f.path] = true
+            // against our side of it
+            let ours = index.files.find(|k| k.path == f.path && k.stage == 2) ?? f
+            let stamp = self.work.info(f.path).map(|i| i.modified_ms.value()) ?? 0
+            changed.push({ change(Conflicted, f.path, (ours.id, ours.mode), ("", ours.mode)) with on_disk: true, stamp: stamp })
+        } else if !f.away && !is_module(f.mode) {
+            if let Some(c) = self.touched(f, index.written) { changed.push(c) }
+        }
+    }
+    staged = staged.filter(|c| !torn.contains(c.path))
+    let fresh = self.untracked(known)
+    for path in fresh {
+        let stamp = self.work.info(path).map(|i| i.modified_ms.value()) ?? 0
+        changed.push({ change(Untracked, path, ("", 0), ("", 33188)) with on_disk: true, stamp: stamp })
+    }
+    Ok(Status {
+        head: head,
+        staged: staged.sort_by(|c| c.path),
+        changed: changed.sort_by(|c| c.path),
+        files: (known.keys() + fresh).sort(),
+    })
+}
+
+fn staged(mut self: Repo, head: Head, index: Index) -> Result[List[Change], Str] {
+    let root = if head.commit == "" { "" } else { (self.commit(head.commit)?).tree }
+    if root != "" && index.trees.get("") == Some(root) {
+        return Ok([])
+    }
+    // the files of the last commit, but for the folders git has said are as
+    // they were
+    let mut last: Map[Str, Entry] = map()
+    let mut same: Map[Str, Bool] = map()
+    self.gather(root, "", index.trees, mut last, mut same)?
+    let mut out: List[Change] = []
+    for f in index.files {
+        if f.stage > 1 || is_under(f.path, mut same) { continue }
+        match last.get(f.path) {
+            Some(e) => {
+                if e.id != f.id || e.mode != f.mode { out.push(change(Modified, f.path, (e.id, e.mode), (f.id, f.mode))) }
+                last.remove(f.path)
+            },
+            None => out.push(change(Added, f.path, ("", 0), (f.id, f.mode))),
+        }
+    }
+    for (path, e) in last.entries() {
+        out.push(change(Deleted, path, (e.id, e.mode), ("", 0)))
+    }
+    Ok(self.moved(out))
+}
+
+fn gather(mut self: Repo, id: Str, under: Str, trees: Map[Str, Str], mut files: Map[Str, Entry], mut same: Map[Str, Bool]) -> Result[(), Str] {
+    let as_is = id != "" && trees.get(under) == Some(id)
+    same[under] = as_is
+    if as_is {
+        return Ok(())
+    }
+    for e in self.tree(id)? {
+        if is_tree(e.mode) {
+            self.gather(e.id, "{under}{e.name}/", trees, mut files, mut same)?
+        } else {
+            files["{under}{e.name}"] = e
+        }
+    }
+    Ok(())
+}
+
+// Whether a path is in one of the folders that are the same.
+fn is_under(path: Str, mut same: Map[Str, Bool]) -> Bool {
+    let Some(end) = path.last_index_of("/") else { return false }
+    let folder = path.slice(0, end + 1)
+    if let Some(known) = same.get(folder) {
+        if known { return true }
+    }
+    let up = is_under(path.slice(0, end), mut same)
+    same[folder] = up
+    up
+}
+
+// A known file that is not as git last saw it.
+fn touched(self: Repo, f: Known, written: Int) -> Option[Change] {
+    let there = { change(Modified, f.path, (f.id, f.mode), ("", f.mode)) with on_disk: true }
+    if is_link(f.mode) {
+        return match self.work.read_link(f.path) {
+            Ok(to) if name_of(to.to_bytes(), self.wide) == f.id => None,
+            Ok(to) => Some({ there with stamp: to.len() }),
+            Err(_) => Some({ there with how: Deleted, new_mode: 0 }),
+        }
+    }
+    let Ok(info) = self.work.info(f.path) else { return Some({ there with how: Deleted, new_mode: 0 }) }
+    if !info.is_file {
+        return Some({ there with how: Deleted, new_mode: 0 })
+    }
+    let when = info.modified_ms.value()
+    // one changed in the moment the index was written can look as it was
+    if when == f.modified && info.size == f.size && when < written {
+        return None
+    }
+    if let Ok(text) = self.work.read(f.path) && name_of(text.to_bytes(), self.wide) == f.id {
+        return None
+    }
+    Some({ there with stamp: when })
+}
+
+// The name git would give a file with this in it.
+fn name_of(b: Bytes, wide: Int) -> Str {
+    let mut all = "blob {b.len()}\0".to_bytes()
+    all.push_all(b)
+    if wide == 32 { hash.sha256_hex(all) } else { hash.sha1_hex(all) }
+}
+
+// Files git does not know of and was not told to ignore.
+fn untracked(self: Repo, known: Map[Str, Bool]) -> List[Str] {
+    let rules = ignore.none().with_file("", self.git.read("info/exclude") ?? "")
+    let mut out: List[Str] = []
+    look_in(self.work, "", rules, known, mut out)
+    out
+}
+
+// So many new files are enough to show.
+fn enough() -> Int { 5000 }
+
+fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str]) {
+    let names = work.list(under) ?? []
+    let mut rules = rules
+    if names.contains(".gitignore") {
+        rules = rules.with_file(under, work.read("{under}.gitignore") ?? "")
+    }
+    for name in names {
+        let path = "{under}{name}"
+        if name == ".git" || known.contains(path) { continue }
+        if out.len() >= enough() { return }
+        // a link is a file, whatever it leads to
+        let folder = work.is_dir(path) && work.read_link(path).is_err()
+        if rules.ignores(path, folder) { continue }
+        if !folder {
+            out.push(path)
+        } else if !work.exists("{path}/.git") {
+            look_in(work, "{path}/", rules, known, mut out)
+        }
+    }
+}
+
+// Every file of a folder that is no repository, but for the ignored ones.
+pub fn files(work: Fs) -> List[Str] {
+    let mut out: List[Str] = []
+    look_in(work.read_only(), "", ignore.none(), map(), mut out)
+    out
+}
+
+// ---------- tests ----------
+
+test "a delta copies and adds" {
+    // 11 bytes to 9: copy 5 from 6, then " you"
+    let change = bytes([11, 9, 0x91, 6, 5, 4, 32, 121, 111, 117])
+    assert_eq(patched("hello world".to_bytes(), change).map(|b| b.to_str()), Ok("world you"))
+    assert(patched("hello".to_bytes(), change).is_err())
+}
+
+test "a file's name" {
+    assert_eq(name_of("hello\n".to_bytes(), 20), "ce013625030ba8dba906f756967f9e9ca394464a")
+}
+
+// For the tests of what uses these.
+pub fn made_up(how: How, path: Str) -> Change { change(how, path, ("", 0), ("", 0)) }
+
+pub fn nothing() -> Status {
+    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [] }
+}

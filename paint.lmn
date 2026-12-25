@@ -1,0 +1,350 @@
+// Which words of a source file get which colour. It goes line by line and
+// knows a language by a small table: enough to read by, not a parser.
+
+pub enum Paint {
+    // words the language keeps for itself
+    Word,
+    Quoted,
+    Number,
+    Comment,
+    // a type, or another name that starts large
+    Type,
+    // what is called
+    Call,
+    // what a value is given to: a key, a tag's attribute
+    Key,
+}
+
+// Part of a line, from one byte to another.
+pub struct Span {
+    pub from: Int,
+    pub to: Int,
+    pub paint: Paint,
+}
+
+enum Shape {
+    Code,
+    // `key: value` or `key = value` a line
+    Keys(Str),
+    Json,
+    Markup,
+    Markdown,
+}
+
+struct Lang {
+    shape: Shape,
+    // what starts a comment that ends with the line
+    notes: List[Str],
+    // what can go on over lines: its start, its end, and its colour
+    long: List[(Str, Str, Paint)],
+    // the signs a text within a line stands between
+    quotes: Str,
+    words: Map[Str, Bool],
+    // names that start large are types
+    large: Bool,
+}
+
+fn lang(shape: Shape, notes: List[Str], long: List[(Str, Str, Paint)], quotes: Str, words: Str, large: Bool = true) -> Lang {
+    Lang { shape: shape, notes: notes, long: long, quotes: quotes, words: map(words.split(" ").map(|w| (w, true))), large: large }
+}
+
+fn like_c(quotes: Str, words: Str) -> Lang {
+    lang(Code, ["//"], [("/*", "*/", Comment)], quotes, words)
+}
+
+fn known(path: Str) -> Option[Lang] {
+    let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    let low = name.to_lower()
+    let ending = match low.last_index_of(".") {
+        Some(i) => low.slice(i + 1, low.len()),
+        None => "",
+    }
+    let c = "auto break case char const continue default do double else enum extern float for goto if inline int long register return short signed sizeof static struct switch typedef union unsigned void volatile while bool true false NULL"
+    let js = "abstract as async await boolean break case catch class const continue debugger default delete do else enum export extends false finally for from function get if implements import in instanceof interface keyof let new null number of private protected public readonly return set static string super switch this throw true try type typeof undefined var void while with yield"
+    let tick = [("/*", "*/", Comment), ("`", "`", Quoted)]
+    let shell = lang(Code, ["#"], [], "\"'", "if then else elif fi for while until do done case esac in function return local export readonly set unset exit break continue shift source echo cd true false", false)
+    Some(match ending {
+        "lmn" => { like_c("\"", "fn let mut if else match for in while return struct enum true false group break continue pub use interface dyn select defer errdefer yield type test bench foreign with requires ensures self unit bits as") with long: [("\"\"\"", "\"\"\"", Quoted), ("`", "`", Quoted)] },
+        "go" => { like_c("\"'", "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var nil true false string int int32 int64 uint bool byte rune error any") with long: tick },
+        "rs" => like_c("\"", "as async await break const continue crate dyn else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while bool str u8 u16 u32 u64 usize i8 i16 i32 i64 isize f32 f64"),
+        "c" | "h" | "m" | "mm" => like_c("\"'", "{c} id self nil YES NO #include #define #if #ifdef #ifndef #else #endif #import @interface @implementation @end @property @class @protocol"),
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" | "metal" => like_c("\"'", "{c} class namespace template typename public private protected virtual override final new delete this throw try catch using nullptr constexpr noexcept operator friend mutable explicit #include #define #if #ifdef #ifndef #else #endif"),
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" => { like_c("\"'", js) with long: tick },
+        "java" | "kt" | "kts" | "scala" | "groovy" | "gradle" | "cs" => like_c("\"'", "abstract as assert boolean break byte case catch char class const continue data def default do double else enum extends false final finally float for fun get if implements import in instanceof int interface internal is long namespace new null object open out override package private protected public record return sealed set short static string super suspend switch synchronized this throw throws trait true try using val var virtual void volatile when while yield"),
+        "swift" => like_c("\"", "as associatedtype async await break case catch class continue default defer deinit do else enum extension false fileprivate final for func guard if import in init inout internal is lazy let nil open override private protocol public return self Self some static struct subscript super switch throw throws true try typealias var weak where while"),
+        "php" => { like_c("\"'", "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enum extends final finally fn for foreach function global if implements include instanceof insteadof interface isset list match namespace new null or print private protected public readonly require return self static switch throw trait true false try unset use var while yield string int bool float void mixed parent") with notes: ["//", "# "] },
+        "py" | "pyi" => lang(Code, ["#"], [("\"\"\"", "\"\"\"", Quoted), ("'''", "'''", Quoted)], "\"'", "and as assert async await break case class continue def del elif else except False finally for from global if import in is lambda match None nonlocal not or pass raise return self True try while with yield"),
+        "rb" | "rake" | "gemspec" => lang(Code, ["#"], [], "\"'", "alias and begin break case class def do else elsif end ensure false for if in module next nil not or redo require rescue retry return self super then true undef unless until when while yield attr_accessor attr_reader"),
+        "sh" | "bash" | "zsh" | "fish" => shell,
+        "sql" => lang(Code, ["--"], [("/*", "*/", Comment)], "'\"", "select from where insert into values update set delete create alter drop table index view join left right inner outer full on as and or not null is in exists between like order by group having limit offset union all distinct primary key foreign references default unique constraint begin commit rollback case when then else end returning with SELECT FROM WHERE INSERT INTO VALUES UPDATE SET DELETE CREATE ALTER DROP TABLE INDEX VIEW JOIN LEFT RIGHT INNER OUTER FULL ON AS AND OR NOT NULL IS IN EXISTS BETWEEN LIKE ORDER BY GROUP HAVING LIMIT OFFSET UNION ALL DISTINCT PRIMARY KEY FOREIGN REFERENCES DEFAULT UNIQUE CONSTRAINT BEGIN COMMIT ROLLBACK CASE WHEN THEN ELSE END RETURNING WITH", false),
+        "yml" | "yaml" => lang(Keys(":"), ["#"], [], "\"'", "true false null yes no on off", false),
+        "toml" | "ini" | "cfg" | "conf" | "properties" | "env" | "service" => lang(Keys("="), ["#", ";"], [("\"\"\"", "\"\"\"", Quoted)], "\"'", "true false", false),
+        "tf" | "hcl" | "tfvars" => lang(Keys("="), ["#", "//"], [("/*", "*/", Comment)], "\"", "resource data variable output module provider terraform locals for_each for in if true false null moved import dynamic", false),
+        "json" | "jsonc" | "json5" | "ipynb" => lang(Json, ["//"], [], "\"", "true false null", false),
+        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "plist" | "xhtml" => lang(Markup, [], [("<!--", "-->", Comment)], "\"'", "", false),
+        "css" | "scss" | "less" => lang(Keys(":"), if ending == "css" { [] } else { ["//"] }, [("/*", "*/", Comment)], "\"'", "important", false),
+        "proto" => like_c("\"", "syntax package import option message enum service rpc returns stream repeated optional required oneof map reserved string bytes bool int32 int64 uint32 uint64 double float true false"),
+        "lua" => lang(Code, ["--"], [("--[[", "]]", Comment), ("[[", "]]", Quoted)], "\"'", "and break do else elseif end false for function goto if in local nil not or repeat return then true until while"),
+        "ex" | "exs" => lang(Code, ["#"], [("\"\"\"", "\"\"\"", Quoted)], "\"", "after alias and case catch cond def defmodule defp defstruct do else end false fn for if import in nil not or quote raise receive rescue require true try unless use when with"),
+        "zig" => like_c("\"'", "const var fn pub return if else while for switch struct enum union error try catch defer errdefer comptime inline export extern true false null undefined orelse and or break continue test usingnamespace"),
+        "md" | "markdown" | "mdx" => lang(Markdown, [], [("```", "```", Quoted), ("<!--", "-->", Comment)], "", "", false),
+        _ => {
+            if low.starts_with("dockerfile") || low == "containerfile" {
+                lang(Code, ["#"], [], "\"'", "FROM AS RUN CMD ENTRYPOINT COPY ADD WORKDIR ENV ARG EXPOSE LABEL USER VOLUME HEALTHCHECK SHELL STOPSIGNAL ONBUILD", false)
+            } else if low == "makefile" || low == "justfile" || ending == "mk" {
+                { shell with words: map("ifeq ifneq ifdef ifndef else endif include define endef export .PHONY".split(" ").map(|w| (w, true))) }
+            } else if low.starts_with(".env") || low == ".gitconfig" || low == ".editorconfig" {
+                lang(Keys("="), ["#", ";"], [], "\"'", "true false", false)
+            } else if low.starts_with(".") && (low.ends_with("rc") || low.ends_with("profile")) || low == ".gitignore" || low == ".dockerignore" {
+                shell
+            } else {
+                return None
+            }
+        },
+    })
+}
+
+// The coloured parts of each line, in order; none for a language that is not
+// known here.
+pub fn lines(path: Str, text: List[Str]) -> List[List[Span]] {
+    let Some(l) = known(path) else { return text.map(|_| []) }
+    // which of `long` goes on from the line before, or -1
+    let mut open = -1
+    let mut out: List[List[Span]] = []
+    for line in text {
+        // nobody reads a line this long, and there may be megabytes of it
+        if line.len() > 5000 {
+            out.push([])
+            continue
+        }
+        let (spans, still) = l.line(line, open)
+        out.push(spans)
+        open = still
+    }
+    out
+}
+
+fn starts(b: Bytes, at: Int, s: Str) -> Bool {
+    if at + s.len() > b.len() || b[at] != s.to_bytes()[0] { return false }
+    b.slice(at, at + s.len()).to_str() == s
+}
+
+fn line(self: Lang, line: Str, open: Int) -> (List[Span], Int) {
+    let b = line.to_bytes()
+    let n = b.len()
+    let mut out: List[Span] = []
+    let mut i = 0
+    if open >= 0 {
+        let (_, end, paint) = self.long[open]
+        // a fence of Markdown is a line's first word, and only such a line ends it
+        let fence = self.shape == Markdown && end == "```"
+        match line.index_of(end) {
+            Some(at) if !fence || line.trim().starts_with(end) => {
+                i = at + end.len()
+                out.push(Span { from: 0, to: i, paint: paint })
+            },
+            _ => {
+                if n > 0 { out.push(Span { from: 0, to: n, paint: paint }) }
+                return (out, open)
+            },
+        }
+    }
+    let mut start = i
+    while start < n && (b[start] == 32 || b[start] == 9) { start = start + 1 }
+    match self.shape {
+        Keys(sign) if open < 0 => {
+            while sign == ":" && starts(b, start, "- ") {
+                start = start + 2
+                while start < n && b[start] == 32 { start = start + 1 }
+            }
+            if let Some(end) = key_end(b, start, sign.to_bytes()[0]) {
+                out.push(Span { from: start, to: end, paint: Key })
+                i = end
+            } else if start < n && b[start] == 91 && sign == "=" {
+                return ([Span { from: start, to: n, paint: Type }], -1)
+            }
+        },
+        Markdown if start < n && b[start] == 35 => { return ([Span { from: start, to: n, paint: Word }], -1) },
+        _ => {},
+    }
+    let mut in_tag = false
+    scan: while i < n {
+        let c = b[i]
+        if c == 32 || c == 9 {
+            i = i + 1
+            continue
+        }
+        for (k, (from, to, paint)) in self.long.with_index() {
+            if starts(b, i, from) && (self.shape != Markdown || from != "```" || i == start) {
+                let rest = line.slice(i + from.len(), n)
+                match rest.index_of(to) {
+                    Some(at) => {
+                        let end = i + from.len() + at + to.len()
+                        out.push(Span { from: i, to: end, paint: paint })
+                        i = end
+                        continue scan
+                    },
+                    None => {
+                        out.push(Span { from: i, to: n, paint: paint })
+                        return (out, k)
+                    },
+                }
+            }
+        }
+        // `#` starts a comment only after a space, as in a shell's `$#`
+        if self.notes.any(|s| starts(b, i, s) && (s != "#" || i == 0 || b[i - 1] == 32 || b[i - 1] == 9)) {
+            out.push(Span { from: i, to: n, paint: Comment })
+            return (out, -1)
+        }
+        let is_quote = c == 34 && self.quotes.contains("\"") || c == 39 && self.quotes.contains("'")
+        if is_quote && (self.shape != Markup || in_tag) {
+            let end = quoted(b, i)
+            let key = self.shape == Json && after(b, end) == 58
+            out.push(Span { from: i, to: end, paint: if key { Key } else { Quoted } })
+            i = end
+            continue
+        }
+        if self.shape == Markdown {
+            if c == 96 {
+                let mut end = i + 1
+                while end < n && b[end] != 96 { end = end + 1 }
+                out.push(Span { from: i, to: (end + 1).min(n), paint: Quoted })
+                i = end
+            }
+            i = i + 1
+            continue
+        }
+        if self.shape == Markup {
+            if c == 60 {
+                in_tag = true
+                i = i + 1
+                if i < n && (b[i] == 47 || b[i] == 33 || b[i] == 63) { i = i + 1 }
+                let end = name_end(b, i, true)
+                if end > i { out.push(Span { from: i, to: end, paint: Word }) }
+                i = end.max(i)
+            } else if c == 62 {
+                in_tag = false
+                i = i + 1
+            } else {
+                let end = name_end(b, i, true).max(i + 1)
+                if in_tag && is_name(c) { out.push(Span { from: i, to: end, paint: Key }) }
+                i = end
+            }
+            continue
+        }
+        if c >= 48 && c <= 57 {
+            let mut end = i + 1
+            while end < n && (is_name(b[end]) || b[end] == 46 && end + 1 < n && b[end + 1] >= 48 && b[end + 1] <= 57) { end = end + 1 }
+            out.push(Span { from: i, to: end, paint: Number })
+            i = end
+            continue
+        }
+        if is_name(c) || (c == 35 || c == 64 || c == 36 || c == 46) && i + 1 < n && is_name(b[i + 1]) {
+            let end = name_end(b, i + 1, false)
+            let word = line.slice(i, end)
+            if self.words.contains(word) && (i == 0 || b[i - 1] != 46) {
+                out.push(Span { from: i, to: end, paint: Word })
+            } else if c == 36 {
+                out.push(Span { from: i, to: end, paint: Key })
+            } else if self.large && c >= 65 && c <= 90 {
+                out.push(Span { from: i, to: end, paint: Type })
+            } else if self.shape == Code && end < n && b[end] == 40 {
+                out.push(Span { from: if c == 46 { i + 1 } else { i }, to: end, paint: Call })
+            }
+            i = end
+            continue
+        }
+        i = i + 1
+    }
+    (out, -1)
+}
+
+fn is_name(c: Int) -> Bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128
+}
+
+fn name_end(b: Bytes, at: Int, dashes: Bool) -> Int {
+    let mut i = at
+    while i < b.len() && (is_name(b[i]) || dashes && (b[i] == 45 || b[i] == 58 || b[i] == 64)) { i = i + 1 }
+    i
+}
+
+// Past the sign that closes the text, or the line's end.
+fn quoted(b: Bytes, at: Int) -> Int {
+    let mut i = at + 1
+    while i < b.len() {
+        if b[i] == 92 {
+            i = i + 1
+        } else if b[i] == b[at] {
+            return i + 1
+        }
+        i = i + 1
+    }
+    b.len()
+}
+
+// The next byte that is no space, or 0.
+fn after(b: Bytes, at: Int) -> Int {
+    let mut i = at
+    while i < b.len() && (b[i] == 32 || b[i] == 9) { i = i + 1 }
+    if i < b.len() { b[i] } else { 0 }
+}
+
+// Where a key ends, if there is one here with `sign` after it.
+fn key_end(b: Bytes, at: Int, sign: Int) -> Option[Int] {
+    let mut i = at
+    if i < b.len() && (b[i] == 34 || b[i] == 39) {
+        i = quoted(b, i)
+    } else {
+        while i < b.len() && (is_name(b[i]) || [45, 46, 47, 36, 123, 125, 42, 60, 64].contains(b[i])) { i = i + 1 }
+    }
+    let next = after(b, i)
+    if i == at || next != sign { return None }
+    // `a: b` is a key and `a:b` is not
+    if sign == 58 && i + 1 < b.len() && b[i + 1] != 32 { return None }
+    Some(i)
+}
+
+// ---------- tests ----------
+
+fn said(path: Str, line: Str) -> Str {
+    lines(path, line.split("\n")).with_index().flat_map(|p| p.1.map(|s| "{s.paint}={line.split("\n")[p.0].slice(s.from, s.to)}")).join(" ")
+}
+
+test "colours" for (path, line, want) in [
+    ("a.go", "func Run(n int) // go", "Word=func Type=Run Word=int Comment=// go"),
+    ("a.go", "x := `a\nb` + f(\"\\\"\", 1.5)", "Quoted=`a Quoted=b` Call=f Quoted=\"\\\"\" Number=1.5"),
+    ("a.py", "def f(): return 'x' # y", "Word=def Call=f Word=return Quoted='x' Comment=# y"),
+    ("a.yaml", "  - name: web # c", "Key=name Comment=# c"),
+    ("a.yaml", "image: nginx:1.25", "Key=image Number=1.25"),
+    ("a.yml", "on: true", "Key=on Word=true"),
+    ("a.json", "\{\"a\": \"b\", \"n\": 1\}", "Key=\"a\" Quoted=\"b\" Key=\"n\" Number=1"),
+    ("a.toml", "[grants]\nui = \"window\"", "Type=[grants] Key=ui Quoted=\"window\""),
+    ("a.html", "<a href=\"x\">it's</a>", "Word=a Key=href Quoted=\"x\" Word=a"),
+    ("a.c", "a /* b\nc */ d", "Comment=/* b Comment=c */"),
+    ("a.md", "# Hi\nsee `x`", "Word=# Hi Quoted=`x`"),
+    ("Dockerfile", "FROM alpine", "Word=FROM"),
+    ("a.sh", "echo $# $HOME", "Word=echo Key=$HOME"),
+    ("a.unknown", "if x", ""),
+] {
+    assert_eq(said(path, line), want)
+}
+
+test "no text breaks it" for all (path: Bool, text: Str) {
+    for name in ["a.go", "a.yaml", "a.json", "a.html", "a.md", "a.tf", "a.py"] {
+        for (i, line) in lines(name, text.split("\n")).with_index() {
+            let mut at = 0
+            for s in line {
+                assert(s.from >= at && s.to > s.from && s.to <= text.split("\n")[i].len())
+                at = s.to
+            }
+        }
+    }
+}
+
+test "a fence in the middle of a line opens nothing" {
+    let all = lines("a.md", ["write ``` to begin", "plain", "```", "say ``` here", "```", "plain"])
+    assert_eq(all[1], [])
+    assert_eq(all[3], [Span { from: 0, to: 12, paint: Quoted }])
+    assert_eq(all[5], [])
+}

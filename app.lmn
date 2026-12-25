@@ -1,0 +1,1164 @@
+// The app without its window: its state, what the window shows of it, and
+// what each thing the user does changes. It touches no file. What it needs
+// from outside it puts in `asks`, and the answers come back as messages.
+use diff
+use doc
+use draw
+use git
+use time
+use ui
+
+pub struct App {
+    // the folder's name, "" before one is open
+    pub name: Str,
+    is_repo: Bool,
+    head: git.Head,
+    staged: List[git.Change],
+    changed: List[git.Change],
+    files: List[Str],
+    log: List[git.Commit],
+    log_ended: Bool,
+    // the files of the commits that were opened
+    touched: Map[Str, List[git.Change]],
+    side: Side,
+    // what is unfolded in the sidebar: commits by name, folders by path
+    open: Map[Str, Bool],
+    query: Str,
+    // goes up each time the search field is to have the keys
+    seeks: Int,
+    tabs: List[Tab],
+    at: Int,
+    split: Bool,
+    whole: Bool,
+    size: Float,
+    // the canvas's
+    area: (Float, Float),
+    drag: Drag,
+    trouble: Str,
+    waiting: Bool,
+    // what the worker is to do, in order
+    pub asks: List[Ask],
+}
+
+pub enum Side {
+    Changes,
+    History,
+    Files,
+}
+
+enum Drag {
+    Nothing,
+    Selecting,
+    Strip,
+}
+
+// What a tab is of.
+pub enum Target {
+    // one changed file, staged or not
+    Work(Str, Bool),
+    // all of them
+    AllWork(Bool),
+    // a commit, and one file of it
+    Made(Str),
+    PartOf(Str, Str),
+    // a file as it is
+    Plain(Str),
+}
+
+struct Tab {
+    of: Target,
+    // stays when something else is opened
+    kept: Bool,
+    // the changes it was made of, to know when it is out of date
+    from: List[git.Change],
+    loaded: Bool,
+    sections: List[doc.Section],
+    look: doc.Look,
+    rows: doc.Layout,
+    top: Float,
+    left: Float,
+    selected: Option[Selected],
+    // pictures of rows, by the first one's number over `draw.batch`, all made
+    // for the same frame
+    pictures: Map[Int, ui.Picture],
+    strip: Option[ui.Picture],
+    frame: Option[draw.Frame],
+}
+
+// From one place to another on one side, each a row and a byte in its line.
+struct Selected {
+    old: Bool,
+    from: (Int, Int),
+    to: (Int, Int),
+}
+
+pub enum Ask {
+    AskFolder,
+    Look,
+    Log(Int),
+    ListFiles(git.Commit),
+    // the changes to compare, for this tab
+    Load(Target, List[git.Change]),
+    Read(Str),
+    ToClipboard(Str),
+}
+
+pub enum Msg {
+    In(ui.Input),
+    Go(Int),
+    Show(Side),
+    Query(Str),
+    Seek,
+    Pick,
+    Refresh,
+    Split,
+    Whole,
+    Next,
+    Before,
+    NextFile,
+    BeforeFile,
+    Larger,
+    Smaller,
+    Copy,
+    Everything,
+    Keep,
+    ToTab(Int),
+    CloseTab(Int),
+    CloseThis,
+    OpenFile,
+    Unfold,
+    // answers
+    Opened(Str, Bool),
+    Found(git.Status),
+    FoundFiles(List[Str]),
+    Logged(List[git.Commit], Bool),
+    Touched(Str, List[git.Change]),
+    Loaded(Target, List[git.Change], List[doc.Section]),
+    Trouble(Str),
+}
+
+pub fn first() -> App {
+    App {
+        name: "",
+        is_repo: false,
+        head: git.Head { branch: "", commit: "" },
+        staged: [],
+        changed: [],
+        files: [],
+        log: [],
+        log_ended: false,
+        touched: map(),
+        side: Changes,
+        open: map(),
+        query: "",
+        seeks: 0,
+        tabs: [],
+        at: 0,
+        split: true,
+        whole: false,
+        size: 12.5,
+        area: (900.0, 600.0),
+        drag: Nothing,
+        trouble: "",
+        waiting: false,
+        asks: [],
+    }
+}
+
+// How many commits come at a time.
+fn page() -> Int { 200 }
+
+// ---------- the sidebar ----------
+
+// What a line of the sidebar does.
+enum Act {
+    Stay,
+    To(Target),
+    // folds or unfolds a folder
+    Fold(Str),
+    // shows a commit, and folds or unfolds its files
+    Commit(git.Commit),
+    More,
+}
+
+fn base(path: Str) -> Str {
+    path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+}
+
+fn folder(path: Str) -> Str {
+    path.slice(0, path.last_index_of("/") ?? 0)
+}
+
+pub fn letter(h: git.How) -> Str {
+    match h {
+        Added => "A",
+        Deleted => "D",
+        Modified => "M",
+        Renamed => "R",
+        Conflicted => "U",
+        Untracked => "?",
+    }
+}
+
+fn file_line(c: git.Change) -> ui.Place {
+    let mark = letter(c.how)
+    ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), folder(c.path)))
+}
+
+fn places(a: App) -> List[(ui.Place, Act)] {
+    if a.name == "" {
+        return [(ui.Section("No folder open"), Stay)]
+    }
+    match a.side {
+        Changes => changes(a),
+        History => history(a),
+        Files => files(a),
+    }
+}
+
+fn has(text: Str, query: Str) -> Bool {
+    text.to_lower().contains(query)
+}
+
+fn changes(a: App) -> List[(ui.Place, Act)] {
+    let q = a.query.to_lower()
+    let mut out: List[(ui.Place, Act)] = []
+    for (title, all, staged) in [("Staged", a.staged, true), ("Changes", a.changed, false)] {
+        let some = all.filter(|c| has(c.path, q))
+        if some.is_empty() { continue }
+        out.push((ui.Section(title), Stay))
+        if some.len() > 1 && q == "" {
+            out.push((ui.Counted(ui.Copies, "All files", "{all.len()}"), To(AllWork(staged))))
+        }
+        for c in some { out.push((file_line(c), To(Work(c.path, staged)))) }
+    }
+    if out.is_empty() {
+        let words = if !a.is_repo { "Not a git repository" } else if q != "" { "Nothing found" } else { "No changes" }
+        out.push((ui.Section(words), Stay))
+    }
+    out
+}
+
+fn history(a: App) -> List[(ui.Place, Act)] {
+    let q = a.query.to_lower()
+    let mut out: List[(ui.Place, Act)] = []
+    for c in a.log {
+        if q != "" && !has(c.title, q) && !has(c.author, q) && !c.id.starts_with(q) { continue }
+        let open = a.open.contains(c.id)
+        out.push((ui.Fold(open, ui.Noted(c.title, "{c.author}, {day(c)}, {c.id.slice(0, 7)}")), Commit(c)))
+        if open {
+            for f in a.touched.get(c.id) ?? [] { out.push((ui.Under(1, file_line(f)), To(PartOf(c.id, f.path)))) }
+        }
+    }
+    if !a.log_ended && a.log.len() > 0 {
+        out.push((ui.Place(ui.Icon.Down, "Older commits"), More))
+    }
+    if out.is_empty() {
+        out.push((ui.Section(if q != "" { "Nothing found" } else { "No commits" }), Stay))
+    }
+    out
+}
+
+fn day(c: git.Commit) -> Str {
+    time.format_at(time.seconds(c.time), c.zone.with_unit(min), "%d %b %Y")
+}
+
+// How well a path answers a search, higher for better, `None` when it does
+// not: its letters are all there, in order, and best together in the name.
+fn answers(path: Str, query: Str) -> Option[Int] {
+    let low = path.to_lower()
+    if base(low).starts_with(query) { return Some(4000 - path.len()) }
+    if base(low).contains(query) { return Some(3000 - path.len()) }
+    if low.contains(query) { return Some(2000 - path.len()) }
+    let (p, q) = (low.to_bytes(), query.to_bytes())
+    let mut i = 0
+    for k in 0..<p.len() {
+        if i < q.len() && p[k] == q[i] { i = i + 1 }
+    }
+    if i == q.len() { Some(1000 - path.len()) } else { None }
+}
+
+fn files(a: App) -> List[(ui.Place, Act)] {
+    let q = a.query.to_lower().replace(" ", "")
+    let mut out: List[(ui.Place, Act)] = []
+    if q != "" {
+        let mut found: List[(Int, Str)] = []
+        for f in a.files {
+            if let Some(n) = answers(f, q) { found.push((-n, f)) }
+        }
+        for (_, f) in found.sort().take(200) {
+            out.push((ui.Counted(ui.Document, base(f), folder(f)), To(Plain(f))))
+        }
+        if out.is_empty() { out.push((ui.Section("Nothing found"), Stay)) }
+        return out
+    }
+    // the paths are sorted, so a folder's files are together; those of a
+    // folder that is shut are passed over
+    branch(a, "", 0, a.files.len(), 0, mut out)
+    out
+}
+
+// The entries of one folder, whose files are `from` to `to` in the list:
+// folders first, then files.
+fn branch(a: App, under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.Place, Act)]) {
+    let mut names: List[ui.Place] = []
+    let mut acts: List[Act] = []
+    let mut i = from
+    while i < to {
+        let f = a.files[i]
+        let rest = f.slice(under.len(), f.len())
+        match rest.index_of("/") {
+            Some(end) => {
+                let path = "{under}{rest.slice(0, end + 1)}"
+                let mut last = i + 1
+                while last < to && a.files[last].starts_with(path) { last = last + 1 }
+                let open = a.open.contains(path)
+                out.push((ui.Under(steps, ui.Fold(open, ui.Place(ui.Folder, rest.slice(0, end)))), Fold(path)))
+                if open { branch(a, path, i, last, steps + 1, mut out) }
+                i = last
+            },
+            None => {
+                names.push(ui.Under(steps, ui.Place(ui.Document, rest)))
+                acts.push(To(Plain(f)))
+                i = i + 1
+            },
+        }
+    }
+    for p in names.zip(acts) { out.push(p) }
+}
+
+// ---------- the view ----------
+
+fn title(t: Target) -> Str {
+    match t {
+        Work(path, staged) => if staged { "{base(path)} (staged)" } else { base(path) },
+        AllWork(staged) => if staged { "All staged" } else { "All changes" },
+        Made(id) => id.slice(0, 7),
+        PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
+        Plain(path) => base(path),
+    }
+}
+
+fn icon(t: Target) -> ui.Icon {
+    match t {
+        Made(_) => ui.Clock,
+        AllWork(_) => ui.Copies,
+        _ => ui.Document,
+    }
+}
+
+pub fn view(a: App) -> ui.Node[Msg] {
+    let shown = a.tabs.get(a.at)
+    let list = places(a)
+    let at = match shown {
+        Some(t) => list.with_index().find(|p| match p.1.1 {
+            To(x) => x == t.of,
+            Commit(c) => Made(c.id) == t.of,
+            _ => false,
+        }).map(|p| p.0) ?? -1,
+        None => -1,
+    }
+    let page = match shown {
+        Some(t) => ui.Column([
+            ui.Canvas(ui.board(shapes(a, t)), "Diff", [
+                if t.selected.is_some() { ui.Item("Copy", "C", Copy) } else { ui.Off(ui.Item("Copy", "C", Copy)) },
+                ui.Item("Open File", "", OpenFile),
+                ui.Item("Show All Lines", "", Unfold),
+            ], |i| In(i)),
+            ui.Note(status(a, t)),
+        ]),
+        None => ui.Column(welcome(a)),
+    }
+    let searched = ui.Searched(a.query, match a.side {
+        Changes => "Filter changes",
+        History => "Filter commits",
+        Files => "Go to file",
+    }, |s| Query(s), ui.Searching(a.seeks, page))
+    let sided = ui.Sidebar(list.map(|p| p.0), at, |i| Go(i), searched)
+    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), title(t.of))), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
+    let branch = if a.name == "" || !a.is_repo { "" } else if a.head.branch != "" { a.head.branch } else { a.head.commit.slice(0, 7) }
+    let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, branch, tabbed)
+    ui.Menus(menus(a), ui.Toolbar([
+        ui.Mode(ui.Pencil, "Changes", a.side == Changes, Show(Changes)),
+        ui.Mode(ui.Clock, "History", a.side == History, Show(History)),
+        ui.Mode(ui.Folder, "Files", a.side == Files, Show(Files)),
+        ui.Space,
+        ui.Action(ui.Icon.Up, "Previous change", Before),
+        ui.Action(ui.Icon.Down, "Next change", Next),
+        ui.Space,
+        ui.Toggle(ui.Grid, "Side by side", a.split, Split),
+        ui.Toggle(ui.Sheet, "Whole files", a.whole, Whole),
+    ], titled))
+}
+
+fn welcome(a: App) -> List[ui.Node[Msg]] {
+    let mut out: List[ui.Node[Msg]] = []
+    if a.name == "" {
+        out.push(ui.Heading("Limen Code"))
+        out.push(ui.Label("Open a git repository to see what changed in it, or any other folder to read its files."))
+        out.push(ui.Row([ui.DefaultButton("Open Folder…", Pick)]))
+        out.push(ui.Note("The app can read the folder you pick and nothing else. It never writes to it, runs no other program and has no network."))
+    } else {
+        out.push(ui.Heading(a.name))
+        out.push(ui.Label(if !a.is_repo { "Pick a file at the left." } else if a.staged.len() + a.changed.len() == 0 { "Nothing has changed since the last commit." } else { "Pick a change at the left." }))
+    }
+    if a.trouble != "" { out.push(ui.Note(a.trouble)) }
+    out
+}
+
+fn many(n: Int, what: Str) -> Str {
+    if n == 1 { "1 {what}" } else { "{n:,} {what}s" }
+}
+
+fn status(a: App, t: Tab) -> Str {
+    if a.trouble != "" { return a.trouble }
+    if !t.loaded { return "Loading…" }
+    let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
+    let Some(s) = t.sections.get(i) else { return "No changes" }
+    if s.mark == "" {
+        return "{s.path}, {many(s.new.lines.len(), "line")}"
+    }
+    let came = t.sections.sum_by(|s| s.came)
+    let gone = t.sections.sum_by(|s| s.gone)
+    let where = if t.sections.len() > 1 { "{s.path}, file {i + 1} of {t.sections.len()}" } else { s.path }
+    let mut words = "{where}, {many(came, "line")} added and {gone:,} removed"
+    if let Made(id) | PartOf(id, _) = t.of && let Some(c) = a.log.find(|c| c.id == id) {
+        words = "{c.title}: {words}"
+    }
+    words
+}
+
+fn menus(a: App) -> List[ui.Menu[Msg]] {
+    let on = a.tabs.len() > 0
+    let when = |yes: Bool, e: ui.Entry[Msg]| if yes { e } else { ui.Off(e) }
+    let selected = a.tabs.get(a.at).flat_map(|t| t.selected).is_some()
+    [
+        ui.Menu("File", [
+            ui.Item("Open Folder…", "O", Pick),
+            when(a.files.len() > 0, ui.Item("Go to File…", "P", Seek)),
+            when(on, ui.Item("Open This File", "shift+O", OpenFile)),
+            ui.Line,
+            when(on, ui.Item("Keep Tab", "K", Keep)),
+            when(on, ui.Item("Close Tab", "W", CloseThis)),
+            ui.Line,
+            when(a.name != "", ui.Item("Refresh", "R", Refresh)),
+        ]),
+        ui.Menu("Edit", [
+            when(selected, ui.Item("Copy", "C", Copy)),
+            when(on, ui.Item("Select All", "A", Everything)),
+        ]),
+        ui.Menu("View", [
+            ui.Tick("Changes", "1", a.side == Changes, Show(Changes)),
+            ui.Tick("History", "2", a.side == History, Show(History)),
+            ui.Tick("Files", "3", a.side == Files, Show(Files)),
+            ui.Line,
+            ui.Tick("Side by Side", "D", a.split, Split),
+            ui.Tick("Whole Files", "E", a.whole, Whole),
+            ui.Line,
+            ui.Item("Larger Text", "=", Larger),
+            ui.Item("Smaller Text", "-", Smaller),
+        ]),
+        ui.Menu("Go", [
+            when(on, ui.Item("Next Change", "Down", Next)),
+            when(on, ui.Item("Previous Change", "Up", Before)),
+            ui.Item("Next File", "alt+Down", NextFile),
+            ui.Item("Previous File", "alt+Up", BeforeFile),
+            ui.Line,
+            when(a.at + 1 < a.tabs.len(), ui.Item("Next Tab", "alt+Right", ToTab(a.at + 1))),
+            when(a.at > 0, ui.Item("Previous Tab", "alt+Left", ToTab(a.at - 1))),
+        ]),
+    ]
+}
+
+// ---------- the canvas ----------
+
+fn is_split(a: App, t: Tab) -> Bool {
+    if let Plain(_) = t.of { false } else { a.split }
+}
+
+fn frame(a: App, t: Tab) -> draw.Frame {
+    let plain = if let Plain(_) = t.of { true } else { false }
+    let f = draw.frame(a.area.0, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
+    { f with left: (t.left / f.letter).to_int() }
+}
+
+fn top_row(a: App, t: Tab) -> Int {
+    (t.top / frame(a, t).tall).to_int()
+}
+
+fn shapes(a: App, t: Tab) -> List[ui.Shape] {
+    let f = t.frame ?? frame(a, t)
+    let mut out = [ui.Box(0.0, 0.0, f.width, f.height, ui.Paper)]
+    if !t.loaded || t.rows.rows.is_empty() {
+        out.push(ui.Words(f.width / 2.0, f.height / 3.0, if t.loaded { "No changes" } else { "Loading…" }, 14.0, ui.Around, ui.Faint))
+        return out
+    }
+    let mut inside: List[ui.Shape] = []
+    for (k, p) in t.pictures.entries() {
+        inside.push(ui.Placed(0.0, (k * draw.batch()).to_float() * f.tall - t.top, p))
+    }
+    if let Some(s) = t.selected { chosen(f, t, s, mut inside) }
+    // the name of the file in sight stays at the top
+    let first = (t.top / f.tall).to_int()
+    let i = t.rows.section_at(first)
+    if t.sections.len() > 0 && t.top > t.rows.heads[i].to_float() * f.tall {
+        // the next one pushes it out
+        let next = (t.rows.heads.get(i + 1) ?? t.rows.rows.len() + 2).to_float() * f.tall - t.top
+        let y = if next < f.tall { next - f.tall } else { 0.0 }
+        let mut name = [ui.Box(0.0, y, f.width - draw.strip(), f.tall, ui.Paper)]
+        draw.head(f, t.sections[i], y, mut name)
+        inside.push(ui.Placed(0.0, 0.0, ui.picture(f.width - draw.strip(), f.tall, name)))
+    }
+    out.push(ui.Within(0.0, 0.0, f.width, f.height, inside))
+    if let Some(p) = t.strip {
+        let x = f.width - draw.strip()
+        out.push(ui.Placed(x, 0.0, p))
+        let scale = f.scale(t.rows)
+        let tall = f.height / f.tall * scale
+        if t.rows.rows.len().to_float() * f.tall > f.height {
+            out.push(ui.Box(x, t.top / f.tall * scale, draw.strip(), if tall > 20.0 { tall } else { 20.0 }, ui.Sheer(ui.Grey, 0.25)))
+        }
+    }
+    out
+}
+
+fn chosen(f: draw.Frame, t: Tab, s: Selected, mut out: List[ui.Shape]) {
+    let (from, to) = if s.from <= s.to { (s.from, s.to) } else { (s.to, s.from) }
+    let (x, wide) = f.pane(s.old)
+    let first = from.0.max((t.top / f.tall).to_int())
+    let last = to.0.min(((t.top + f.height) / f.tall).to_int())
+    let mut boxes: List[ui.Shape] = []
+    for r in first..<last + 1 {
+        let Some(text) = text_of(t, r, s.old, !f.split) else { continue }
+        let a = if r == from.0 { doc.column(text, from.1) } else { 0 }
+        // a line that is chosen to its end shows its break too
+        let b = if r == to.0 { doc.column(text, to.1) } else { doc.column(text, text.len()) + 1 }
+        if b > a {
+            boxes.push(ui.Box(x + (a - f.left).to_float() * f.letter, r.to_float() * f.tall - t.top, (b - a).to_float() * f.letter, f.tall, ui.Sheer(ui.Accent, 0.28)))
+        }
+    }
+    if boxes.len() > 0 { out.push(ui.Within(x, 0.0, wide, f.height, boxes)) }
+}
+
+// The text of a row on a side. In one column a row has the one or the other.
+fn text_of(t: Tab, row: Int, old: Bool, one: Bool) -> Option[Str] {
+    let side = |o: Bool| t.rows.line(t.sections, row, o).map(|l| if o { t.sections[l.section].old.lines[l.at] } else { t.sections[l.section].new.lines[l.at] })
+    let found = side(old)
+    if found.is_none() && one { side(!old) } else { found }
+}
+
+fn most(f: draw.Frame, t: Tab) -> Float {
+    let all = (t.rows.rows.len() + 2).to_float() * f.tall - f.height
+    if all > 0.0 { all } else { 0.0 }
+}
+
+fn within(x: Float, most: Float) -> Float {
+    if x < 0.0 { 0.0 } else if x > most { most } else { x }
+}
+
+// Makes the pictures of what is in sight now, and lets go of the others.
+fn prepare(mut a: App) {
+    if a.at >= a.tabs.len() { return }
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    a.tabs[a.at].top = within(t.top, most(f, t))
+    if t.frame != Some(f) {
+        a.tabs[a.at].frame = Some(f)
+        a.tabs[a.at].pictures = map()
+        a.tabs[a.at].strip = None
+    }
+    if t.sections.is_empty() { return }
+    let top = a.tabs[a.at].top
+    let high = draw.batch().to_float() * f.tall
+    let first = (top / high).to_int()
+    let last = ((top + f.height) / high).to_int().min((t.rows.rows.len() - 1) / draw.batch())
+    for k in a.tabs[a.at].pictures.keys() {
+        if k < first - 1 || k > last + 1 { a.tabs[a.at].pictures.remove(k) }
+    }
+    for k in first..<last + 1 {
+        if !a.tabs[a.at].pictures.contains(k) {
+            a.tabs[a.at].pictures[k] = draw.rows(f, t.sections, t.rows, k * draw.batch())
+        }
+    }
+    if a.tabs[a.at].strip.is_none() {
+        a.tabs[a.at].strip = Some(draw.overview(f, t.rows))
+    }
+}
+
+// The rows again, after what is shown has changed, with the same line at the
+// top as near as can be.
+fn again(mut a: App, i: Int) {
+    let t = a.tabs[i]
+    let look = { t.look with split: is_split(a, t), whole: a.whole }
+    let f = frame(a, t)
+    let row = (t.top / f.tall).to_int()
+    let was = place(t, row)
+    a.tabs[i].look = look
+    a.tabs[i].rows = doc.layout(t.sections, look)
+    a.tabs[i].pictures = map()
+    a.tabs[i].strip = None
+    a.tabs[i].selected = None
+    if let Some(p) = was {
+        let now = a.tabs[i]
+        let mut best = 0
+        for r in 0..<now.rows.rows.len() {
+            if let Some(q) = place(now, r) {
+                if q > p { break }
+                best = r
+            }
+        }
+        a.tabs[i].top = best.to_float() * f.tall + (t.top - row.to_float() * f.tall)
+    }
+}
+
+// Where a row is in the document whatever is shown of it: its section, and a
+// line of the new text or of the old.
+fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
+    match t.rows.rows.get(row)? {
+        Blank => None,
+        Head(i) | Say(i) => Some((i, -1)),
+        Gap(i, k, _) => Some((i, t.sections[i].runs[k].b + 3)),
+        Same(i, _, b) => Some((i, b)),
+        Changed(i, k, ..) => Some((i, t.sections[i].runs[k].b)),
+    }
+}
+
+// ---------- the steps ----------
+
+fn open(mut a: App, of: Target, ask: Ask) {
+    if let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) {
+        // a second press keeps it
+        if a.at == p.0 { a.tabs[p.0].kept = true }
+        a.at = p.0
+        return
+    }
+    let look = doc.Look { split: a.split, whole: a.whole, open: map(), shut: map() }
+    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None }
+    match a.tabs.with_index().find(|p| !p.1.kept) {
+        Some(p) => {
+            a.tabs[p.0] = t
+            a.at = p.0
+        },
+        None => {
+            a.tabs.push(t)
+            a.at = a.tabs.len() - 1
+        },
+    }
+    a.asks.push(ask)
+}
+
+// What a tab of the files on the disk is made of now.
+fn current(a: App, of: Target) -> List[git.Change] {
+    match of {
+        Work(path, staged) => if staged { a.staged } else { a.changed }.filter(|c| c.path == path),
+        AllWork(staged) => if staged { a.staged } else { a.changed },
+        _ => [],
+    }
+}
+
+fn go_to(mut a: App, of: Target) {
+    let ask = match of {
+        Plain(path) => Read(path),
+        PartOf(id, path) => Load(of, (a.touched.get(id) ?? []).filter(|c| c.path == path)),
+        _ => Load(of, current(a, of)),
+    }
+    open(mut a, of, ask)
+}
+
+fn act(mut a: App, what: Act) {
+    match what {
+        Stay => {},
+        To(of) => go_to(mut a, of),
+        Fold(path) => turn(mut a, path),
+        More => a.asks.push(Log(a.log.len() + page())),
+        Commit(c) => {
+            // shown already, a press folds it
+            let shown = a.tabs.get(a.at).map(|t| t.of) == Some(Made(c.id))
+            if shown || !a.open.contains(c.id) { turn(mut a, c.id) }
+            if !shown {
+                match a.touched.get(c.id) {
+                    Some(files) => open(mut a, Made(c.id), Load(Made(c.id), files)),
+                    None => open(mut a, Made(c.id), ListFiles(c)),
+                }
+            }
+        },
+    }
+}
+
+fn turn(mut a: App, key: Str) {
+    if a.open.contains(key) { a.open.remove(key) } else { a.open[key] = true }
+}
+
+// The next thing in the sidebar to show, or the one before.
+fn next_file(mut a: App, by: Int) {
+    let list = places(a)
+    let now = a.tabs.get(a.at).map(|t| t.of)
+    let shows = |x: Act| match x {
+        To(of) => Some(of),
+        Commit(c) => Some(Made(c.id)),
+        _ => None,
+    }
+    let mut i = list.with_index().find(|p| now.is_some() && shows(p.1.1) == now).map(|p| p.0) ?? if by > 0 { -1 } else { list.len() }
+    i = i + by
+    while i >= 0 && i < list.len() {
+        if shows(list[i].1).is_some() {
+            act(mut a, list[i].1)
+            return
+        }
+        i = i + by
+    }
+}
+
+fn close(mut a: App, i: Int) {
+    if i >= a.tabs.len() { return }
+    a.tabs = a.tabs.take(i) + a.tabs.skip(i + 1)
+    if a.at > i || a.at == a.tabs.len() { a.at = (a.at - 1).max(0) }
+}
+
+fn scroll(mut a: App, dx: Float, dy: Float) {
+    let t = a.tabs[a.at]
+    a.tabs[a.at].top = t.top + dy
+    a.tabs[a.at].left = within(t.left + dx, 100000.0)
+}
+
+fn next_change(mut a: App, by: Int) {
+    let Some(t) = a.tabs.get(a.at) else { return }
+    let f = frame(a, t)
+    // a change is gone to when it is a third down the window, or as near to
+    // that as the document's ends let it
+    let room = ((f.height / f.tall).to_int() / 3).max(1)
+    let to = |b: doc.Block| within((b.from - room).to_float() * f.tall, most(f, t))
+    let found = if by > 0 {
+        t.rows.blocks.find(|b| to(b) > t.top + 1.0)
+    } else {
+        t.rows.blocks.reverse().find(|b| to(b) < t.top - 1.0)
+    }
+    if let Some(b) = found { a.tabs[a.at].top = to(b) }
+}
+
+// The place under the pointer: a row and a byte of its line.
+fn under(a: App, t: Tab, old: Bool, x: Float, y: Float) -> (Int, Int) {
+    let f = frame(a, t)
+    let row = ((t.top + within(y, f.height)) / f.tall).to_int().max(0).min(t.rows.rows.len() - 1)
+    let across = (x - f.pane(old).0) / f.letter + 0.5
+    let column = (if across > 0.0 { across.to_int() } else { 0 }) + f.left
+    match text_of(t, row, old, !f.split) {
+        Some(text) => (row, doc.byte_at(text, column)),
+        None => (row, 0),
+    }
+}
+
+fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
+    let t = a.tabs[a.at]
+    if t.rows.rows.is_empty() { return }
+    let f = frame(a, t)
+    if x >= f.width - draw.strip() {
+        a.drag = Strip
+        along(mut a, y)
+        return
+    }
+    let row = ((t.top + y) / f.tall).to_int()
+    let first = (t.top / f.tall).to_int()
+    // the name that stays at the top leads to its file's start
+    let i = t.rows.section_at(first)
+    if row == first && y < f.tall && t.top > t.rows.heads[i].to_float() * f.tall {
+        a.tabs[a.at].top = t.rows.heads[i].to_float() * f.tall
+        return
+    }
+    match t.rows.rows.get(row) {
+        Some(Gap(s, k, _)) => {
+            a.tabs[a.at].look.open[(s, k)] = true
+            again(mut a, a.at)
+        },
+        Some(Head(s)) if t.sections.len() > 1 => {
+            if t.look.shut.contains(s) { a.tabs[a.at].look.shut.remove(s) } else { a.tabs[a.at].look.shut[s] = true }
+            again(mut a, a.at)
+        },
+        Some(_) => {
+            a.drag = Selecting
+            let old = f.split && x < (f.width - draw.strip()) / 2.0
+            let to = under(a, t, old, x, y)
+            a.tabs[a.at].selected = match t.selected {
+                Some(s) if shift && s.old == old => Some({ s with to: to }),
+                _ => if times > 1 {
+                    word_at(t, to, old, !f.split)
+                } else {
+                    Some(Selected { old: old, from: to, to: to })
+                },
+            }
+        },
+        None => { a.tabs[a.at].selected = None },
+    }
+}
+
+// The word a double click is on.
+fn word_at(t: Tab, at: (Int, Int), old: Bool, one: Bool) -> Option[Selected] {
+    let b = (text_of(t, at.0, old, one)?).to_bytes()
+    let is_word = |c: Int| c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128
+    let mut from = at.1
+    let mut to = at.1
+    while from > 0 && is_word(b[from - 1]) { from = from - 1 }
+    while to < b.len() && is_word(b[to]) { to = to + 1 }
+    Some(Selected { old: old, from: (at.0, from), to: (at.0, to) })
+}
+
+// Goes where the strip is pressed.
+fn along(mut a: App, y: Float) {
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    a.tabs[a.at].top = y / f.scale(t.rows) * f.tall - f.height / 2.0
+}
+
+fn selection(a: App) -> Option[Str] {
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    let (from, to) = if s.from <= s.to { (s.from, s.to) } else { (s.to, s.from) }
+    let one = !is_split(a, t)
+    let mut out: List[Str] = []
+    for r in from.0..<to.0 + 1 {
+        if let Some(text) = text_of(t, r, s.old, one) {
+            out.push(text.slice(if r == from.0 { from.1 } else { 0 }, if r == to.0 { to.1 } else { text.len() }))
+        }
+    }
+    let all = out.join("\n")
+    if all == "" { None } else { Some(all) }
+}
+
+fn everything(mut a: App) {
+    let Some(t) = a.tabs.get(a.at) else { return }
+    let old = t.selected.map(|s| s.old) ?? false
+    let last = t.rows.rows.len() - 1
+    if last < 0 { return }
+    let end = text_of(t, last, old, !is_split(a, t)).map(|s| s.len()) ?? 0
+    a.tabs[a.at].selected = Some(Selected { old: old, from: (0, 0), to: (last, end) })
+}
+
+fn key(mut a: App, k: Str, held: ui.Held) {
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    let screen = f.height - f.tall * 2.0
+    match k {
+        "Up" | "k" => scroll(mut a, 0.0, -f.tall * 3.0),
+        "Down" | "j" => scroll(mut a, 0.0, f.tall * 3.0),
+        "Left" => scroll(mut a, -f.letter * 8.0, 0.0),
+        "Right" => scroll(mut a, f.letter * 8.0, 0.0),
+        "PageUp" => scroll(mut a, 0.0, -screen),
+        "PageDown" => scroll(mut a, 0.0, screen),
+        " " => scroll(mut a, 0.0, if held.shift { -screen } else { screen }),
+        "Home" | "g" => { a.tabs[a.at].top = 0.0 },
+        "End" | "G" => { a.tabs[a.at].top = most(f, t) },
+        "n" => next_change(mut a, 1),
+        "p" | "N" => next_change(mut a, -1),
+        "F7" => next_change(mut a, if held.shift { -1 } else { 1 }),
+        "]" => next_file(mut a, 1),
+        "[" => next_file(mut a, -1),
+        "Escape" => { a.tabs[a.at].selected = None },
+        _ => {},
+    }
+}
+
+fn hear(mut a: App, what: ui.Input) {
+    if let ui.Sized(w, h) = what {
+        a.area = (w, h)
+        return
+    }
+    if a.at >= a.tabs.len() { return }
+    match what {
+        ui.Wheel(dx, dy) => {
+            // a trackpad is never quite straight
+            let across = if dx.abs() > dy.abs() { dx } else { 0.0 }
+            scroll(mut a, across, if across == 0.0 { dy } else { 0.0 })
+        },
+        ui.Down(x, y, times, held) => down(mut a, x, y, times, held.shift),
+        ui.Moved(x, y) => match a.drag {
+            Selecting => {
+                // past the edge it scrolls there
+                if y < 0.0 { scroll(mut a, 0.0, y) }
+                if y > a.area.1 { scroll(mut a, 0.0, y - a.area.1) }
+                let t = a.tabs[a.at]
+                a.tabs[a.at].top = within(t.top, most(frame(a, t), t))
+                if let Some(s) = t.selected {
+                    a.tabs[a.at].selected = Some({ s with to: under(a, a.tabs[a.at], s.old, x, y) })
+                }
+            },
+            Strip => along(mut a, y),
+            Nothing => {},
+        },
+        ui.Up(..) => {
+            a.drag = Nothing
+            if let Some(s) = a.tabs[a.at].selected && s.from == s.to { a.tabs[a.at].selected = None }
+        },
+        ui.Pressed(k, held) => key(mut a, k, held),
+        _ => {},
+    }
+}
+
+fn found(mut a: App, s: git.Status) {
+    let moved = s.head != a.head
+    a.head = s.head
+    a.staged = s.staged
+    a.changed = s.changed
+    a.files = s.files
+    if moved { a.asks.push(Log(a.log.len().max(page()))) }
+    for t in a.tabs {
+        match t.of {
+            Work(..) | AllWork(_) => {
+                let now = current(a, t.of)
+                if t.loaded && now != t.from { a.asks.push(Load(t.of, now)) }
+            },
+            // read again when its own change is another one
+            Plain(path) => {
+                let now = a.changed.filter(|c| c.path == path)
+                if t.loaded && now != t.from { a.asks.push(Read(path)) }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
+    // the tab may be gone by now
+    let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) else { return }
+    let i = p.0
+    let anew = a.tabs[i].loaded
+    if anew && a.tabs[i].sections.len() != sections.len() {
+        a.tabs[i].look.open = map()
+        a.tabs[i].look.shut = map()
+    }
+    a.tabs[i].loaded = true
+    a.tabs[i].from = if let Plain(path) = of { a.changed.filter(|c| c.path == path) } else { from }
+    let was = a.tabs[i].top
+    a.tabs[i].sections = sections
+    a.tabs[i].rows = doc.layout([], a.tabs[i].look)
+    again(mut a, i)
+    a.tabs[i].top = was
+}
+
+pub fn step(mut a: App, m: Msg) {
+    match m {
+        In(what) => hear(mut a, what),
+        Go(i) => if let Some(p) = places(a).get(i) { act(mut a, p.1) },
+        Show(side) => {
+            a.side = side
+            a.query = ""
+        },
+        Query(s) => { a.query = s },
+        Seek => {
+            a.side = Files
+            a.query = ""
+            a.seeks = a.seeks + 1
+        },
+        Pick => a.asks.push(AskFolder),
+        Refresh => a.asks.push(Look),
+        Split => {
+            a.split = !a.split
+            for i in 0..<a.tabs.len() { again(mut a, i) }
+        },
+        Whole => {
+            a.whole = !a.whole
+            for i in 0..<a.tabs.len() { again(mut a, i) }
+        },
+        Next => next_change(mut a, 1),
+        Before => next_change(mut a, -1),
+        NextFile => next_file(mut a, 1),
+        BeforeFile => next_file(mut a, -1),
+        Larger | Smaller => {
+            let size = within(a.size + if m == Larger { 1.0 } else { -1.0 } - 8.5, 16.0) + 8.5
+            for i in 0..<a.tabs.len() {
+                let row = a.tabs[i].top / frame(a, a.tabs[i]).tall
+                a.tabs[i].top = row * draw.frame(1.0, 1.0, size, true, false, 1, 0).tall
+            }
+            a.size = size
+        },
+        Copy => if let Some(s) = selection(a) { a.asks.push(ToClipboard(s)) },
+        Everything => everything(mut a),
+        Keep => if a.at < a.tabs.len() { a.tabs[a.at].kept = true },
+        ToTab(i) => if i >= 0 && i < a.tabs.len() { a.at = i },
+        CloseTab(i) => close(mut a, i),
+        CloseThis => close(mut a, a.at),
+        OpenFile => if let Some(t) = a.tabs.get(a.at) && !t.sections.is_empty() {
+            let s = t.sections[t.rows.section_at(top_row(a, t))]
+            // one that is gone has nothing to open
+            if a.files.binary_search(s.path).is_some() { go_to(mut a, Plain(s.path)) }
+        },
+        Unfold => if a.at < a.tabs.len() {
+            for (i, s) in a.tabs[a.at].sections.with_index() {
+                for k in 0..<s.runs.len() { a.tabs[a.at].look.open[(i, k)] = true }
+            }
+            again(mut a, a.at)
+        },
+        Opened(name, is_repo) => {
+            a = { first() with name: name, is_repo: is_repo, side: if is_repo { Changes } else { Files }, area: a.area, split: a.split, whole: a.whole, size: a.size }
+        },
+        Found(s) => found(mut a, s),
+        FoundFiles(files) => { a.files = files },
+        Logged(log, ended) => {
+            a.log = log
+            a.log_ended = ended
+        },
+        Touched(id, files) => {
+            a.touched[id] = files
+            a.asks.push(Load(Made(id), files))
+        },
+        Loaded(of, from, sections) => loaded(mut a, of, from, sections),
+        Trouble(s) => { a.trouble = s },
+    }
+    prepare(mut a)
+}
+
+// The canvas of the tab that is shown, for tests and for dev/shot.lmn.
+pub fn board(a: App) -> List[ui.Shape] {
+    a.tabs.get(a.at).map(|t| shapes(a, t)) ?? []
+}
+
+// ---------- tests ----------
+
+fn changed(path: Str, how: git.How) -> git.Change {
+    git.made_up(how, path)
+}
+
+fn text(n: Int, but: Int) -> Bytes {
+    (0..<n).map(|i| if i % 50 == but { "changed {i}\n" } else { "line {i}\n" }).join("").to_bytes()
+}
+
+fn began() -> ui.Trial[App, Msg] {
+    let mut t = ui.start(first(), view, step)
+    t.tell(Opened("demo", true))
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abc" }, changed: [changed("src/a.go", Modified), changed("b.yaml", Untracked)], files: ["b.yaml", "src/a.go", "src/deep/c.go"] }))
+    t
+}
+
+// The answer to the last thing that was asked for.
+fn give(mut t: ui.Trial[App, Msg], sections: List[doc.Section]) {
+    let Some(Load(of, from)) = t.state.asks.last() else { panic("nothing was to be loaded") }
+    t.tell(Loaded(of, from, sections))
+}
+
+fn hears(mut t: ui.Trial[App, Msg], what: ui.Input) {
+    assert(t.hear("Diff", what))
+}
+
+// Whether the sidebar has a line that says so.
+fn lists(a: App, text: Str) -> Bool { places(a).any(|p| "{p.0}".contains("\"{text}\"")) }
+
+fn no_keys() -> ui.Held { ui.held(false, false, false) }
+
+test "a folder opens on what changed in it" {
+    let mut empty = ui.start(first(), view, step)
+    assert(empty.click("Open Folder…"))
+    assert_eq(empty.state.asks, [AskFolder])
+    let mut t = began()
+    assert(lists(t.state, "a.go"))
+    assert(lists(t.state, "All files"))
+    assert_eq(t.state.asks, [Log(200)])
+}
+
+test "a press shows a change, and another file takes its tab" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(200, 1), text(200, 7))])
+    assert(t.shows("src/a.go, 8 lines added and 8 removed"))
+    assert(t.choose("b.yaml"))
+    assert_eq(t.state.tabs.len(), 1)
+    // pressed twice, it stays
+    assert(t.choose("b.yaml"))
+    assert(t.choose("a.go"))
+    assert_eq(t.state.tabs.len(), 2)
+    assert(t.close_tab("b.yaml"))
+    assert_eq(t.state.tabs.map(|x| x.of), [Work("src/a.go", false)])
+}
+
+test "scrolling stops at the ends, and next goes from change to change" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(2000, -1), text(2000, 7))])
+    hears(mut t, ui.Sized(800.0, 400.0))
+    hears(mut t, ui.Wheel(0.0, -50.0))
+    assert_eq(t.state.tabs[0].top, 0.0)
+    let mut last = 0.0
+    for _ in 0..<20 {
+        assert(t.menu("Next Change"))
+        assert(t.state.tabs[0].top > last)
+        last = t.state.tabs[0].top
+    }
+    hears(mut t, ui.Wheel(0.0, 10000000.0))
+    let end = t.state.tabs[0].top
+    hears(mut t, ui.Pressed("End", no_keys()))
+    assert_eq(t.state.tabs[0].top, end)
+    // only what is near is kept drawn
+    assert(t.state.tabs[0].pictures.len() < 5)
+}
+
+test "a drag chooses text on one side, and it can be copied" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", "one\ntwo\nthree\n".to_bytes(), "one\n2\nthree\n".to_bytes())])
+    hears(mut t, ui.Sized(800.0, 400.0))
+    let f = frame(t.state, t.state.tabs[0])
+    let x = f.pane(false).0
+    hears(mut t, ui.Down(x, f.tall * 1.5, 1, no_keys()))
+    hears(mut t, ui.Moved(x + f.letter * 2.0, f.tall * 3.5))
+    hears(mut t, ui.Up(x + f.letter * 2.0, f.tall * 3.5))
+    assert(t.menu("Copy"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("one\n2\nth")))
+    // the other side has its own text
+    hears(mut t, ui.Down(f.pane(true).0, f.tall * 2.5, 2, no_keys()))
+    hears(mut t, ui.Up(f.pane(true).0, f.tall * 2.5))
+    assert(t.menu("Copy"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("two")))
+}
+
+test "a gap opens where it is pressed, and the place is kept" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(300, -1), text(300, 40))])
+    hears(mut t, ui.Sized(800.0, 400.0))
+    let f = frame(t.state, t.state.tabs[0])
+    let before = t.state.tabs[0].rows.rows.len()
+    hears(mut t, ui.Down(300.0, f.tall * 1.5, 1, no_keys()))
+    assert_eq(t.state.tabs[0].rows.rows.len(), before + 36)
+    hears(mut t, ui.Pressed("End", no_keys()))
+    let line = |a: App| a.tabs[0].rows.line(a.tabs[0].sections, top_row(a, a.tabs[0]), false).map(|l| l.at)
+    let was = line(t.state)
+    assert(t.menu("Whole Files"))
+    assert_eq(line(t.state), was)
+}
+
+test "a change on the disk is read again, and the rest is left" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(200, -1), text(200, 7))])
+    let asked = t.state.asks.len()
+    let s = { git.nothing() with head: t.state.head, changed: t.state.changed }
+    t.tell(Found(s))
+    assert_eq(t.state.asks.len(), asked)
+    let touched = [{ changed("src/a.go", Modified) with stamp: 5 }]
+    t.tell(Found({ s with changed: touched }))
+    assert_eq(t.state.asks.last(), Some(Load(Work("src/a.go", false), touched)))
+}
+
+test "history opens a commit and its files" {
+    let mut t = began()
+    let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, zone: 60, title: "Add it", message: "Add it" }
+    t.tell(Logged([c], true))
+    assert(t.click("History"))
+    assert(lists(t.state, "Ann, 01 Jan 2026, 0123456"))
+    assert(t.choose("Add it"))
+    assert_eq(t.state.asks.last(), Some(ListFiles(c)))
+    t.tell(Touched(c.id, [changed("x/y.go", Added)]))
+    give(mut t, [doc.section("x/y.go", "x/y.go", "A", bytes([]), text(3, -1))])
+    assert(t.shows("Add it: x/y.go, 3 lines added and 0 removed"))
+    assert(t.choose("y.go"))
+    assert_eq(t.state.asks.last(), Some(Load(PartOf(c.id, "x/y.go"), [changed("x/y.go", Added)])))
+}
+
+test "files unfold, and a search finds one" {
+    let mut t = began()
+    assert(t.click("Files"))
+    assert(!lists(t.state, "a.go"))
+    assert(t.choose("src"))
+    assert(lists(t.state, "a.go"))
+    assert(t.enter("Go to file", "scgo"))
+    assert(t.choose("c.go"))
+    assert_eq(t.state.asks.last(), Some(Read("src/deep/c.go")))
+}
