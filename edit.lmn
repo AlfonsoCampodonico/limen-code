@@ -1,0 +1,420 @@
+// A file's text while it is being changed: what typing does to it, and how to
+// take that back. A place is a line and a byte in it. Nothing here draws or
+// touches the disk.
+
+pub struct Draft {
+    // never empty. The last is what follows the last line break, often nothing
+    pub lines: List[Str],
+    // what is selected: the caret is at `to`
+    pub from: (Int, Int),
+    pub to: (Int, Int),
+    // what the file held when it was last read or written
+    pub base: Str,
+    done: List[Step],
+    undone: List[Step],
+    // the step after which the text is that on the disk, or 0 for the start
+    saved: Int,
+    steps: Int,
+}
+
+// Text that others took the place of.
+struct Step {
+    number: Int,
+    from: (Int, Int),
+    gone: List[Str],
+    came: List[Str],
+    // what was selected before
+    was: ((Int, Int), (Int, Int)),
+    // letters typed one after the other are one step
+    typed: Bool,
+}
+
+pub fn draft(lines: List[Str]) -> Draft {
+    Draft { lines: lines, from: (0, 0), to: (0, 0), base: lines.join("\n"), done: [], undone: [], saved: 0, steps: 0 }
+}
+
+pub fn text(self: Draft) -> Str { self.lines.join("\n") }
+
+// Which text this is, for `keep`.
+pub fn version(self: Draft) -> Int { self.done.last().map(|s| s.number) ?? 0 }
+
+pub fn is_dirty(self: Draft) -> Bool { self.version() != self.saved }
+
+// The disk has the text as it was at a version.
+pub fn keep(mut self: Draft, version: Int, text: Str) {
+    self.saved = version
+    self.base = text
+    // what is typed next is a step of its own
+    if let Some(s) = self.done.last() { self.done[self.done.len() - 1] = { s with typed: false } }
+}
+
+// ---------- places ----------
+
+fn sorted(self: Draft) -> ((Int, Int), (Int, Int)) {
+    if self.from <= self.to { (self.from, self.to) } else { (self.to, self.from) }
+}
+
+// How much of a line there is to be in: an old line's "\r" is of its break.
+pub fn length(line: Str) -> Int {
+    if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+}
+
+fn blank(line: Str) -> Int {
+    let b = line.to_bytes()
+    let mut i = 0
+    while i < b.len() && (b[i] == 32 || b[i] == 9) { i = i + 1 }
+    i
+}
+
+pub fn is_word(c: Int) -> Bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128
+}
+
+// The next letter's place in a line, or the one before's.
+pub fn letter_by(b: Bytes, at: Int, by: Int) -> Int {
+    let mut i = at + by
+    while i > 0 && i < b.len() && b[i] & 0xc0 == 0x80 { i = i + by }
+    i
+}
+
+// The end of the word after a place, or the start of the one before.
+pub fn word_end(b: Bytes, at: Int, by: Int) -> Int {
+    let mut i = at
+    let next = |i: Int| if by > 0 { i } else { i - 1 }
+    let there = |i: Int| next(i) >= 0 && next(i) < b.len()
+    while there(i) && !is_word(b[next(i)]) { i = i + by }
+    while there(i) && is_word(b[next(i)]) { i = i + by }
+    i
+}
+
+// ---------- changing ----------
+
+fn part(lines: List[Str], from: Int, to: Int) -> List[Str] { lines.skip(from).take(to - from) }
+
+fn swap(mut self: Draft, from: (Int, Int), to: (Int, Int), came: List[Str]) -> List[Str] {
+    let first = self.lines[from.0]
+    let last = self.lines[to.0]
+    let gone = if from.0 == to.0 { [first.slice(from.1, to.1)] } else { [first.slice(from.1, first.len())] + part(self.lines, from.0 + 1, to.0) + [last.slice(0, to.1)] }
+    let mut anew = came
+    anew[0] = first.slice(0, from.1) + anew[0]
+    let n = anew.len()
+    anew[n - 1] = anew[n - 1] + last.slice(to.1, last.len())
+    if n == to.0 - from.0 + 1 {
+        for (i, line) in anew.with_index() { self.lines[from.0 + i] = line }
+    } else {
+        self.lines = self.lines.take(from.0) + anew + self.lines.skip(to.0 + 1)
+    }
+    gone
+}
+
+fn end_of(from: (Int, Int), text: List[Str]) -> (Int, Int) {
+    let last = text[text.len() - 1]
+    if text.len() == 1 { (from.0, from.1 + last.len()) } else { (from.0 + text.len() - 1, last.len()) }
+}
+
+// Puts a text in the place of another, with the caret after it.
+fn put(mut self: Draft, from: (Int, Int), to: (Int, Int), text: Str, typed: Bool) {
+    if from == to && text == "" { return }
+    // in a file with old line ends, new lines have them too
+    let old = self.lines[0].ends_with("\r")
+    let plain = text.replace("\r\n", "\n")
+    let came = if old { plain.replace("\n", "\r\n") } else { plain }.split("\n")
+    let was = (self.from, self.to)
+    let gone = self.swap(from, to, came)
+    self.from = end_of(from, came)
+    self.to = self.from
+    self.undone = []
+    self.steps = self.steps + 1
+    if typed && from == to && came.len() == 1 && let Some(s) = self.done.last() && s.typed && s.number != self.saved && end_of(s.from, s.came) == from && s.came.len() == 1 && !(text == " " && !s.came[0].ends_with(" ")) {
+        self.done[self.done.len() - 1] = { s with came: [s.came[0] + came[0]], number: self.steps }
+        return
+    }
+    self.done.push(Step { number: self.steps, from: from, gone: gone, came: came, was: was, typed: typed && came.len() == 1 })
+}
+
+pub fn undo(mut self: Draft) {
+    let Some(s) = self.done.pop() else { return }
+    let _ = self.swap(s.from, end_of(s.from, s.came), s.gone)
+    self.from = s.was.0
+    self.to = s.was.1
+    self.undone.push(s)
+}
+
+pub fn redo(mut self: Draft) {
+    let Some(s) = self.undone.pop() else { return }
+    let _ = self.swap(s.from, end_of(s.from, s.gone), s.came)
+    self.from = end_of(s.from, s.came)
+    self.to = self.from
+    self.done.push({ s with typed: false })
+}
+
+pub fn can_undo(self: Draft) -> Bool { !self.done.is_empty() }
+
+pub fn can_redo(self: Draft) -> Bool { !self.undone.is_empty() }
+
+// Writes a text where the caret is, over what is selected.
+pub fn write(mut self: Draft, text: Str) {
+    let (from, to) = self.sorted()
+    self.put(from, to, text, text.len() < 5)
+}
+
+// What a line is moved in by: a tab, or as many spaces as the file has.
+pub fn unit(self: Draft) -> Str {
+    let mut least = 100
+    for line in self.lines.take(400) {
+        if line.starts_with("\t") { return "\t" }
+        let n = blank(line)
+        if n > 1 && n < length(line) { least = least.min(n) }
+    }
+    if least == 2 { "  " } else { "    " }
+}
+
+pub fn enter(mut self: Draft) {
+    let (from, to) = self.sorted()
+    let line = self.lines[from.0]
+    let before = line.slice(0, from.1)
+    let lead = before.slice(0, blank(before))
+    let end = before.trim()
+    let opens = end.ends_with("\{") || end.ends_with("[") || end.ends_with("(")
+    let after = self.lines[to.0].slice(to.1, self.lines[to.0].len()).trim()
+    let closes = after.starts_with("\}") || after.starts_with("]") || after.starts_with(")")
+    let more = if opens || end.ends_with(":") { self.unit() } else { "" }
+    if opens && closes {
+        // the closing one goes on a line of its own
+        self.put(from, to, "\n{lead}{more}\n{lead}", false)
+        let at = from.0 + 1
+        self.from = (at, length(self.lines[at]))
+        self.to = self.from
+    } else {
+        self.put(from, to, "\n{lead}{more}", false)
+    }
+}
+
+// Takes away what is selected, or else a letter, a word ("word") or what is
+// left of the line ("line"), after the caret or before it.
+pub fn erase(mut self: Draft, what: Str, by: Int) {
+    let (from, to) = self.sorted()
+    if from != to {
+        self.put(from, to, "", false)
+        return
+    }
+    let (line, at) = self.to
+    let b = self.lines[line].slice(0, length(self.lines[line])).to_bytes()
+    let there = if by < 0 && at == 0 {
+        if line == 0 { return }
+        (line - 1, length(self.lines[line - 1]))
+    } else if by > 0 && at >= b.len() {
+        if line == self.lines.len() - 1 { return }
+        (line + 1, 0)
+    } else {
+        (line, match what {
+            "word" => word_end(b, at, by),
+            "line" => if by < 0 { 0 } else { b.len() },
+            _ => {
+                // in the room before a line, as much as Tab puts there
+                let n = self.unit().len()
+                if by < 0 && n > 1 && at % n == 0 && b.slice(0, at).to_str().trim() == "" { at - n } else { letter_by(b, at, by) }
+            },
+        })
+    }
+    if by < 0 { self.put(there, self.to, "", false) } else { self.put(self.to, there, "", false) }
+}
+
+// The lines that are selected, not one the selection only touches the start of.
+fn block(self: Draft) -> (Int, Int) {
+    let (from, to) = self.sorted()
+    (from.0, if to.0 > from.0 && to.1 == 0 { to.0 - 1 } else { to.0 })
+}
+
+// Puts others in the place of whole lines, and keeps the selection about
+// where it was, by how many lines further.
+fn relined(mut self: Draft, first: Int, last: Int, lines: List[Str], by: Int) {
+    let (from, to) = (self.from, self.to)
+    let old = |p: (Int, Int)| if p.0 >= first && p.0 <= last { self.lines[p.0].len() } else { -1 }
+    let (a, b) = (old(from), old(to))
+    self.put((first, 0), (last, self.lines[last].len()), lines.map(|l| l.slice(0, length(l))).join("\n") + (if self.lines[last].ends_with("\r") { "\r" } else { "" }), false)
+    let all = self.lines
+    let moved = |p: (Int, Int), was: Int| {
+        let line = (p.0 + by).max(0).min(all.len() - 1)
+        // from the line's end the place is the same
+        let more = if was < 0 || by != 0 || p.1 == 0 { 0 } else { all[line].len() - was }
+        (line, (p.1 + more).max(0).min(length(all[line])))
+    }
+    self.from = moved(from, a)
+    self.to = moved(to, b)
+}
+
+pub fn tab(mut self: Draft, back: Bool) {
+    let unit = self.unit()
+    let (first, last) = self.block()
+    if !back && first == last {
+        // up to the next stop
+        let at = self.sorted().0.1
+        self.write(if unit == "\t" { unit } else { unit.slice(0, unit.len() - at % unit.len()) })
+        return
+    }
+    self.relined(first, last, part(self.lines, first, last + 1).map(|l| if back {
+        if l.starts_with("\t") { l.slice(1, l.len()) } else { l.slice(blank(l).min(unit.len()), l.len()) }
+    } else if l.trim() == "" { l } else { unit + l }), 0)
+}
+
+// Moves the lines one up or down.
+pub fn shift(mut self: Draft, by: Int) {
+    let (first, last) = self.block()
+    if first + by < 0 || last + by >= self.lines.len() { return }
+    let some = part(self.lines, first, last + 1)
+    if by < 0 {
+        self.relined(first - 1, last, some + [self.lines[first - 1]], by)
+    } else {
+        self.relined(first, last + 1, [self.lines[last + 1]] + some, by)
+    }
+}
+
+// Writes the lines a second time, and goes to the upper or the lower ones.
+pub fn double(mut self: Draft, by: Int) {
+    let (first, last) = self.block()
+    let some = part(self.lines, first, last + 1)
+    self.relined(first, last, some + some, if by > 0 { some.len() } else { 0 })
+}
+
+pub fn drop_lines(mut self: Draft) {
+    let (first, last) = self.block()
+    let at = self.to.1
+    if last + 1 < self.lines.len() {
+        self.put((first, 0), (last + 1, 0), "", false)
+    } else if first > 0 {
+        self.put((first - 1, length(self.lines[first - 1])), (last, self.lines[last].len()), "", false)
+    } else {
+        self.put((0, 0), (last, self.lines[last].len()), "", false)
+    }
+    let line = first.min(self.lines.len() - 1)
+    self.from = (line, at.min(length(self.lines[line])))
+    self.to = self.from
+}
+
+// Makes the lines comments, or no more if all of them are.
+pub fn comment(mut self: Draft, sign: Str) {
+    let (first, last) = self.block()
+    let some = part(self.lines, first, last + 1)
+    let full = some.filter(|l| l.trim() != "")
+    if sign == "" || full.is_empty() { return }
+    let off = full.all(|l| l.trim().starts_with(sign))
+    let least = full.map(|l| blank(l)).min() ?? 0
+    self.relined(first, last, some.map(|l| {
+        if l.trim() == "" { return l }
+        if !off { return "{l.slice(0, least)}{sign} {l.slice(least, l.len())}" }
+        let rest = l.slice(blank(l) + sign.len(), l.len())
+        l.slice(0, blank(l)) + (if rest.starts_with(" ") { rest.slice(1, rest.len()) } else { rest })
+    }), 0)
+}
+
+// ---------- tests ----------
+
+fn at(text: Str, from: (Int, Int), to: (Int, Int)) -> Draft {
+    { draft(text.split("\n")) with from: from, to: to }
+}
+
+test "typing is one step a word, and can be taken back" {
+    let mut d = at("a\nb", (0, 1), (0, 1))
+    for c in ["o", "n", "e", " ", "t", "w", "o"] { d.write(c) }
+    assert_eq(d.text(), "aone two\nb")
+    d.undo()
+    assert_eq((d.text(), d.to), ("aone\nb", (0, 4)))
+    d.undo()
+    assert_eq((d.text(), d.is_dirty()), ("a\nb", false))
+    d.redo()
+    d.redo()
+    assert_eq((d.text(), d.to), ("aone two\nb", (0, 8)))
+    d.keep(d.version(), d.text())
+    assert(!d.is_dirty())
+    d.write("!")
+    assert(d.is_dirty())
+    d.undo()
+    assert_eq((d.text(), d.is_dirty()), ("aone two\nb", false))
+}
+
+test "a new line goes in as far as the one before" {
+    let mut d = at("  if x \{\}", (0, 8), (0, 8))
+    d.enter()
+    assert_eq((d.text(), d.to), ("  if x \{\n    \n  \}", (1, 4)))
+    d.write("y")
+    d.enter()
+    assert_eq(d.lines[2], "    ")
+    // a file with old line ends keeps them
+    let mut old = at("a\r\nb\r\n", (0, 1), (0, 1))
+    old.enter()
+    assert_eq(old.text(), "a\r\n\r\nb\r\n")
+    old.erase("", -1)
+    assert_eq(old.text(), "a\r\nb\r\n")
+}
+
+test "erasing" for (what, by, from, want) in [("", -1, (1, 0), "one twoé"), ("", 1, (0, 2), "on two\né"), ("word", -1, (0, 6), "one o\né"), ("word", 1, (0, 3), "one\né"), ("line", -1, (0, 4), "two\né"), ("", -1, (1, 2), "one two\n")] {
+    let mut d = at("one two\né", from, from)
+    d.erase(what, by)
+    assert_eq(d.text(), want)
+}
+
+test "whole lines" {
+    let mut d = at("a\n  b\nc", (0, 1), (1, 3))
+    d.tab(false)
+    assert_eq((d.text(), d.from, d.to), ("  a\n    b\nc", (0, 3), (1, 5)))
+    d.tab(true)
+    d.tab(true)
+    assert_eq(d.text(), "a\nb\nc")
+    d.shift(1)
+    assert_eq((d.text(), d.from.0, d.to.0), ("c\na\nb", 1, 2))
+    d.shift(1)
+    d.shift(-1)
+    assert_eq(d.text(), "a\nb\nc")
+    d.comment("//")
+    assert_eq(d.text(), "// a\n// b\nc")
+    d.comment("//")
+    d.double(1)
+    assert_eq((d.text(), d.to.0), ("a\nb\na\nb\nc", 3))
+    d.drop_lines()
+    assert_eq((d.text(), d.to.0), ("a\nb\nc", 2))
+    d.drop_lines()
+    d.drop_lines()
+    d.drop_lines()
+    assert_eq(d.lines, [""])
+    for _ in 0..<20 { d.undo() }
+    assert_eq(d.text(), "a\n  b\nc")
+}
+
+// Whatever is done to a text, it can all be taken back and done again.
+test "any steps can be taken back" (rand: Rand) {
+    for _ in 0..<300 {
+        let start = "fn a() \{\r\n    b\n\}\nlast é".split("\n")
+        let mut d = draft(start)
+        for _ in 0..<30 {
+            let spot = |r: Rand| {
+                let line = r.int(0, d.lines.len())
+                let n = length(d.lines[line])
+                let i = r.int(0, n + 1)
+                (line, if i < n && d.lines[line].to_bytes()[i] & 0xc0 == 0x80 { i - 1 } else { i })
+            }
+            d.from = spot(rand)
+            d.to = if rand.int(0, 2) == 0 { d.from } else { spot(rand) }
+            match rand.int(0, 11) {
+                0 => d.write("x"),
+                1 => d.write("one\ntwo"),
+                2 => d.enter(),
+                3 => d.erase("", -1),
+                4 => d.erase("word", 1),
+                5 => d.tab(rand.int(0, 2) == 0),
+                6 => d.shift(1),
+                7 => d.shift(-1),
+                8 => d.double(1),
+                9 => d.comment("#"),
+                _ => d.drop_lines(),
+            }
+            assert(d.lines.len() > 0 && d.to.0 < d.lines.len() && d.to.1 <= length(d.lines[d.to.0]))
+        }
+        let end = d.lines
+        while d.can_undo() { d.undo() }
+        assert_eq(d.lines, start)
+        assert(!d.is_dirty())
+        while d.can_redo() { d.redo() }
+        assert_eq(d.lines, end)
+    }
+}

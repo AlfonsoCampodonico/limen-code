@@ -32,7 +32,7 @@ pub fn strip() -> Float { 14.0 }
 fn body(self: Frame) -> Float { self.width - strip() }
 
 // The room for a line's number.
-fn gutter(self: Frame) -> Float { (self.digits + 2).to_float() * self.letter }
+pub fn gutter(self: Frame) -> Float { (self.digits + 2).to_float() * self.letter }
 
 // Where the new text's numbers stand, in one column.
 fn second(self: Frame) -> Float {
@@ -72,10 +72,10 @@ fn ink(p: paint.Paint) -> ui.Ink {
 
 pub fn mark_ink(mark: Str) -> ui.Ink {
     match mark {
-        "A" | "?" => ui.Green,
+        "A" | "U" => ui.Green,
         "D" => ui.Red,
         "R" => ui.Blue,
-        "U" => ui.Purple,
+        "!" => ui.Purple,
         _ => ui.Orange,
     }
 }
@@ -96,6 +96,16 @@ pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int) -> 
         for r in from..<to {
             if let Same(..) | Changed(..) = l.rows[r] {
                 out.push(ui.Box(half, (r - from).to_float() * f.tall, 1.0, f.tall, ui.Sheer(ui.Grey, 0.3)))
+            }
+        }
+    }
+    if f.plain {
+        // where lines went and nothing came there is a mark between two
+        for b in l.blocks {
+            if !b.came && b.from >= from && b.from <= to {
+                let y = (b.from - from).to_float() * f.tall
+                let x = f.gutter()
+                out.push(ui.Fill([(x, y - 4.0), (x + 6.0, y), (x, y + 4.0)], ui.Red))
             }
         }
     }
@@ -123,6 +133,12 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
                 number(f, f.second(), middle, b, ui.Faint, mut out)
             }
             side(f, s, false, b, [], false, middle, mut out)
+        },
+        Changed(i, k, ..) if f.plain => if let Some(line) = l.line(sections, r, false) {
+            number(f, 0.0, middle, line.at, ui.Faint, mut out)
+            // blue for a line that was another, green for one that is new
+            out.push(ui.Box(f.gutter(), y, 3.0, f.tall, if sections[i].runs[k].n > 0 { ui.Blue } else { ui.Green }))
+            side(f, sections[i], false, line.at, [], false, middle, mut out)
         },
         Changed(i, ..) => {
             for old in [true, false] {

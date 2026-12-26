@@ -3,8 +3,11 @@
 // from outside it puts in `asks`, and the answers come back as messages.
 use diff
 use doc
+use edit
 use draw
+use find
 use git
+use paint
 use time
 use ui
 
@@ -21,29 +24,88 @@ pub struct App {
     // the files of the commits that were opened
     touched: Map[Str, List[git.Change]],
     side: Side,
-    // what is unfolded in the sidebar: commits by name, folders by path
+    // the sidebar is put away
+    hidden: Bool,
+    // what is unfolded in the sidebar: commits by name, folders by path, and
+    // what is folded that begins open: parts of the list, and files of a search
     open: Map[Str, Bool],
+    shut: Map[Str, Bool],
+    // the sidebar's lines, made again when something in them may be new
+    list: List[(ui.Place, Act)],
     query: Str,
+    // what was last looked for in all files, and where it is
+    sought: Str,
+    results: List[find.Found],
+    searching: Bool,
     // goes up each time the search field is to have the keys
     seeks: Int,
     tabs: List[Tab],
     at: Int,
+    // what was closed, the last one last, and files shown lately, the last first
+    closed: List[Target],
+    recent: List[Str],
     split: Bool,
     whole: Bool,
     size: Float,
-    // the canvas's
+    // the canvas's, without the bar under it
     area: (Float, Float),
+    over: Option[Over],
+    // what is looked for in the tab that is shown, and where it is
+    matches: List[Match],
     drag: Drag,
     trouble: Str,
+    // files that were changed here, by path, also once they are saved
+    drafts: Map[Str, edit.Draft],
+    // the window goes once nothing is left to save
+    leaving: Bool,
+    // what waits until all is saved
+    after: Option[Msg],
     waiting: Bool,
+    // the column the caret keeps as it goes up and down, or -1
+    goal: Int,
     // what the worker is to do, in order
     pub asks: List[Ask],
 }
 
 pub enum Side {
-    Changes,
-    History,
-    Files,
+    Explorer,
+    Search,
+    // what changed, and the commits
+    Source,
+}
+
+// What stands over the text and has the keys.
+struct Over {
+    // a question, in place of the field
+    title: Str,
+    // files, commands or lines to pick from, or else a text to find
+    picks: Bool,
+    // whether its field has the keys: a text can stay found without
+    typing: Bool,
+    text: Str,
+    from: Int,
+    to: Int,
+    // which pick or match is the one, and the first pick in sight
+    at: Int,
+    top: Int,
+    list: List[Choice],
+}
+
+struct Choice {
+    text: Str,
+    // the bytes of it that were typed
+    marked: List[Int],
+    // smaller, at the end
+    note: Str,
+    does: Option[Msg],
+}
+
+struct Match {
+    section: Int,
+    old: Bool,
+    line: Int,
+    from: Int,
+    to: Int,
 }
 
 enum Drag {
@@ -83,9 +145,12 @@ struct Tab {
     pictures: Map[Int, ui.Picture],
     strip: Option[ui.Picture],
     frame: Option[draw.Frame],
+    // where to go once it is there: a line, and from which byte to which
+    wanted: Option[(Int, Int, Int)],
 }
 
 // From one place to another on one side, each a row and a byte in its line.
+// With both the same it is only where the caret is.
 struct Selected {
     old: Bool,
     from: (Int, Int),
@@ -100,7 +165,14 @@ pub enum Ask {
     // the changes to compare, for this tab
     Load(Target, List[git.Change]),
     Read(Str),
+    // a text to find in all files
+    Search(Str),
     ToClipboard(Str),
+    Paste,
+    // a file, what it is to hold, what it held when it was read, if that
+    // matters, and which version of the text this is
+    Save(Str, Str, Option[Str], Int),
+    Create(Str),
 }
 
 pub enum Msg {
@@ -108,7 +180,13 @@ pub enum Msg {
     Go(Int),
     Show(Side),
     Query(Str),
-    Seek,
+    // the lists over the text, by what their field begins with
+    Quick(Str),
+    Find,
+    FindNext,
+    FindBefore,
+    SearchAll,
+    ToggleSide,
     Pick,
     Refresh,
     Split,
@@ -121,8 +199,38 @@ pub enum Msg {
     Smaller,
     Copy,
     Everything,
+    // to what is written
+    Undo,
+    Redo,
+    Cut,
+    PasteHere,
+    Comment,
+    DropLines,
+    MoveLines(Int),
+    CopyLines(Int),
+    SaveThis,
+    SaveAll,
+    // over what is on the disk by now
+    Overwrite(Str),
+    // forgets what was changed and not saved
+    Discard(List[Str]),
+    NewFile(Str),
+    // one after the other
+    All(List[Msg]),
+    Leave,
+    // once nothing is left to save
+    After(Msg),
     Keep,
     ToTab(Int),
+    TabBy(Int),
+    // a file, and a line of it with what to select there, or -1
+    Visit(Str, Int, Int, Int),
+    Reveal(Target),
+    ToLine(Int),
+    Put(Str),
+    CloseAll,
+    Reopen,
+    Zoom,
     CloseTab(Int),
     CloseThis,
     OpenFile,
@@ -131,9 +239,14 @@ pub enum Msg {
     Opened(Str, Bool),
     Found(git.Status),
     FoundFiles(List[Str]),
+    Results(Str, List[find.Found]),
     Logged(List[git.Commit], Bool),
     Touched(Str, List[git.Change]),
     Loaded(Target, List[git.Change], List[doc.Section]),
+    Pasted(Str),
+    Saved(Str, Int, Str),
+    Clash(Str),
+    Created(Str),
     Trouble(Str),
 }
 
@@ -148,19 +261,33 @@ pub fn first() -> App {
         log: [],
         log_ended: false,
         touched: map(),
-        side: Changes,
+        side: Source,
+        hidden: false,
         open: map(),
+        shut: map(),
+        list: [],
         query: "",
+        sought: "",
+        results: [],
+        searching: false,
         seeks: 0,
         tabs: [],
         at: 0,
+        closed: [],
+        recent: [],
         split: true,
         whole: false,
         size: 12.5,
         area: (900.0, 600.0),
+        over: None,
+        matches: [],
         drag: Nothing,
         trouble: "",
+        drafts: map(),
+        leaving: false,
+        after: None,
         waiting: false,
+        goal: -1,
         asks: [],
     }
 }
@@ -179,6 +306,10 @@ enum Act {
     // shows a commit, and folds or unfolds its files
     Commit(git.Commit),
     More,
+    // folds or unfolds what begins open
+    Turn(Str),
+    // a line of a file
+    Line(Str, find.Hit),
 }
 
 fn base(path: Str) -> Str {
@@ -195,14 +326,15 @@ pub fn letter(h: git.How) -> Str {
         Deleted => "D",
         Modified => "M",
         Renamed => "R",
-        Conflicted => "U",
-        Untracked => "?",
+        Conflicted => "!",
+        // as VSCode has it
+        Untracked => "U",
     }
 }
 
 fn file_line(c: git.Change) -> ui.Place {
     let mark = letter(c.how)
-    ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), folder(c.path)))
+    ui.WithMenu(ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), folder(c.path))))
 }
 
 fn places(a: App) -> List[(ui.Place, Act)] {
@@ -210,9 +342,13 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         return [(ui.Section("No folder open"), Stay)]
     }
     match a.side {
-        Changes => changes(a),
-        History => history(a),
-        Files => files(a),
+        Explorer => files(a),
+        Search => results(a),
+        Source => {
+            let mut out = changes(a)
+            history(a, mut out)
+            out
+        },
     }
 }
 
@@ -223,38 +359,52 @@ fn has(text: Str, query: Str) -> Bool {
 fn changes(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
-    for (title, all, staged) in [("Staged", a.staged, true), ("Changes", a.changed, false)] {
+    for (title, all, staged) in [("Staged Changes", a.staged, true), ("Changes", a.changed, false)] {
         let some = all.filter(|c| has(c.path, q))
         if some.is_empty() { continue }
-        out.push((ui.Section(title), Stay))
-        if some.len() > 1 && q == "" {
-            out.push((ui.Counted(ui.Copies, "All files", "{all.len()}"), To(AllWork(staged))))
-        }
+        let open = !a.shut.contains(title)
+        out.push((ui.Fold(open, ui.Section("{title} ({some.len()})")), Turn(title)))
+        if !open { continue }
+        if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
         for c in some { out.push((file_line(c), To(Work(c.path, staged)))) }
     }
     if out.is_empty() {
-        let words = if !a.is_repo { "Not a git repository" } else if q != "" { "Nothing found" } else { "No changes" }
-        out.push((ui.Section(words), Stay))
+        out.push((ui.Section(if !a.is_repo { "Not a git repository" } else if q != "" { "No such changes" } else { "No changes" }), Stay))
     }
     out
 }
 
-fn history(a: App) -> List[(ui.Place, Act)] {
+fn history(a: App, mut out: List[(ui.Place, Act)]) {
+    if !a.is_repo { return }
     let q = a.query.to_lower()
-    let mut out: List[(ui.Place, Act)] = []
+    let open = !a.shut.contains("Commits")
+    out.push((ui.Fold(open, ui.Section("Commits")), Turn("Commits")))
+    if !open { return }
     for c in a.log {
         if q != "" && !has(c.title, q) && !has(c.author, q) && !c.id.starts_with(q) { continue }
-        let open = a.open.contains(c.id)
-        out.push((ui.Fold(open, ui.Noted(c.title, "{c.author}, {day(c)}, {c.id.slice(0, 7)}")), Commit(c)))
-        if open {
+        let unfolded = a.open.contains(c.id)
+        out.push((ui.WithMenu(ui.Fold(unfolded, ui.Noted(c.title, "{c.author}, {day(c)}, {c.id.slice(0, 7)}"))), Commit(c)))
+        if unfolded {
             for f in a.touched.get(c.id) ?? [] { out.push((ui.Under(1, file_line(f)), To(PartOf(c.id, f.path)))) }
         }
     }
     if !a.log_ended && a.log.len() > 0 {
         out.push((ui.Place(ui.Icon.Down, "Older commits"), More))
     }
-    if out.is_empty() {
-        out.push((ui.Section(if q != "" { "Nothing found" } else { "No commits" }), Stay))
+}
+
+// What a search of all files found, by file.
+fn results(a: App) -> List[(ui.Place, Act)] {
+    if a.sought == "" { return [(ui.Section("Type to search in all files"), Stay)] }
+    let lines = a.results.sum_by(|f| f.lines.len())
+    let words = if a.searching { "Searching…" } else if lines == 0 { "No results for “{a.sought}”" } else { "{many(lines, "line")} in {many(a.results.len(), "file")} with “{a.sought}”" }
+    let mut out: List[(ui.Place, Act)] = [(ui.Section(words), Stay)]
+    for f in a.results {
+        let key = "search:{f.path}"
+        let open = !a.shut.contains(key)
+        out.push((ui.WithMenu(ui.Fold(open, ui.Counted(ui.Document, base(f.path), "{f.lines.len()}"))), Turn(key)))
+        if !open { continue }
+        for l in f.lines { out.push((ui.Under(1, ui.Counted(ui.Letters("·"), l.text, "{l.line + 1}")), Line(f.path, l))) }
     }
     out
 }
@@ -263,44 +413,59 @@ fn day(c: git.Commit) -> Str {
     time.format_at(time.seconds(c.time), c.zone.with_unit(min), "%d %b %Y")
 }
 
-// How well a path answers a search, higher for better, `None` when it does
-// not: its letters are all there, in order, and best together in the name.
-fn answers(path: Str, query: Str) -> Option[Int] {
-    let low = path.to_lower()
-    if base(low).starts_with(query) { return Some(4000 - path.len()) }
-    if base(low).contains(query) { return Some(3000 - path.len()) }
-    if low.contains(query) { return Some(2000 - path.len()) }
-    let (p, q) = (low.to_bytes(), query.to_bytes())
-    let mut i = 0
-    for k in 0..<p.len() {
-        if i < q.len() && p[k] == q[i] { i = i + 1 }
-    }
-    if i == q.len() { Some(1000 - path.len()) } else { None }
-}
-
 fn files(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower().replace(" ", "")
     let mut out: List[(ui.Place, Act)] = []
+    let marks = marks(a)
     if q != "" {
-        let mut found: List[(Int, Str)] = []
-        for f in a.files {
-            if let Some(n) = answers(f, q) { found.push((-n, f)) }
-        }
-        for (_, f) in found.sort().take(200) {
-            out.push((ui.Counted(ui.Document, base(f), folder(f)), To(Plain(f))))
+        for (f, _) in best(a.files, q, 200) {
+            out.push((ui.WithMenu(inked(marks, f, ui.Counted(ui.Document, base(f), folder(f)))), To(Plain(f))))
         }
         if out.is_empty() { out.push((ui.Section("Nothing found"), Stay)) }
         return out
     }
+    out.push((ui.Section(a.name), Stay))
     // the paths are sorted, so a folder's files are together; those of a
     // folder that is shut are passed over
-    branch(a, "", 0, a.files.len(), 0, mut out)
+    branch(a, marks, "", 0, a.files.len(), 0, mut out)
     out
+}
+
+// The names that answer a search best, and which of their bytes do.
+fn best(names: List[Str], low: Str, n: Int) -> List[(Str, List[Int])] {
+    let mut found: List[(Int, Str, List[Int])] = []
+    for f in names {
+        if let Some((score, at)) = find.rank(f, low) { found.push((-score, f, at)) }
+    }
+    found.sort().take(n).map(|x| (x.1, x.2))
+}
+
+// The letters of the files that changed, and of the folders they are in.
+fn marks(a: App) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    for c in a.staged + a.changed {
+        let mark = letter(c.how)
+        out[c.path] = mark
+        let mut up = folder(c.path)
+        while up != "" {
+            let key = "{up}/"
+            out[key] = if (out.get(key) ?? mark) == mark { mark } else { "M" }
+            up = folder(up)
+        }
+    }
+    out
+}
+
+fn inked(marks: Map[Str, Str], path: Str, p: ui.Place) -> ui.Place {
+    match marks.get(path) {
+        Some(mark) => ui.Inked(draw.mark_ink(mark), p),
+        None => p,
+    }
 }
 
 // The entries of one folder, whose files are `from` to `to` in the list:
 // folders first, then files.
-fn branch(a: App, under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.Place, Act)]) {
+fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.Place, Act)]) {
     let mut names: List[ui.Place] = []
     let mut acts: List[Act] = []
     let mut i = from
@@ -313,12 +478,15 @@ fn branch(a: App, under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.
                 let mut last = i + 1
                 while last < to && a.files[last].starts_with(path) { last = last + 1 }
                 let open = a.open.contains(path)
-                out.push((ui.Under(steps, ui.Fold(open, ui.Place(ui.Folder, rest.slice(0, end)))), Fold(path)))
-                if open { branch(a, path, i, last, steps + 1, mut out) }
+                out.push((ui.WithMenu(ui.Under(steps, ui.Fold(open, inked(marks, path, if marks.contains(path) { ui.Counted(ui.Folder, rest.slice(0, end), "●") } else { ui.Place(ui.Folder, rest.slice(0, end)) })))), Fold(path)))
+                if open { branch(a, marks, path, i, last, steps + 1, mut out) }
                 i = last
             },
             None => {
-                names.push(ui.Under(steps, ui.Place(ui.Document, rest)))
+                names.push(ui.WithMenu(ui.Under(steps, inked(marks, f, match marks.get(f) {
+                    Some(mark) => ui.Counted(ui.Document, rest, mark),
+                    None => ui.Place(ui.Document, rest),
+                }))))
                 acts.push(To(Plain(f)))
                 i = i + 1
             },
@@ -331,8 +499,8 @@ fn branch(a: App, under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.
 
 fn title(t: Target) -> Str {
     match t {
-        Work(path, staged) => if staged { "{base(path)} (staged)" } else { base(path) },
-        AllWork(staged) => if staged { "All staged" } else { "All changes" },
+        Work(path, staged) => "{base(path)} ({if staged { "Index" } else { "Working Tree" }})",
+        AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
         Made(id) => id.slice(0, 7),
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
         Plain(path) => base(path),
@@ -349,57 +517,95 @@ fn icon(t: Target) -> ui.Icon {
 
 pub fn view(a: App) -> ui.Node[Msg] {
     let shown = a.tabs.get(a.at)
-    let list = places(a)
     let at = match shown {
-        Some(t) => list.with_index().find(|p| match p.1.1 {
+        Some(t) => a.list.with_index().find(|p| match p.1.1 {
             To(x) => x == t.of,
             Commit(c) => Made(c.id) == t.of,
             _ => false,
         }).map(|p| p.0) ?? -1,
         None => -1,
     }
-    let page = match shown {
-        Some(t) => ui.Column([
-            ui.Canvas(ui.board(shapes(a, t)), "Diff", [
-                if t.selected.is_some() { ui.Item("Copy", "C", Copy) } else { ui.Off(ui.Item("Copy", "C", Copy)) },
+    // a window that shows a drawing alone starts large, and has it to its edges
+    let page = if a.name == "" {
+        ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i))
+    } else {
+        let menu = if shown.is_some() {
+            [
+                usable(free_section(a).is_some(), ui.Item("Cut", "X", Cut)),
+                usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)),
+                usable(free_section(a).is_some(), ui.Item("Paste", "V", PasteHere)),
+                ui.Line,
                 ui.Item("Open File", "", OpenFile),
                 ui.Item("Show All Lines", "", Unfold),
-            ], |i| In(i)),
-            ui.Note(status(a, t)),
-        ]),
-        // a window that starts with a drawing alone starts large
-        None if a.name == "" => ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i)),
-        None => ui.Column(welcome(a)),
+                ui.Line,
+                ui.Item("Command Palette…", "shift+P", Quick(">")),
+            ]
+        } else { [] }
+        ui.Canvas({ ui.board(board(a)) with edit: field(a) }, "Diff", menu, |i| In(i))
     }
-    let searched = ui.Searched(a.query, match a.side {
-        Changes => "Filter changes",
-        History => "Filter commits",
-        Files => "Go to file",
-    }, |s| Query(s), ui.Searching(a.seeks, page))
-    let sided = ui.Sidebar(list.map(|p| p.0), at, |i| Go(i), searched)
-    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), title(t.of))), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
-    let branch = if a.name == "" || !a.is_repo { "" } else if a.head.branch != "" { a.head.branch } else { a.head.commit.slice(0, 7) }
-    let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, branch, tabbed)
-    ui.Menus(menus(a), ui.Toolbar([
-        ui.Mode(ui.Pencil, "Changes", a.side == Changes, Show(Changes)),
-        ui.Mode(ui.Clock, "History", a.side == History, Show(History)),
-        ui.Mode(ui.Folder, "Files", a.side == Files, Show(Files)),
+    let sided = if a.hidden { page } else {
+        ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
+            Explorer => "Filter files",
+            Search => "Search",
+            Source => "Filter changes and commits",
+        }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), page))))
+    }
+    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(t.of) } else { "● {title(t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
+    let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
+    ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar([
+        ui.Mode(ui.Copies, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
+        ui.Mode(ui.Lens, "Search", a.side == Side.Search && !a.hidden, Show(Side.Search)),
+        ui.Mode(ui.Web, "Source Control", a.side == Source && !a.hidden, Show(Source)),
         ui.Space,
-        ui.Action(ui.Icon.Up, "Previous change", Before),
-        ui.Action(ui.Icon.Down, "Next change", Next),
+        changes_or_file(a),
+        ui.Action(ui.Icon.Up, "Previous Change", Before),
+        ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
-        ui.Toggle(ui.Grid, "Side by side", a.split, Split),
-        ui.Toggle(ui.Sheet, "Whole files", a.whole, Whole),
+        ui.Toggle(ui.Columns, "Side by Side", a.split, Split),
+        ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole),
     ], titled))
 }
 
-fn welcome(a: App) -> List[ui.Node[Msg]] {
-    let mut out: List[ui.Node[Msg]] = [
-        ui.Heading(a.name),
-        ui.Label(if !a.is_repo { "Pick a file at the left." } else if a.staged.len() + a.changed.len() == 0 { "Nothing has changed since the last commit." } else { "Pick a change at the left." }),
+// Between a file and what changed in it, as VSCode has beside its tabs.
+fn changes_or_file(a: App) -> ui.Tool[Msg] {
+    let path = this_file(a)
+    match a.tabs.get(a.at).map(|t| t.of) {
+        Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
+        Some(Plain(_)) | None => ui.NoAction(ui.Copies, "Open Changes"),
+        _ => ui.Action(ui.Document, "Open File", OpenFile),
+    }
+}
+
+fn branch_name(a: App) -> Str {
+    if !a.is_repo { "" } else if a.head.branch != "" { a.head.branch } else { a.head.commit.slice(0, 7) }
+}
+
+fn usable(yes: Bool, e: ui.Entry[Msg]) -> ui.Entry[Msg] {
+    if yes { e } else { ui.Off(e) }
+}
+
+// The menu of a line of the sidebar.
+fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
+    let Some(p) = a.list.get(i) else { return [] }
+    let of_file = |path: Str| [
+        usable(a.files.binary_search(path).is_some(), ui.Item("Open File", "", Visit(path, -1, 0, 0))),
+        usable(a.changed.any(|c| c.path == path), ui.Item("Open Changes", "", Reveal(Work(path, false)))),
+        ui.Line,
+        ui.Item("Copy Relative Path", "", Put(path)),
     ]
-    if a.trouble != "" { out.push(ui.Note(a.trouble)) }
-    out
+    match p.1 {
+        To(Work(path, _)) | To(Plain(path)) => of_file(path),
+        To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
+        Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
+        Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
+        Commit(c) => [
+            ui.Item("Open Changes", "", Reveal(Made(c.id))),
+            ui.Line,
+            ui.Item("Copy Commit ID", "", Put(c.id)),
+            ui.Item("Copy Commit Message", "", Put(c.message)),
+        ],
+        _ => [],
+    }
 }
 
 // Where the button of the start page is.
@@ -420,7 +626,7 @@ fn start(a: App) -> List[ui.Shape] {
         line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
         ui.Box(x, y, wide, tall, ui.Accent),
         line(y + tall / 2.0, "Open Folder…", ui.Rgb(255, 255, 255)),
-        line(y + tall + 34.0, "It only reads the folder you pick. It never writes, runs no other program and has no network.", ui.Faint),
+        line(y + tall + 34.0, "It only writes the files you save. It runs no other program and has no network.", ui.Faint),
     ]
     if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
     out
@@ -430,64 +636,150 @@ fn many(n: Int, what: Str) -> Str {
     if n == 1 { "1 {what}" } else { "{n:,} {what}s" }
 }
 
-fn status(a: App, t: Tab) -> Str {
+fn status(a: App) -> Str {
     if a.trouble != "" { return a.trouble }
+    let Some(t) = a.tabs.get(a.at) else {
+        return if a.is_repo { "{many(a.staged.len() + a.changed.len(), "change")}" } else { "" }
+    }
     if !t.loaded { return "Loading…" }
     let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if s.mark == "" {
-        return "{s.path}, {many(s.new.lines.len(), "line")}"
+        let n = s.new.lines.len()
+        let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
+        return "{s.path}, {many(if n > 1 && s.new.lines[n - 1] == "" { n - 1 } else { n }, "line")}{more}"
     }
     let came = t.sections.sum_by(|s| s.came)
     let gone = t.sections.sum_by(|s| s.gone)
     let where = if t.sections.len() > 1 { "{s.path}, file {i + 1} of {t.sections.len()}" } else { s.path }
-    let mut words = "{where}, {many(came, "line")} added and {gone:,} removed"
-    if let Made(id) | PartOf(id, _) = t.of && let Some(c) = a.log.find(|c| c.id == id) {
-        words = "{c.title}: {words}"
-    }
-    words
+    "{where}, {many(came, "line")} added and {gone:,} removed"
 }
 
-fn menus(a: App) -> List[ui.Menu[Msg]] {
-    let on = a.tabs.len() > 0
-    let when = |yes: Bool, e: ui.Entry[Msg]| if yes { e } else { ui.Off(e) }
-    let selected = a.tabs.get(a.at).flat_map(|t| t.selected).is_some()
+// ---------- commands ----------
+
+// Everything there is to do, for the menus and for the list of commands.
+struct Command {
+    title: Str,
+    // as `ui.Item` has them; after "=" they are the canvas's own and only said
+    keys: Str,
+    on: Bool,
+    ticked: Option[Bool],
+    // none for a line between others
+    does: Option[Msg],
+}
+
+fn commands(a: App) -> List[(Str, List[Command])] {
+    let c = |title: Str, keys: Str, on: Bool, does: Msg| Command { title: title, keys: keys, on: on, ticked: None, does: Some(does) }
+    let tick = |title: Str, keys: Str, yes: Bool, does: Msg| Command { title: title, keys: keys, on: true, ticked: Some(yes), does: Some(does) }
+    let line = Command { title: "", keys: "", on: false, ticked: None, does: None }
+    let folder = a.name != ""
+    let shown = a.tabs.get(a.at)
+    let tab = shown.is_some()
+    let path = this_file(a)
+    let free = free_section(a).is_some()
     [
-        ui.Menu("File", [
-            ui.Item("Open Folder…", "O", Pick),
-            when(a.files.len() > 0, ui.Item("Go to File…", "P", Seek)),
-            when(on, ui.Item("Open This File", "shift+O", OpenFile)),
-            ui.Line,
-            when(on, ui.Item("Keep Tab", "K", Keep)),
-            when(on, ui.Item("Close Tab", "W", CloseThis)),
-            ui.Line,
-            when(a.name != "", ui.Item("Refresh", "R", Refresh)),
+        ("File", [
+            c("New File…", "N", folder, Quick("+")),
+            c("Open Folder…", "O", true, Pick),
+            c("Go to File…", "P", a.files.len() > 0, Quick("")),
+            line,
+            c("Save", "S", shown.map(|t| unsaved(a, t).len() > 0) ?? false, SaveThis),
+            c("Save All", "alt+S", a.has_unsaved(), SaveAll),
+            c("Revert File", "", is_dirty(a, path), Discard([path])),
+            line,
+            c("Open File", "", tab, OpenFile),
+            c("Open Changes", "", a.changed.any(|x| x.path == path), Reveal(Work(path, false))),
+            c("Copy Relative Path", "alt+shift+C", path != "", Put(path)),
+            line,
+            c("Keep Editor", "K", shown.map(|t| !t.kept) ?? false, Keep),
+            c("Reopen Closed Editor", "shift+T", a.closed.len() > 0, Reopen),
+            c("Close Editor", "W", tab, CloseThis),
+            c("Close All Editors", "", tab, CloseAll),
+            line,
+            c("Refresh", "R", folder, Refresh),
         ]),
-        ui.Menu("Edit", [
-            when(selected, ui.Item("Copy", "C", Copy)),
-            when(on, ui.Item("Select All", "A", Everything)),
+        ("Edit", [
+            c("Undo", "Z", a.drafts.get(path).map(|d| d.can_undo()) ?? false, Undo),
+            c("Redo", "shift+Z", a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
+            line,
+            c("Cut", "X", free, Cut),
+            c("Copy", "C", chosen_text(a) != "", Copy),
+            c("Paste", "V", free, PasteHere),
+            c("Select All", "A", tab, Everything),
+            line,
+            c("Find", "F", tab, Find),
+            c("Find Next", "G", a.matches.len() > 0, FindNext),
+            c("Find Previous", "shift+G", a.matches.len() > 0, FindBefore),
+            line,
+            c("Find in Files", "shift+F", folder, SearchAll),
+            line,
+            c("Toggle Line Comment", "/", free && paint.sign(path) != "", Comment),
+            c("Delete Line", "shift+K", free, DropLines),
+            c("Move Line Up", "=⌥↑", free, MoveLines(-1)),
+            c("Move Line Down", "=⌥↓", free, MoveLines(1)),
+            c("Copy Line Up", "=⇧⌥↑", free, CopyLines(-1)),
+            c("Copy Line Down", "=⇧⌥↓", free, CopyLines(1)),
         ]),
-        ui.Menu("View", [
-            ui.Tick("Changes", "1", a.side == Changes, Show(Changes)),
-            ui.Tick("History", "2", a.side == History, Show(History)),
-            ui.Tick("Files", "3", a.side == Files, Show(Files)),
-            ui.Line,
-            ui.Tick("Side by Side", "D", a.split, Split),
-            ui.Tick("Whole Files", "E", a.whole, Whole),
-            ui.Line,
-            ui.Item("Larger Text", "=", Larger),
-            ui.Item("Smaller Text", "-", Smaller),
+        ("View", [
+            c("Command Palette…", "shift+P", folder, Quick(">")),
+            line,
+            tick("Explorer", "shift+E", a.side == Explorer && !a.hidden, Show(Explorer)),
+            tick("Search", "", a.side == Side.Search && !a.hidden, Show(Side.Search)),
+            tick("Source Control", "alt+G", a.side == Source && !a.hidden, Show(Source)),
+            tick("Primary Side Bar", "B", !a.hidden, ToggleSide),
+            line,
+            tick("Side by Side", "D", a.split, Split),
+            tick("Whole Files", "E", a.whole, Whole),
+            line,
+            c("Zoom In", "=", true, Larger),
+            c("Zoom Out", "-", true, Smaller),
+            c("Reset Zoom", "0", true, Zoom),
         ]),
-        ui.Menu("Go", [
-            when(on, ui.Item("Next Change", "Down", Next)),
-            when(on, ui.Item("Previous Change", "Up", Before)),
-            ui.Item("Next File", "alt+Down", NextFile),
-            ui.Item("Previous File", "alt+Up", BeforeFile),
-            ui.Line,
-            when(a.at + 1 < a.tabs.len(), ui.Item("Next Tab", "alt+Right", ToTab(a.at + 1))),
-            when(a.at > 0, ui.Item("Previous Tab", "alt+Left", ToTab(a.at - 1))),
+        ("Go", [
+            c("Go to Line…", "=:", tab, Quick(":")),
+            line,
+            c("Next Change", "=F7", tab, Next),
+            c("Previous Change", "=⇧F7", tab, Before),
+            c("Next File", "alt+Down", folder, NextFile),
+            c("Previous File", "alt+Up", folder, BeforeFile),
+            line,
+            c("Next Editor", "alt+Right", a.tabs.len() > 1, TabBy(1)),
+            c("Previous Editor", "alt+Left", a.tabs.len() > 1, TabBy(-1)),
         ]),
     ]
+}
+
+fn entry(c: Command) -> ui.Entry[Msg] {
+    let Some(does) = c.does else { return ui.Line }
+    let keys = if c.keys.len() > 1 && c.keys.starts_with("=") { "" } else { c.keys }
+    usable(c.on, match c.ticked {
+        Some(yes) => ui.Tick(c.title, keys, yes, does),
+        None => ui.Item(c.title, keys, does),
+    })
+}
+
+// A command's keys as the Mac's menus write them.
+fn said_keys(keys: Str) -> Str {
+    if keys == "" { return "" }
+    if keys.len() > 1 && keys.starts_with("=") { return keys.slice(1, keys.len()) }
+    let last = keys.slice((keys.last_index_of("+") ?? -1) + 1, keys.len())
+    let sign = match last {
+        "Up" => "↑",
+        "Down" => "↓",
+        "Left" => "←",
+        "Right" => "→",
+        _ => last,
+    }
+    "{if keys.contains("alt+") { "⌥" } else { "" }}{if keys.contains("shift+") { "⇧" } else { "" }}⌘{sign}"
+}
+
+// The file the tab is of, or that is in sight in it.
+fn this_file(a: App) -> Str {
+    let Some(t) = a.tabs.get(a.at) else { return "" }
+    match t.of {
+        Work(path, _) | PartOf(_, path) | Plain(path) => path,
+        _ => if t.sections.is_empty() { "" } else { t.sections[t.rows.section_at(top_row(a, t))].path },
+    }
 }
 
 // ---------- the canvas ----------
@@ -506,6 +798,533 @@ fn top_row(a: App, t: Tab) -> Int {
     (t.top / frame(a, t).tall).to_int()
 }
 
+fn lesser(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
+
+fn greater(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+// The bar under the text, as high as this.
+fn bar() -> Float { 24.0 }
+
+// What is at the bar's right end, each with its left side and its width.
+fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
+    let Some(t) = a.tabs.get(a.at) else { return [] }
+    let mut words = [(if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)]
+    let path = this_file(a)
+    if path != "" { words.push((paint.name(path), Quick(">"))) }
+    if t.loaded && free_section(a).is_none() { words = [("Read Only", OpenFile)] + words }
+    if let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
+        let n = chosen_text(a).len()
+        let line = t.rows.line(t.sections, s.to.0, s.old).map(|l| l.at) ?? 0
+        let more = if n > 0 { " ({n:,} selected)" } else { "" }
+        words = [("Ln {line + 1}, Col {doc.column(text, s.to.1) + 1}{more}", Quick(":"))] + words
+    }
+    let mut x = a.area.0
+    let mut out: List[(Float, Float, Str, Msg)] = []
+    for (text, does) in words.reverse() {
+        let wide = (text.chars().len() + 3).to_float() * 6.6
+        x = x - wide
+        out.push((x, wide, text, does))
+    }
+    out
+}
+
+fn draw_bar(a: App, mut out: List[ui.Shape]) {
+    let (w, y) = a.area
+    let middle = y + bar() / 2.0
+    out.push(ui.Box(0.0, y, w, bar(), ui.Paper))
+    out.push(ui.Box(0.0, y, w, bar(), ui.Sheer(ui.Grey, 0.12)))
+    out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.3)))
+    let mut end = w
+    for (x, wide, text, _) in bar_parts(a) {
+        out.push(ui.Coded(x + wide / 2.0, middle, text, 11.0, false, false, ui.Around, ui.Plain))
+        end = x
+    }
+    let ink = if a.trouble != "" { ui.Red } else { ui.Plain }
+    let name = branch_name(a)
+    let words = if name == "" { status(a) } else { "{name}   {status(a)}" }
+    out.push(ui.Within(0.0, y, greater(end - 6.0, 0.0), bar(), [ui.Coded(12.0, middle, words, 11.0, false, false, ui.Beside, ink)]))
+}
+
+// Everything on the canvas while a folder is open.
+pub fn board(a: App) -> List[ui.Shape] {
+    let mut out = match a.tabs.get(a.at) {
+        Some(t) => shapes(a, t),
+        None => nothing_open(a),
+    }
+    draw_bar(a, mut out)
+    if let Some(o) = a.over { draw_over(a, o, mut out) }
+    out
+}
+
+// Without a tab the keys to begin with are there, as in VSCode.
+fn nothing_open(a: App) -> List[ui.Shape] {
+    let (w, h) = a.area
+    let mut out = [ui.Box(0.0, 0.0, w, h, ui.Paper)]
+    let keys = [("Show All Commands", "⇧⌘P"), ("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Source Control", "⌥⌘G"), ("Toggle Side Bar", "⌘B")]
+    for (i, (text, k)) in keys.with_index() {
+        let y = h * 0.35 + i.to_float() * 30.0
+        out.push(ui.Words(w / 2.0 - 10.0, y, text, 13.0, ui.Before, ui.Faint))
+        out.push(ui.Words(w / 2.0 + 10.0, y, k, 13.0, ui.Beside, ui.Plain))
+    }
+    out
+}
+
+// ---------- what stands over the text ----------
+
+fn pick_tall() -> Float { 24.0 }
+
+// Where it is: its left, top, width and height.
+fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
+    let (w, h) = a.area
+    if o.picks {
+        let wide = lesser(w - 24.0, 640.0)
+        ((w - wide) / 2.0, 6.0, wide, 42.0 + in_sight(h, o).to_float() * pick_tall())
+    } else {
+        let wide = lesser(w - draw.strip() - 12.0, 420.0)
+        (w - draw.strip() - 6.0 - wide, 0.0, wide, 38.0)
+    }
+}
+
+// How many picks there is room for.
+fn in_sight(h: Float, o: Over) -> Int {
+    ((h - 60.0) / pick_tall()).to_int().max(1).min(12).min(o.list.len())
+}
+
+fn field(a: App) -> Option[ui.Edit] {
+    let o = a.over?
+    if !o.typing || o.title != "" { return None }
+    let (x, y, wide, _) = over_box(a, o)
+    let room = if o.picks { wide - 20.0 } else { wide - 190.0 }
+    Some({ ui.edit(x + 10.0, y + 9.0, room, 22.0, o.text, o.from, o.to) with takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
+}
+
+fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
+    let (x, y, wide, tall) = over_box(a, o)
+    // a line around it, and a ground a little off the text's
+    out.push(ui.Box(x - 1.0, y - 1.0, wide + 2.0, tall + 2.0, ui.Grey))
+    out.push(ui.Box(x, y, wide, tall, ui.Paper))
+    out.push(ui.Box(x, y, wide, tall, ui.Sheer(ui.Grey, 0.12)))
+    if o.title != "" {
+        out.push(ui.Within(x, y, wide, 38.0, [ui.Lettered(x + 12.0, y + 20.0, o.title, 13.0, true, false, ui.Beside, ui.Plain)]))
+        draw_picks(a, o, mut out)
+        return
+    }
+    out.push(ui.Box(x + 7.0, y + 7.0, if o.picks { wide - 14.0 } else { wide - 184.0 }, 26.0, if o.typing { ui.Accent } else { ui.Grey }))
+    out.push(ui.Box(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, ui.Paper))
+    if !o.picks {
+        if !o.typing { out.push(ui.Within(x + 10.0, y, wide - 190.0, tall, [ui.Words(x + 12.0, y + 20.0, o.text, 13.0, ui.Beside, ui.Plain)])) }
+        let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
+        out.push(ui.Words(x + wide - 166.0, y + 20.0, words, 12.0, ui.Beside, if words == "No results" { ui.Red } else { ui.Plain }))
+        for (i, sign) in ["↑", "↓", "✕"].with_index() {
+            out.push(ui.Words(x + wide - 66.0 + i.to_float() * 24.0, y + 20.0, sign, 14.0, ui.Around, ui.Plain))
+        }
+        return
+    }
+    draw_picks(a, o, mut out)
+}
+
+fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
+    let (x, y, wide, _) = over_box(a, o)
+    let letter = 7.5
+    for r in 0..<in_sight(a.area.1, o) {
+        let Some(c) = o.list.get(o.top + r) else { break }
+        let top = y + 38.0 + r.to_float() * pick_tall()
+        let middle = top + pick_tall() / 2.0
+        if o.top + r == o.at { out.push(ui.Box(x + 4.0, top, wide - 8.0, pick_tall(), ui.Sheer(ui.Accent, 0.25))) }
+        let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
+        let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
+        // a path's folder is fainter than its name
+        let name = (c.text.last_index_of("/") ?? -1) + 1
+        let mut words: List[ui.Shape] = []
+        let left = x + 12.0
+        words.push(ui.Coded(left, middle, c.text.slice(0, name), 12.5, false, false, ui.Beside, ui.Faint))
+        words.push(ui.Coded(left + doc.column(c.text, name).to_float() * letter, middle, c.text.slice(name, c.text.len()), 12.5, false, false, ui.Beside, ink))
+        for i in c.marked {
+            words.push(ui.Box(left + doc.column(c.text, i).to_float() * letter, middle + 8.0, letter, 1.5, ui.Accent))
+        }
+        out.push(ui.Within(x, top, greater(room, 0.0), pick_tall(), words))
+        if c.note != "" { out.push(ui.Coded(x + wide - 12.0, middle, c.note, 11.0, false, false, ui.Before, ui.Faint)) }
+    }
+}
+
+// What there is to pick for what was typed.
+fn choices(a: App, text: Str) -> List[Choice] {
+    if text.starts_with(">") {
+        let q = text.slice(1, text.len()).trim().to_lower()
+        let mut found: List[(Int, Int, Choice)] = []
+        for (part, all) in commands(a) {
+            for c in all {
+                if c.does.is_none() || !c.on { continue }
+                let name = "{part}: {c.title}"
+                if let Some((score, at)) = find.rank(name, q) {
+                    found.push((-score, found.len(), Choice { text: name, marked: at, note: said_keys(c.keys), does: c.does }))
+                }
+            }
+        }
+        // with nothing typed they stand as in the menus
+        return if q == "" { found.map(|x| x.2) } else { found.sort_by(|x| (x.0, x.1)).map(|x| x.2) }
+    }
+    if text.starts_with("+") {
+        let path = text.slice(1, text.len()).trim()
+        let parts = path.split("/")
+        return if path == "" || path.ends_with("/") {
+            [Choice { text: "Type where the new file goes, as in docs/notes.md", marked: [], note: "", does: None }]
+        } else if parts.any(|p| p == "" || p == "." || p == "..") {
+            [Choice { text: "There can be no such file", marked: [], note: "", does: None }]
+        } else if a.files.binary_search(path).is_some() {
+            [Choice { text: path, marked: [], note: "is there already", does: Some(Visit(path, -1, 0, 0)) }]
+        } else {
+            [Choice { text: path, marked: [], note: "new file", does: Some(NewFile(path)) }]
+        }
+    }
+    let (name, line) = match text.index_of(":") {
+        Some(i) => (text.slice(0, i), text.slice(i + 1, text.len()).trim().parse_int().map(|n| n - 1)),
+        None => (text, None),
+    }
+    if text.starts_with(":") {
+        let path = this_file(a)
+        return match line {
+            Some(n) if n >= 0 => [Choice { text: "Go to line {n + 1}", marked: [], note: "", does: Some(ToLine(n)) }],
+            _ => [Choice { text: "Type a line's number to go to it", marked: [], note: base(path), does: None }],
+        }
+    }
+    let q = name.replace(" ", "").to_lower()
+    let found = if q == "" {
+        let recent = a.recent.filter(|f| a.files.binary_search(f).is_some())
+        (recent + a.files.take(60).filter(|f| !recent.contains(f))).map(|f| (f, []))
+    } else {
+        best(a.files, q, 60)
+    }
+    if found.is_empty() { return [Choice { text: "No matching files", marked: [], note: "", does: None }] }
+    found.with_index().map(|p| {
+        let (i, (f, at)) = p
+        Choice { text: f, marked: at, note: if q == "" && i == 0 && a.recent.get(0) == Some(f) { "recently opened" } else { "" }, does: Some(Visit(f, line ?? -1, 0, 0)) }
+    })
+}
+
+fn quick(mut a: App, text: Str) {
+    a.over = Some(Over { title: "", picks: true, typing: true, text: text, from: text.len(), to: text.len(), at: 0, top: 0, list: choices(a, text) })
+}
+
+fn over_key(mut a: App, o: Over, k: Str, shift: Bool) {
+    if o.picks {
+        let n = o.list.len()
+        let page = in_sight(a.area.1, o)
+        let by = match k {
+            "Up" => -1,
+            "Down" => 1,
+            "PageUp" => -page,
+            "PageDown" => page,
+            "Enter" => { return choose(mut a, o, o.at) },
+            "Escape" => {
+                a.over = None
+                return
+            },
+            _ => { return },
+        }
+        if n == 0 { return }
+        // past an end it goes on at the other, a line at a time
+        let to = if by.abs() == 1 { (o.at + by + n) % n } else { (o.at + by).max(0).min(n - 1) }
+        let top = if to < o.top { to } else if to >= o.top + page { to - page + 1 } else { o.top }
+        a.over = Some({ o with at: to, top: top })
+        return
+    }
+    match k {
+        "Enter" | "Down" => to_match(mut a, if shift { -1 } else { 1 }),
+        "Up" => to_match(mut a, -1),
+        "Escape" => { a.over = None },
+        "F7" => next_change(mut a, if shift { -1 } else { 1 }),
+        _ => {},
+    }
+}
+
+fn choose(mut a: App, o: Over, i: Int) {
+    if let Some(c) = o.list.get(i) && let Some(does) = c.does {
+        a.over = None
+        act_on(mut a, does)
+    }
+}
+
+// Whether a press was for what stands over the text.
+fn over_down(mut a: App, o: Over, x: Float, y: Float) -> Bool {
+    let (left, top, wide, tall) = over_box(a, o)
+    if x < left || x >= left + wide || y < top || y >= top + tall {
+        // a question waits for its answer
+        if o.title != "" { return true }
+        a.over = if o.picks { None } else { Some({ o with typing: false }) }
+        return false
+    }
+    if o.picks {
+        let r = (y - top - 38.0) / pick_tall()
+        if r >= 0.0 { choose(mut a, o, o.top + r.to_int()) }
+        return true
+    }
+    let from_end = left + wide - x
+    if from_end > 78.0 {
+        a.over = Some({ o with typing: true })
+    } else if from_end > 54.0 {
+        to_match(mut a, -1)
+    } else if from_end > 30.0 {
+        to_match(mut a, 1)
+    } else {
+        a.over = None
+    }
+    true
+}
+
+// ---------- writing ----------
+
+fn question(title: Str, answers: List[(Str, Msg)]) -> Over {
+    Over { title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }) }
+}
+
+fn ask_to_save(mut a: App, paths: List[Str], what: Str, then: Msg) {
+    let name = if paths.len() == 1 { base(paths[0]) } else { many(paths.len(), "file") }
+    a.over = Some(question("{name} {if paths.len() == 1 { "is" } else { "are" }} not saved", [
+        ("Save, and {what.to_lower()}", All([SaveAll, After(then)])),
+        ("{what} without saving", All([Discard(paths), then])),
+        ("Cancel", All([])),
+    ]))
+}
+
+fn is_dirty(a: App, path: Str) -> Bool { a.drafts.get(path).map(|d| d.is_dirty()) ?? false }
+
+fn dirty(a: App) -> List[Str] { a.drafts.keys().filter(|p| is_dirty(a, p)) }
+
+pub fn has_unsaved(self: App) -> Bool { dirty(self).len() > 0 }
+
+// The files a tab shows that are changed and not saved.
+fn unsaved(a: App, t: Tab) -> List[Str] {
+    if a.drafts.is_empty() { return [] }
+    t.sections.filter(|s| s.free && is_dirty(a, s.path)).map(|s| s.path)
+}
+
+// The window was closed with something unsaved: what it shows when it is back.
+pub fn asked_to_leave(self: App) -> App {
+    let mut a = self
+    ask_to_save(mut a, dirty(a), "Close", Leave)
+    a
+}
+
+// Whether the window can go now, because it was asked to.
+pub fn over_now(self: App) -> Bool { self.leaving && !self.has_unsaved() }
+
+fn save(mut a: App, path: Str, over: Bool) {
+    if let Some(d) = a.drafts.get(path) {
+        a.asks.push(Save(path, d.text(), if over { None } else { Some(d.base) }, d.version()))
+    }
+}
+
+fn discard(mut a: App, path: Str) {
+    let Some(d) = a.drafts.get(path) else { return }
+    a.drafts.remove(path)
+    shows_text(mut a, path, d.base.split("\n"))
+    // the disk may have another by now
+    for t in a.tabs {
+        match t.of {
+            Plain(p) if p == path => a.asks.push(Read(path)),
+            Work(p, false) if p == path => a.asks.push(Load(t.of, current(a, t.of))),
+            AllWork(false) if t.sections.any(|s| s.path == path) => a.asks.push(Load(t.of, current(a, t.of))),
+            _ => {},
+        }
+    }
+}
+
+// Which file of the tab the caret is in, if it can be written there.
+fn free_section(a: App) -> Option[Int] {
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    if s.old && t.look.split { return None }
+    let i = t.rows.section_at(s.to.0)
+    if (t.sections.get(i)?).free { Some(i) } else { None }
+}
+
+// The line and byte of a place in the rows, or of the nearest one that is in
+// the text as it is now.
+fn spot(t: Tab, section: Int, p: (Int, Int)) -> Option[(Int, Int)] {
+    let line = |r: Int| {
+        let l = t.rows.line(t.sections, r, false)?
+        if l.section == section { Some(l.at) } else { None }
+    }
+    if let Some(at) = line(p.0) { return Some((at, p.1.min(edit.length(t.sections[section].new.lines[at])))) }
+    let end = t.rows.heads.get(section + 1) ?? t.rows.rows.len()
+    let begin = t.rows.heads[section]
+    if let Some(at) = (p.0.max(begin)..<end).find(|r| line(r).is_some()).flat_map(|r| line(r)) { return Some((at, 0)) }
+    let last = t.sections[section].new.lines.len() - 1
+    Some((last, edit.length(t.sections[section].new.lines[last])))
+}
+
+// Lets `does` change the text where the caret is, and shows what came of it.
+fn changing(mut a: App, does: fn(mut edit.Draft)) {
+    let Some(i) = free_section(a) else { return }
+    let t = a.tabs[a.at]
+    let Some(s) = t.selected else { return }
+    if t.rows.section_at(s.from.0) != i {
+        a.trouble = "Select in one file only to change it"
+        return
+    }
+    let path = t.sections[i].path
+    let mut d = a.drafts.get(path) ?? edit.draft(t.sections[i].new.lines)
+    let (Some(from), Some(to)) = (spot(t, i, s.from), spot(t, i, s.to)) else { return }
+    d.from = from
+    d.to = to
+    let was = d.version()
+    does(mut d)
+    if d.version() != was {
+        a.drafts[path] = d
+        a.tabs[a.at].kept = true
+        a.goal = -1
+        shows_text(mut a, path, d.lines)
+    }
+    // where the caret is now, unfolding what hides it
+    go_line(mut a, i, false, d.from.0, d.from.1, d.from.1)
+    let begin = a.tabs[a.at].selected.map(|s| s.from)
+    go_line(mut a, i, false, d.to.0, d.to.1, d.to.1)
+    if let Some(s) = a.tabs[a.at].selected && d.from != d.to && let Some(row) = row_of(a.tabs[a.at], i, false, d.from.0) {
+        a.tabs[a.at].selected = Some({ s with from: (row, begin.map(|b| b.1) ?? 0) })
+    }
+}
+
+// Every tab with this file in it shows this text of it.
+fn shows_text(mut a: App, path: Str, lines: List[Str]) {
+    for j in 0..<a.tabs.len() {
+        let old = a.tabs[j]
+        let mut touched = false
+        for (i, s) in a.tabs[j].sections.with_index() {
+            if !s.free || s.path != path { continue }
+            let anew = s.with_lines(lines)
+            // what was unfolded stays so: its lines on the other side are the same
+            let open = s.runs.with_index().filter(|p| a.tabs[j].look.open.contains((i, p.0))).map(|p| p.1)
+            for k in 0..<s.runs.len() { a.tabs[j].look.open.remove((i, k)) }
+            for (k, r) in anew.runs.with_index() {
+                if r.same && open.any(|o| r.a < o.a + o.n && o.a < r.a + r.n) { a.tabs[j].look.open[(i, k)] = true }
+            }
+            a.tabs[j].sections[i] = anew
+            touched = true
+        }
+        if touched { refit(mut a, j, { old with look: a.tabs[j].look }) }
+    }
+    if let Some(o) = a.over && !o.picks { match_again(mut a) }
+}
+
+// ---------- finding in what is shown ----------
+
+fn find_here(mut a: App) {
+    let Some(t) = a.tabs.get(a.at) else { return }
+    // a word that is selected is what to find
+    let some = chosen_text(a)
+    let text = if some != "" && !some.contains("\n") && some.len() < 200 { some } else {
+        a.over.map(|o| if o.picks { "" } else { o.text }) ?? ""
+    }
+    a.over = Some(Over { title: "", picks: false, typing: true, text: text, from: 0, to: text.len(), at: 0, top: 0, list: [] })
+    match_again(mut a)
+    // the match that is the selection, or the first from there on
+    if text != "" { near_match(mut a, t.selected.map(|s| s.from.0.min(s.to.0)) ?? top_row(a, t), some == "") }
+}
+
+fn matches(t: Tab, low: Str) -> List[Match] {
+    let mut out: List[Match] = []
+    if low == "" { return out }
+    for (i, s) in t.sections.with_index() {
+        for r in s.runs {
+            for old in [true, false] {
+                if r.same && old { continue }
+                let (from, n, text) = if old { (r.a, r.n, s.old.lines) } else { (r.b, r.m, s.new.lines) }
+                for l in from..<from + n {
+                    for (x, y) in find.all(text[l], low) { out.push(Match { section: i, old: old, line: l, from: x, to: y }) }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn match_again(mut a: App) {
+    a.matches = match (a.over, a.tabs.get(a.at)) {
+        (Some(o), Some(t)) if !o.picks => matches(t, o.text.to_lower()),
+        _ => [],
+    }
+    if let Some(o) = a.over && !o.picks { a.over = Some({ o with at: o.at.min(a.matches.len() - 1).max(0) }) }
+}
+
+// Goes to the first match from a row on, or only counts from it.
+fn near_match(mut a: App, row: Int, go: Bool) {
+    let Some(t) = a.tabs.get(a.at) else { return }
+    let Some(o) = a.over else { return }
+    // the rows go up as the matches do, but for those that are folded away
+    let at = a.matches.with_index().find(|p| (row_of(t, p.1.section, p.1.old, p.1.line) ?? -1) >= row).map(|p| p.0) ?? 0
+    a.over = Some({ o with at: at })
+    if go { show_match(mut a, at) }
+}
+
+fn to_match(mut a: App, by: Int) {
+    let Some(o) = a.over else { return }
+    let n = a.matches.len()
+    if o.picks || n == 0 { return }
+    let at = (o.at + by + n) % n
+    a.over = Some({ o with at: at })
+    show_match(mut a, at)
+}
+
+fn show_match(mut a: App, i: Int) {
+    if let Some(m) = a.matches.get(i) { go_line(mut a, m.section, m.old, m.line, m.from, m.to) }
+}
+
+// The row that shows a line of a section, unless it is folded away.
+fn row_of(t: Tab, section: Int, old: Bool, line: Int) -> Option[Int] {
+    let from = t.rows.heads.get(section)?
+    if section >= t.sections.len() { return None }
+    let to = t.rows.heads.get(section + 1) ?? t.rows.rows.len()
+    (from..<to).find(|r| match t.rows.rows[r] {
+        Same(_, x, y) => line == if old { x } else { y },
+        Changed(_, k, j, has_old, has_new) => {
+            let p = t.sections[section].pairs[k][j]
+            if old { has_old && p.a == line } else { has_new && p.b == line }
+        },
+        _ => false,
+    })
+}
+
+// Selects a part of a line and brings it in sight, unfolding what hides it.
+fn go_line(mut a: App, section: Int, old: Bool, line: Int, from: Int, to: Int) {
+    let i = a.at
+    if row_of(a.tabs[i], section, old, line).is_none() {
+        a.tabs[i].look.shut.remove(section)
+        let Some(s) = a.tabs[i].sections.get(section) else { return }
+        for (k, r) in s.runs.with_index() {
+            let start = if old { r.a } else { r.b }
+            if r.same && line >= start && line < start + r.n { a.tabs[i].look.open[(section, k)] = true }
+        }
+        again(mut a, i)
+    }
+    let Some(row) = row_of(a.tabs[i], section, old, line) else { return }
+    a.tabs[i].selected = Some(Selected { old: old, from: (row, from), to: (row, to) })
+    bring(mut a, true)
+}
+
+// Scrolls until the caret is in sight, with room around it if it was not.
+fn bring(mut a: App, room: Bool) {
+    let t = a.tabs[a.at]
+    let Some(s) = t.selected else { return }
+    let f = frame(a, t)
+    let y = s.to.0.to_float() * f.tall
+    let first = if t.sections.len() > 0 { f.tall } else { 0.0 }
+    if y < t.top + first || y + f.tall > t.top + f.height {
+        let to = if room { y - f.height / 3.0 } else if y < t.top + first { y - first } else { y + f.tall - f.height }
+        a.tabs[a.at].top = within(to, most(f, t))
+    }
+    if let Some(text) = text_of(t, s.to.0, s.old, !f.split) {
+        let col = doc.column(text, s.to.1)
+        let columns = f.columns(s.old)
+        if col < f.left { a.tabs[a.at].left = (col - 4).max(0).to_float() * f.letter }
+        if col >= f.left + columns { a.tabs[a.at].left = (col - columns + 4).to_float() * f.letter }
+    }
+}
+
 fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     let f = t.frame ?? frame(a, t)
     let mut out = [ui.Box(0.0, 0.0, f.width, f.height, ui.Paper)]
@@ -517,6 +1336,7 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     for (k, p) in t.pictures.entries() {
         inside.push(ui.Placed(0.0, (k * draw.batch()).to_float() * f.tall - t.top, p))
     }
+    marked(a, f, t, mut inside)
     if let Some(s) = t.selected { chosen(f, t, s, mut inside) }
     // the name of the file in sight stays at the top
     let first = (t.top / f.tall).to_int()
@@ -542,9 +1362,42 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     out
 }
 
+// The matches in sight of what is looked for.
+fn marked(a: App, f: draw.Frame, t: Tab, mut out: List[ui.Shape]) {
+    let Some(o) = a.over else { return }
+    if o.picks || o.text == "" { return }
+    let low = o.text.to_lower()
+    let first = (t.top / f.tall).to_int()
+    let last = ((t.top + f.height) / f.tall).to_int()
+    for old in if f.split { [true, false] } else { [false] } {
+        let (x, wide) = f.pane(old)
+        let mut boxes: List[ui.Shape] = []
+        for r in first..<last + 1 {
+            let Some(text) = text_of(t, r, old, !f.split) else { continue }
+            for (from, to) in find.all(text, low) {
+                let (c, d) = (doc.column(text, from), doc.column(text, to))
+                boxes.push(ui.Box(x + (c - f.left).to_float() * f.letter, r.to_float() * f.tall - t.top + 1.0, (d - c).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ui.Orange, 0.35)))
+            }
+        }
+        if boxes.len() > 0 { out.push(ui.Within(x, 0.0, wide, f.height, boxes)) }
+    }
+}
+
 fn chosen(f: draw.Frame, t: Tab, s: Selected, mut out: List[ui.Shape]) {
     let (from, to) = if s.from <= s.to { (s.from, s.to) } else { (s.to, s.from) }
     let (x, wide) = f.pane(s.old)
+    if from == to {
+        // the caret, in a line of its own shade
+        if let Some(text) = text_of(t, to.0, s.old, !f.split) {
+            let y = to.0.to_float() * f.tall - t.top
+            let at = x + (doc.column(text, to.1) - f.left).to_float() * f.letter
+            out.push(ui.Within(x - f.letter, 0.0, wide + f.letter, f.height, [
+                ui.Box(x - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Grey, 0.1)),
+                ui.Box(at - 1.0, y + 1.0, 2.0, f.tall - 2.0, ui.Accent),
+            ]))
+        }
+        return
+    }
     let first = from.0.max((t.top / f.tall).to_int())
     let last = to.0.min(((t.top + f.height) / f.tall).to_int())
     let mut boxes: List[ui.Shape] = []
@@ -607,17 +1460,31 @@ fn prepare(mut a: App) {
 
 // The rows again, after what is shown has changed, with the same line at the
 // top as near as can be.
-fn again(mut a: App, i: Int) {
-    let t = a.tabs[i]
+// What was selected, in the rows there are now: both ends by their lines.
+fn moved_with(was: Tab, now: Tab, s: Selected) -> Option[Selected] {
+    let end = |p: (Int, Int)| {
+        let side = was.rows.line(was.sections, p.0, s.old).map(|l| (l, s.old))
+        let (l, old) = if side.is_some() { side? } else { (was.rows.line(was.sections, p.0, !s.old)?, !s.old) }
+        let row = row_of(now, l.section, old, l.at)?
+        let text = text_of(now, row, old, true)?
+        Some((row, p.1.min(text.len())))
+    }
+    Some(Selected { old: s.old, from: end(s.from)?, to: end(s.to)? })
+}
+
+fn again(mut a: App, i: Int) { refit(mut a, i, a.tabs[i]) }
+
+// Makes a tab's rows again, at the place it had as `t`.
+fn refit(mut a: App, i: Int, t: Tab) {
     let look = { t.look with split: is_split(a, t), whole: a.whole }
     let f = frame(a, t)
     let row = (t.top / f.tall).to_int()
     let was = place(t, row)
     a.tabs[i].look = look
-    a.tabs[i].rows = doc.layout(t.sections, look)
+    a.tabs[i].rows = doc.layout(a.tabs[i].sections, look)
     a.tabs[i].pictures = map()
     a.tabs[i].strip = None
-    a.tabs[i].selected = None
+    a.tabs[i].selected = t.selected.flat_map(|s| moved_with(t, a.tabs[i], s))
     if let Some(p) = was {
         let now = a.tabs[i]
         let mut best = 0
@@ -652,8 +1519,9 @@ fn open(mut a: App, of: Target, ask: Ask) {
         a.at = p.0
         return
     }
-    let look = doc.Look { split: a.split, whole: a.whole, open: map(), shut: map() }
-    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None }
+    if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
+    let look = doc.Look { split: a.split, whole: a.whole, only: if let Plain(_) = of { true } else { false }, open: map(), shut: map() }
+    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
             a.tabs[p.0] = t
@@ -691,6 +1559,8 @@ fn act(mut a: App, what: Act) {
         To(of) => go_to(mut a, of),
         Fold(path) => turn(mut a, path),
         More => a.asks.push(Log(a.log.len() + page())),
+        Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
+        Line(path, l) => visit(mut a, path, Some((l.line, l.from, l.to))),
         Commit(c) => {
             // shown already, a press folds it
             let shown = a.tabs.get(a.at).map(|t| t.of) == Some(Made(c.id))
@@ -705,13 +1575,43 @@ fn act(mut a: App, what: Act) {
     }
 }
 
+// Shows a file, at a line of it if one is given.
+fn visit(mut a: App, path: Str, at: Option[(Int, Int, Int)]) {
+    if a.tabs.get(a.at).map(|t| t.of) != Some(Plain(path)) || at.is_none() { go_to(mut a, Plain(path)) }
+    let Some(place) = at else { return }
+    if a.tabs[a.at].loaded { go_wanted(mut a, place) } else { a.tabs[a.at].wanted = Some(place) }
+}
+
+fn go_wanted(mut a: App, place: (Int, Int, Int)) {
+    let t = a.tabs[a.at]
+    if t.sections.is_empty() { return }
+    let section = t.rows.section_at(top_row(a, t))
+    let lines = t.sections[section].new.lines
+    if lines.is_empty() { return }
+    let line = place.0.max(0).min(lines.len() - 1)
+    let n = lines[line].len()
+    go_line(mut a, section, false, line, place.1.min(n), place.2.min(n))
+}
+
+// Unfolds the folders of the file that is shown, for the explorer to be at it.
+fn unfold_to(mut a: App) {
+    if a.side != Explorer { return }
+    if let Some(t) = a.tabs.get(a.at) && let Plain(path) = t.of {
+        let mut up = folder(path)
+        while up != "" {
+            a.open["{up}/"] = true
+            up = folder(up)
+        }
+    }
+}
+
 fn turn(mut a: App, key: Str) {
     if a.open.contains(key) { a.open.remove(key) } else { a.open[key] = true }
 }
 
 // The next thing in the sidebar to show, or the one before.
 fn next_file(mut a: App, by: Int) {
-    let list = places(a)
+    let list = a.list
     let now = a.tabs.get(a.at).map(|t| t.of)
     let shows = |x: Act| match x {
         To(of) => Some(of),
@@ -730,7 +1630,14 @@ fn next_file(mut a: App, by: Int) {
 }
 
 fn close(mut a: App, i: Int) {
-    if i >= a.tabs.len() { return }
+    if i < 0 || i >= a.tabs.len() { return }
+    let left = unsaved(a, a.tabs[i]).filter(|p| !a.tabs.with_index().any(|x| x.0 != i && unsaved(a, x.1).contains(p)))
+    if left.len() > 0 {
+        a.at = i
+        ask_to_save(mut a, left, "Close", CloseTab(i))
+        return
+    }
+    a.closed = a.closed.filter(|x| x != a.tabs[i].of) + [a.tabs[i].of]
     a.tabs = a.tabs.take(i) + a.tabs.skip(i + 1)
     if a.at > i || a.at == a.tabs.len() { a.at = (a.at - 1).max(0) }
 }
@@ -741,19 +1648,25 @@ fn scroll(mut a: App, dx: Float, dy: Float) {
     a.tabs[a.at].left = within(t.left + dx, 100000.0)
 }
 
+// Puts the caret at the next change, or the one before.
 fn next_change(mut a: App, by: Int) {
     let Some(t) = a.tabs.get(a.at) else { return }
     let f = frame(a, t)
-    // a change is gone to when it is a third down the window, or as near to
-    // that as the document's ends let it
-    let room = ((f.height / f.tall).to_int() / 3).max(1)
-    let to = |b: doc.Block| within((b.from - room).to_float() * f.tall, most(f, t))
-    let found = if by > 0 {
-        t.rows.blocks.find(|b| to(b) > t.top + 1.0)
-    } else {
-        t.rows.blocks.reverse().find(|b| to(b) < t.top - 1.0)
+    let top = (t.top / f.tall).to_int()
+    // from the caret, or when that is out of sight from what is in sight
+    let now = match t.selected {
+        Some(s) if s.to.0 >= top && s.to.0 <= top + (f.height / f.tall).to_int() => s.to.0,
+        _ => if by > 0 { top - 1 } else { top },
     }
-    if let Some(b) = found { a.tabs[a.at].top = to(b) }
+    let found = if by > 0 { t.rows.blocks.find(|b| b.from > now) } else { t.rows.blocks.reverse().find(|b| b.to <= now) }
+    let Some(b) = found else { return }
+    let old = !b.came && !t.look.only
+    // the first row that has a line on that side
+    let row = (b.from..<b.to).find(|r| text_of(t, r, old, false).is_some()) ?? b.from.min(t.rows.rows.len() - 1)
+    a.tabs[a.at].selected = Some(Selected { old: old, from: (row, 0), to: (row, 0) })
+    // a change is gone to when it is a third down the window
+    let room = ((f.height / f.tall).to_int() / 3).max(1)
+    a.tabs[a.at].top = within((b.from - room).to_float() * f.tall, most(f, t))
 }
 
 // The place under the pointer: a row and a byte of its line.
@@ -786,6 +1699,13 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
         return
     }
     match t.rows.rows.get(row) {
+        // the mark beside a line leads to what changed there
+        Some(Changed(s, ..)) if f.plain && x > f.gutter() - 6.0 && x < f.gutter() + 8.0 => {
+            let line = t.rows.line(t.sections, row, false).map(|l| l.at) ?? 0
+            go_to(mut a, Work(t.sections[s].path, false))
+            let place = (line, 0, 0)
+            if a.tabs[a.at].loaded { go_wanted(mut a, place) } else { a.tabs[a.at].wanted = Some(place) }
+        },
         Some(Gap(s, k, _)) => {
             a.tabs[a.at].look.open[(s, k)] = true
             again(mut a, a.at)
@@ -814,11 +1734,10 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
 // The word a double click is on.
 fn word_at(t: Tab, at: (Int, Int), old: Bool, one: Bool) -> Option[Selected] {
     let b = (text_of(t, at.0, old, one)?).to_bytes()
-    let is_word = |c: Int| c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128
     let mut from = at.1
     let mut to = at.1
-    while from > 0 && is_word(b[from - 1]) { from = from - 1 }
-    while to < b.len() && is_word(b[to]) { to = to + 1 }
+    while from > 0 && edit.is_word(b[from - 1]) { from = from - 1 }
+    while to < b.len() && edit.is_word(b[to]) { to = to + 1 }
     Some(Selected { old: old, from: (at.0, from), to: (at.0, to) })
 }
 
@@ -844,6 +1763,10 @@ fn selection(a: App) -> Option[Str] {
     if all == "" { None } else { Some(all) }
 }
 
+fn chosen_text(a: App) -> Str {
+    if a.tabs.get(a.at).flat_map(|t| t.selected).map(|s| s.from == s.to) ?? true { "" } else { selection(a) ?? "" }
+}
+
 fn everything(mut a: App) {
     let Some(t) = a.tabs.get(a.at) else { return }
     let old = t.selected.map(|s| s.old) ?? false
@@ -853,33 +1776,143 @@ fn everything(mut a: App) {
     a.tabs[a.at].selected = Some(Selected { old: old, from: (0, 0), to: (last, end) })
 }
 
+// Moves the caret as an editor does.
+fn move_caret(mut a: App, k: Str, held: ui.Held) {
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    let one = !f.split
+    let last = t.rows.rows.len() - 1
+    if last < 0 { return }
+    let old = t.selected.map(|s| s.old) ?? false
+    let lines = |r: Int, by: Int| {
+        let mut i = r
+        while i >= 0 && i <= last && text_of(t, i, old, one).is_none() { i = i + by }
+        if i >= 0 && i <= last { Some(i) } else { None }
+    }
+    let Some(begin) = lines((t.top / f.tall).to_int().min(last), 1) else { return }
+    let s = t.selected ?? Selected { old: old, from: (begin, 0), to: (begin, 0) }
+    let (row, at) = s.to
+    let text = text_of(t, row, old, one) ?? ""
+    let b = text.to_bytes()
+    let page = ((f.height / f.tall).to_int() - 2).max(1)
+    let column = if a.goal >= 0 { a.goal } else { doc.column(text, at) }
+    // to another row, at the column the caret had
+    let across = |r: Option[Int]| match r {
+        Some(x) => (x, doc.byte_at(text_of(t, x, old, one) ?? "", column)),
+        None => (row, at),
+    }
+    let mut goal = -1
+    let to = match k {
+        "Up" | "Down" | "PageUp" | "PageDown" => {
+            goal = column
+            let down = k == "Down" || k == "PageDown"
+            let step = if down { 1 } else { -1 }
+            if held.command && !k.starts_with("Page") {
+                // to the end of it all
+                let r = lines(if down { last } else { 0 }, -step) ?? row
+                goal = -1
+                (r, if down { (text_of(t, r, old, one) ?? "").len() } else { 0 })
+            } else if k.starts_with("Page") {
+                let near = (row + step * page).max(0).min(last)
+                let r = lines(near, step)
+                across(if r.is_some() { r } else { lines(near, -step) })
+            } else {
+                across(lines(row + step, step))
+            }
+        },
+        "Home" => (row, 0),
+        "End" => (row, b.len()),
+        "Left" => if s.from != s.to && !held.shift && !held.command && !held.alt {
+            if s.from < s.to { s.from } else { s.to }
+        } else if held.command {
+            // to the first letter, and from there to the line's start
+            let mut i = 0
+            while i < b.len() && (b[i] == 32 || b[i] == 9) { i = i + 1 }
+            (row, if at == i { 0 } else { i })
+        } else if at > 0 {
+            (row, if held.alt { edit.word_end(b, at, -1) } else { edit.letter_by(b, at, -1) })
+        } else {
+            match lines(row - 1, -1) {
+                Some(r) => (r, (text_of(t, r, old, one) ?? "").len()),
+                None => (row, 0),
+            }
+        },
+        _ => if s.from != s.to && !held.shift && !held.command && !held.alt {
+            if s.from < s.to { s.to } else { s.from }
+        } else if held.command {
+            (row, b.len())
+        } else if at < b.len() {
+            (row, if held.alt { edit.word_end(b, at, 1) } else { edit.letter_by(b, at, 1) })
+        } else {
+            match lines(row + 1, 1) {
+                Some(r) => (r, 0),
+                None => (row, at),
+            }
+        },
+    }
+    a.goal = goal
+    a.tabs[a.at].selected = Some(Selected { old: old, from: if held.shift { s.from } else { to }, to: to })
+    bring(mut a, false)
+}
+
+// What a key does to the text that is written in; false when it is for
+// something else.
+fn types(mut a: App, k: Str, held: ui.Held) -> Bool {
+    let what = if held.command { "line" } else if held.alt { "word" } else { "" }
+    match k {
+        "Up" | "Down" if held.alt && !held.command => {
+            let by = if k == "Up" { -1 } else { 1 }
+            act_on(mut a, if held.shift { CopyLines(by) } else { MoveLines(by) })
+        },
+        "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Home" | "End" | "Escape" => { return false },
+        "Enter" => changing(mut a, |mut d: edit.Draft| {
+            if held.command {
+                // a line under this one, wherever the caret is in it
+                d.to = (d.to.0, edit.length(d.lines[d.to.0]))
+                d.from = d.to
+            }
+            d.enter()
+        }),
+        "Tab" => changing(mut a, |mut d: edit.Draft| d.tab(held.shift)),
+        "Backspace" => changing(mut a, |mut d: edit.Draft| d.erase(what, -1)),
+        "Delete" => changing(mut a, |mut d: edit.Draft| d.erase(what, 1)),
+        _ => {
+            if held.command || k.len() > 1 && k.starts_with("F") && k.slice(1, k.len()).parse_int().is_some() { return false }
+            changing(mut a, |mut d: edit.Draft| d.write(k))
+        },
+    }
+    true
+}
+
 fn key(mut a: App, k: Str, held: ui.Held) {
     let t = a.tabs[a.at]
     let f = frame(a, t)
     let screen = f.height - f.tall * 2.0
+    if free_section(a).is_some() && types(mut a, k, held) { return }
     match k {
-        "Up" | "k" => scroll(mut a, 0.0, -f.tall * 3.0),
-        "Down" | "j" => scroll(mut a, 0.0, f.tall * 3.0),
-        "Left" => scroll(mut a, -f.letter * 8.0, 0.0),
-        "Right" => scroll(mut a, f.letter * 8.0, 0.0),
-        "PageUp" => scroll(mut a, 0.0, -screen),
-        "PageDown" => scroll(mut a, 0.0, screen),
+        "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Home" | "End" => move_caret(mut a, k, held),
+        "Tab" => tab_by(mut a, if held.shift { -1 } else { 1 }),
+        "F5" if held.alt => next_change(mut a, if held.shift { -1 } else { 1 }),
+        "F7" => next_change(mut a, if held.shift { -1 } else { 1 }),
+        // nothing can be typed here, so the letters are for reading
         " " => scroll(mut a, 0.0, if held.shift { -screen } else { screen }),
-        "Home" | "g" => { a.tabs[a.at].top = 0.0 },
-        "End" | "G" => { a.tabs[a.at].top = most(f, t) },
         "n" => next_change(mut a, 1),
         "p" | "N" => next_change(mut a, -1),
-        "F7" => next_change(mut a, if held.shift { -1 } else { 1 }),
         "]" => next_file(mut a, 1),
         "[" => next_file(mut a, -1),
-        "Escape" => { a.tabs[a.at].selected = None },
+        "Escape" => if a.over.is_some() { a.over = None } else if let Some(s) = t.selected { a.tabs[a.at].selected = Some({ s with from: s.to }) },
         _ => {},
     }
 }
 
+fn tab_by(mut a: App, by: Int) {
+    let n = a.tabs.len()
+    if n > 0 { a.at = (a.at + by + n) % n }
+}
+
 fn hear(mut a: App, what: ui.Input) {
     if let ui.Sized(w, h) = what {
-        a.area = (w, h)
+        a.area = (w, h - bar())
         return
     }
     if a.name == "" {
@@ -889,6 +1922,32 @@ fn hear(mut a: App, what: ui.Input) {
         }
         return
     }
+    if let Some(o) = a.over {
+        match what {
+            ui.Edited(text, from, to) => {
+                if text == o.text {
+                    a.over = Some({ o with from: from, to: to })
+                } else if o.picks {
+                    quick(mut a, text)
+                    if let Some(p) = a.over { a.over = Some({ p with from: from, to: to }) }
+                } else {
+                    a.over = Some({ o with text: text, from: from, to: to })
+                    match_again(mut a)
+                    if let Some(t) = a.tabs.get(a.at) { near_match(mut a, t.selected.map(|s| s.from.0) ?? top_row(a, t), true) }
+                }
+                return
+            },
+            ui.Pressed(k, held) if o.typing || o.title != "" => { return over_key(mut a, o, k, held.shift) },
+            ui.Down(x, y, _, _) => if over_down(mut a, o, x, y) { return },
+            ui.Wheel(..) if o.picks => { return },
+            _ => {},
+        }
+    }
+    if let ui.Down(x, y, _, _) = what && y >= a.area.1 {
+        if x < 12.0 + branch_name(a).len().to_float() * 6.6 { return act_on(mut a, Show(Source)) }
+        if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) { act_on(mut a, p.3) }
+        return
+    }
     if a.at >= a.tabs.len() { return }
     match what {
         ui.Wheel(dx, dy) => {
@@ -896,7 +1955,10 @@ fn hear(mut a: App, what: ui.Input) {
             let across = if dx.abs() > dy.abs() { dx } else { 0.0 }
             scroll(mut a, across, if across == 0.0 { dy } else { 0.0 })
         },
-        ui.Down(x, y, times, held) => down(mut a, x, y, times, held.shift),
+        ui.Down(x, y, times, held) => {
+            a.goal = -1
+            down(mut a, x, y, times, held.shift)
+        },
         ui.Moved(x, y) => match a.drag {
             Selecting => {
                 // past the edge it scrolls there
@@ -911,10 +1973,7 @@ fn hear(mut a: App, what: ui.Input) {
             Strip => along(mut a, y),
             Nothing => {},
         },
-        ui.Up(..) => {
-            a.drag = Nothing
-            if let Some(s) = a.tabs[a.at].selected && s.from == s.to { a.tabs[a.at].selected = None }
-        },
+        ui.Up(..) => { a.drag = Nothing },
         ui.Pressed(k, held) => key(mut a, k, held),
         _ => {},
     }
@@ -926,12 +1985,15 @@ fn found(mut a: App, s: git.Status) {
     a.staged = s.staged
     a.changed = s.changed
     a.files = s.files
+    if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
         match t.of {
             Work(..) | AllWork(_) => {
                 let now = current(a, t.of)
-                if t.loaded && now != t.from { a.asks.push(Load(t.of, now)) }
+                // changed back to what it was while it is written in, it stays open
+                let mine = if let Work(path, false) = t.of { a.drafts.contains(path) } else { false }
+                if t.loaded && now != t.from && !(mine && now.is_empty()) { a.asks.push(Load(t.of, now)) }
             },
             // read again when its own change is another one
             Plain(path) => {
@@ -954,28 +2016,91 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     }
     a.tabs[i].loaded = true
     a.tabs[i].from = if let Plain(path) = of { a.changed.filter(|c| c.path == path) } else { from }
-    let was = a.tabs[i].top
-    a.tabs[i].sections = sections
-    a.tabs[i].rows = doc.layout([], a.tabs[i].look)
-    again(mut a, i)
+    let old = a.tabs[i]
+    let was = old.top
+    // what is written here and not saved is over what the disk has
+    a.tabs[i].sections = sections.map(|s| {
+        if s.free && let Some(d) = a.drafts.get(s.path) && d.is_dirty() { s.with_lines(d.lines) } else { s }
+    })
+    for s in sections {
+        if s.free && let Some(d) = a.drafts.get(s.path) && !d.is_dirty() && d.lines != s.new.lines { a.drafts.remove(s.path) }
+    }
+    refit(mut a, i, old)
     a.tabs[i].top = was
+    if let Some(place) = a.tabs[i].wanted && i == a.at {
+        a.tabs[i].wanted = None
+        go_wanted(mut a, place)
+    } else if a.tabs[i].selected.is_none() && !anew {
+        // the caret starts at the first line, or at the first change
+        let t = a.tabs[i]
+        let row = if t.look.only { 1 } else { t.rows.blocks.get(0).map(|b| b.from) ?? 1 }
+        if let Some(r) = (row..<t.rows.rows.len().min(row + 500)).find(|r| t.rows.line(t.sections, r, false).is_some()) {
+            a.tabs[i].selected = Some(Selected { old: false, from: (r, 0), to: (r, 0) })
+        }
+    }
 }
 
 pub fn step(mut a: App, m: Msg) {
+    let (was, tabs) = (a.tabs.get(a.at).map(|t| t.of), a.tabs.len())
+    act_on(mut a, m)
+    let now = a.tabs.get(a.at).map(|t| t.of)
+    if now != was { unfold_to(mut a) }
+    // what only moves the text leaves the sidebar as it is
+    let still = match m {
+        In(_) => now == was && a.tabs.len() == tabs,
+        _ => false,
+    }
+    if !still || a.list.is_empty() { a.list = places(a) }
+    let same = match m {
+        Loaded(..) | CloseTab(_) | CloseThis => false,
+        _ => now == was,
+    }
+    if !same || a.over.is_none() && a.matches.len() > 0 { match_again(mut a) }
+    prepare(mut a)
+}
+
+fn act_on(mut a: App, m: Msg) {
     match m {
         In(what) => hear(mut a, what),
-        Go(i) => if let Some(p) = places(a).get(i) { act(mut a, p.1) },
+        Go(i) => if let Some(p) = a.list.get(i) { act(mut a, p.1) },
         Show(side) => {
+            // a second time, it goes to what is typed over it
+            if a.side == side && !a.hidden { a.seeks = a.seeks + 1 }
+            if a.side != side { a.query = "" }
             a.side = side
-            a.query = ""
+            a.hidden = false
+            if side == Side.Search { a.seeks = a.seeks + 1 }
+            unfold_to(mut a)
         },
-        Query(s) => { a.query = s },
-        Seek => {
-            a.side = Files
-            a.query = ""
-            a.seeks = a.seeks + 1
+        ToggleSide => { a.hidden = !a.hidden },
+        Query(s) => {
+            a.query = s
+            // the field is emptied as the search ends: what it found stays
+            if a.side == Side.Search && s.trim().len() > 1 {
+                a.sought = s
+                a.searching = true
+                a.asks.push(Ask.Search(s))
+            }
         },
-        Pick => a.asks.push(AskFolder),
+        SearchAll => {
+            let some = chosen_text(a)
+            act_on(mut a, Show(Side.Search))
+            if some != "" && !some.contains("\n") { act_on(mut a, Query(some)) }
+        },
+        Quick(text) => if a.name != "" { quick(mut a, text) },
+        Find => find_here(mut a),
+        FindNext => to_match(mut a, 1),
+        FindBefore => to_match(mut a, -1),
+        ToLine(n) => if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
+        Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
+        Reveal(of) => match of {
+            Made(id) => if let Some(c) = a.log.find(|c| c.id == id) {
+                if a.tabs.get(a.at).map(|t| t.of) != Some(of) { act(mut a, Commit(c)) }
+            },
+            _ => go_to(mut a, of),
+        },
+        Put(s) => a.asks.push(ToClipboard(s)),
+        Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else { a.asks.push(AskFolder) },
         Refresh => a.asks.push(Look),
         Split => {
             a.split = !a.split
@@ -989,24 +2114,88 @@ pub fn step(mut a: App, m: Msg) {
         Before => next_change(mut a, -1),
         NextFile => next_file(mut a, 1),
         BeforeFile => next_file(mut a, -1),
-        Larger | Smaller => {
-            let size = within(a.size + if m == Larger { 1.0 } else { -1.0 } - 8.5, 16.0) + 8.5
-            for i in 0..<a.tabs.len() {
-                let row = a.tabs[i].top / frame(a, a.tabs[i]).tall
-                a.tabs[i].top = row * draw.frame(1.0, 1.0, size, true, false, 1, 0).tall
-            }
-            a.size = size
+        Larger => resize(mut a, a.size + 1.0),
+        Smaller => resize(mut a, a.size - 1.0),
+        Zoom => resize(mut a, 12.5),
+        Copy => if chosen_text(a) != "" { a.asks.push(ToClipboard(chosen_text(a))) },
+        Cut => {
+            let some = chosen_text(a)
+            changing(mut a, |mut d: edit.Draft| {
+                if d.from == d.to { d.drop_lines() } else { d.erase("", -1) }
+            })
+            if some != "" { a.asks.push(ToClipboard(some)) }
         },
-        Copy => if let Some(s) = selection(a) { a.asks.push(ToClipboard(s)) },
+        PasteHere => a.asks.push(Paste),
+        Pasted(text) => changing(mut a, |mut d: edit.Draft| d.write(text)),
+        Undo => changing(mut a, |mut d: edit.Draft| d.undo()),
+        Redo => changing(mut a, |mut d: edit.Draft| d.redo()),
+        Comment => {
+            let sign = paint.sign(this_file(a))
+            changing(mut a, |mut d: edit.Draft| d.comment(sign))
+        },
+        DropLines => changing(mut a, |mut d: edit.Draft| d.drop_lines()),
+        MoveLines(by) => changing(mut a, |mut d: edit.Draft| d.shift(by)),
+        CopyLines(by) => changing(mut a, |mut d: edit.Draft| d.double(by)),
+        SaveThis => if let Some(t) = a.tabs.get(a.at) {
+            for path in unsaved(a, t) { save(mut a, path, false) }
+        },
+        SaveAll => {
+            for path in dirty(a) { save(mut a, path, false) }
+        },
+        Overwrite(path) => save(mut a, path, true),
+        Discard(paths) => {
+            for path in paths { discard(mut a, path) }
+        },
+        Saved(path, version, text) => {
+            if let Some(d) = a.drafts.get(path) {
+                let mut d = d
+                d.keep(version, text)
+                a.drafts[path] = d
+            }
+            if let Some(m) = a.after && !a.has_unsaved() {
+                a.after = None
+                act_on(mut a, m)
+            }
+        },
+        Clash(path) => {
+            a.leaving = false
+            a.after = None
+            a.over = Some(question("{base(path)} is another on the disk by now", [
+                ("Compare no further: write mine over it", Overwrite(path)),
+                ("Take the one on the disk, and lose mine", Discard([path])),
+                ("Leave both as they are", All([])),
+            ]))
+        },
+        NewFile(path) => a.asks.push(Create(path)),
+        Created(path) => {
+            visit(mut a, path, None)
+            if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
+        },
+        All(some) => {
+            for m in some { act_on(mut a, m) }
+        },
+        Leave => { a.leaving = true },
+        After(m) => if a.has_unsaved() { a.after = Some(m) } else { act_on(mut a, m) },
         Everything => everything(mut a),
         Keep => if a.at < a.tabs.len() { a.tabs[a.at].kept = true },
         ToTab(i) => if i >= 0 && i < a.tabs.len() { a.at = i },
+        TabBy(n) => tab_by(mut a, n),
         CloseTab(i) => close(mut a, i),
         CloseThis => close(mut a, a.at),
-        OpenFile => if let Some(t) = a.tabs.get(a.at) && !t.sections.is_empty() {
-            let s = t.sections[t.rows.section_at(top_row(a, t))]
+        CloseAll => if a.has_unsaved() {
+            ask_to_save(mut a, dirty(a), "Close", CloseAll)
+        } else {
+            while a.tabs.len() > 0 { close(mut a, 0) }
+        },
+        Reopen => if let Some(of) = a.closed.last() {
+            a.closed = a.closed.take(a.closed.len() - 1)
+            act_on(mut a, Reveal(of))
+            if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
+        },
+        OpenFile => {
+            let path = this_file(a)
             // one that is gone has nothing to open
-            if a.files.binary_search(s.path).is_some() { go_to(mut a, Plain(s.path)) }
+            if a.files.binary_search(path).is_some() { visit(mut a, path, here(a)) }
         },
         Unfold => if a.at < a.tabs.len() {
             for (i, s) in a.tabs[a.at].sections.with_index() {
@@ -1015,10 +2204,14 @@ pub fn step(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, side: if is_repo { Changes } else { Files }, area: a.area, split: a.split, whole: a.whole, size: a.size }
+            a = { first() with name: name, is_repo: is_repo, side: if is_repo { Source } else { Explorer }, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size }
         },
         Found(s) => found(mut a, s),
         FoundFiles(files) => { a.files = files },
+        Results(q, some) => if q == a.sought {
+            a.results = some
+            a.searching = false
+        },
         Logged(log, ended) => {
             a.log = log
             a.log_ended = ended
@@ -1028,14 +2221,28 @@ pub fn step(mut a: App, m: Msg) {
             a.asks.push(Load(Made(id), files))
         },
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
-        Trouble(s) => { a.trouble = s },
+        Trouble(s) => {
+            a.trouble = s
+            if s != "" { a.after = None }
+        },
     }
-    prepare(mut a)
 }
 
-// The canvas of the tab that is shown, for tests and for dev/shot.lmn.
-pub fn board(a: App) -> List[ui.Shape] {
-    a.tabs.get(a.at).map(|t| shapes(a, t)) ?? []
+// The line of the file that the caret is at, to open the file there.
+fn here(a: App) -> Option[(Int, Int, Int)] {
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    let l = t.rows.line(t.sections, s.to.0, false)?
+    Some((l.at, 0, 0))
+}
+
+fn resize(mut a: App, to: Float) {
+    let size = within(to - 8.5, 16.0) + 8.5
+    for i in 0..<a.tabs.len() {
+        let row = a.tabs[i].top / frame(a, a.tabs[i]).tall
+        a.tabs[i].top = row * draw.frame(1.0, 1.0, size, true, false, 1, 0).tall
+    }
+    a.size = size
 }
 
 // ---------- tests ----------
@@ -1080,7 +2287,7 @@ test "a folder opens on what changed in it" {
     assert_eq(empty.state.asks, [AskFolder])
     let mut t = began()
     assert(lists(t.state, "a.go"))
-    assert(lists(t.state, "All files"))
+    assert(lists(t.state, "Open All"))
     assert_eq(t.state.asks, [Log(200)])
 }
 
@@ -1088,14 +2295,14 @@ test "a press shows a change, and another file takes its tab" {
     let mut t = began()
     assert(t.choose("a.go"))
     give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(200, 1), text(200, 7))])
-    assert(t.shows("src/a.go, 8 lines added and 8 removed"))
+    assert(status(t.state) == "src/a.go, 8 lines added and 8 removed")
     assert(t.choose("b.yaml"))
     assert_eq(t.state.tabs.len(), 1)
     // pressed twice, it stays
     assert(t.choose("b.yaml"))
     assert(t.choose("a.go"))
     assert_eq(t.state.tabs.len(), 2)
-    assert(t.close_tab("b.yaml"))
+    assert(t.close_tab("b.yaml (Working Tree)"))
     assert_eq(t.state.tabs.map(|x| x.of), [Work("src/a.go", false)])
 }
 
@@ -1106,16 +2313,17 @@ test "scrolling stops at the ends, and next goes from change to change" {
     hears(mut t, ui.Sized(800.0, 400.0))
     hears(mut t, ui.Wheel(0.0, -50.0))
     assert_eq(t.state.tabs[0].top, 0.0)
-    let mut last = 0.0
+    let mut last = 0
     for _ in 0..<20 {
         assert(t.menu("Next Change"))
-        assert(t.state.tabs[0].top > last)
-        last = t.state.tabs[0].top
+        let row = t.state.tabs[0].selected.map(|s| s.to.0) ?? 0
+        assert(row > last)
+        last = row
     }
     hears(mut t, ui.Wheel(0.0, 10000000.0))
     let end = t.state.tabs[0].top
-    hears(mut t, ui.Pressed("End", no_keys()))
-    assert_eq(t.state.tabs[0].top, end)
+    hears(mut t, ui.Pressed("Down", ui.held(false, false, true)))
+    assert(t.state.tabs[0].top <= end && t.state.tabs[0].top > end - 100.0)
     // only what is near is kept drawn
     assert(t.state.tabs[0].pictures.len() < 5)
 }
@@ -1172,24 +2380,233 @@ test "history opens a commit and its files" {
     let mut t = began()
     let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, zone: 60, title: "Add it", message: "Add it" }
     t.tell(Logged([c], true))
-    assert(t.click("History"))
+    assert(t.click("Source Control"))
     assert(lists(t.state, "Ann, 01 Jan 2026, 0123456"))
     assert(t.choose("Add it"))
     assert_eq(t.state.asks.last(), Some(ListFiles(c)))
     t.tell(Touched(c.id, [changed("x/y.go", Added)]))
     give(mut t, [doc.section("x/y.go", "x/y.go", "A", bytes([]), text(3, -1))])
-    assert(t.shows("Add it: x/y.go, 3 lines added and 0 removed"))
+    assert(status(t.state) == "x/y.go, 3 lines added and 0 removed")
     assert(t.choose("y.go"))
     assert_eq(t.state.asks.last(), Some(Load(PartOf(c.id, "x/y.go"), [changed("x/y.go", Added)])))
 }
 
 test "files unfold, and a search finds one" {
     let mut t = began()
-    assert(t.click("Files"))
+    assert(t.click("Explorer"))
     assert(!lists(t.state, "a.go"))
     assert(t.choose("src"))
     assert(lists(t.state, "a.go"))
-    assert(t.enter("Go to file", "scgo"))
+    assert(t.enter("Filter files", "scgo"))
     assert(t.choose("c.go"))
     assert_eq(t.state.asks.last(), Some(Read("src/deep/c.go")))
+}
+
+test "quick open goes to a file and a line, and the palette runs a command" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.menu("Go to File…"))
+    hears(mut t, ui.Edited("cgo:3", 5, 5))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Read("src/deep/c.go")))
+    t.tell(Loaded(Plain("src/deep/c.go"), [], [doc.whole("src/deep/c.go", text(100, -1))]))
+    assert(status(t.state).starts_with("src/deep/c.go"))
+    assert_eq(t.state.tabs[0].selected.map(|s| t.state.tabs[0].rows.line(t.state.tabs[0].sections, s.to.0, false).map(|l| l.at)), Some(Some(2)))
+    assert(t.menu("Command Palette…"))
+    hears(mut t, ui.Edited(">side bar", 9, 9))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert(t.state.hidden)
+    assert(t.state.over.is_none())
+}
+
+test "find goes from match to match, also into what is folded" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    hears(mut t, ui.Sized(900.0, 600.0))
+    give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(300, -1), text(300, 40))])
+    assert(t.menu("Find"))
+    hears(mut t, ui.Edited("LINE 15", 7, 7))
+    // 15 and 150 to 159
+    assert_eq(t.state.matches.len(), 11)
+    assert_eq(chosen_text(t.state), "line 15")
+    hears(mut t, ui.Pressed("Enter", ui.held(true, false, false)))
+    assert_eq(t.state.over.map(|o| o.at), Some(10))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.over.map(|o| o.at), Some(0))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert_eq(t.state.matches.len(), 0)
+}
+
+test "a search of all files leads to its lines" {
+    let mut t = began()
+    assert(t.menu("Find in Files"))
+    assert(t.enter("Search", "line 7"))
+    assert_eq(t.state.asks.last(), Some(Ask.Search("line 7")))
+    let hit = find.in_file("src/a.go", text(10, -1), "line 7") ?? panic("not found")
+    t.tell(Results("line 7", [hit]))
+    assert("{places(t.state)[0].0}".contains("1 line in 1 file"))
+    assert(t.choose("line 7"))
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.whole("src/a.go", text(10, -1))]))
+    assert_eq(chosen_text(t.state), "line 7")
+}
+
+test "the caret moves as in an editor" {
+    let mut t = began()
+    assert(t.choose("b.yaml"))
+    hears(mut t, ui.Sized(900.0, 600.0))
+    give(mut t, [doc.section("b.yaml", "b.yaml", "U", bytes([]), "one two\nx\nlonger line\n".to_bytes())])
+    let to = |a: App| a.tabs[0].selected.map(|s| s.to)
+    hears(mut t, ui.Pressed("Home", no_keys()))
+    hears(mut t, ui.Pressed("Right", ui.held(false, true, false)))
+    assert_eq(to(t.state), Some((1, 3)))
+    hears(mut t, ui.Pressed("End", ui.held(true, false, false)))
+    assert_eq(chosen_text(t.state), " two")
+    // the column is kept past a short line
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    assert_eq(to(t.state), Some((2, 1)))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    assert_eq(to(t.state), Some((3, 7)))
+    hears(mut t, ui.Pressed("Up", ui.held(false, false, true)))
+    assert_eq(to(t.state), Some((1, 0)))
+}
+
+test "tabs come back, and the sidebar goes away" {
+    let mut t = began()
+    assert(t.choose("a.go"))
+    assert(t.menu("Close Editor"))
+    assert_eq(t.state.tabs.len(), 0)
+    assert(t.menu("Reopen Closed Editor"))
+    assert_eq(t.state.tabs.map(|x| x.of), [Work("src/a.go", false)])
+    assert(t.menu_at("a.go", "Copy Relative Path"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("src/a.go")))
+    assert(t.menu("Primary Side Bar"))
+    assert(!t.shows("Open All"))
+}
+
+// A tab with a file in it that can be written, the caret at its start.
+fn writes(text: Str) -> ui.Trial[App, Msg] {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    t.tell(Visit("src/a.go", -1, 0, 0))
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.live("src/a.go", "src/a.go", "", "one\ntwo\n".to_bytes(), text.to_bytes())]))
+    t
+}
+
+fn written(a: App) -> Str { a.tabs[a.at].sections[0].new.lines.join("|") }
+
+test "a file is changed, saved and closed" {
+    let mut t = writes("one\ntwo\n")
+    assert_eq(free_section(t.state), Some(0))
+    for k in ["n", "o", " ", "Enter", "F"] { hears(mut t, ui.Pressed(k, no_keys())) }
+    assert_eq(written(t.state), "no |Fone|two|")
+    assert_eq(unsaved(t.state, t.state.tabs[0]), ["src/a.go"])
+    assert(t.menu("Undo"))
+    assert_eq(written(t.state), "no |one|two|")
+    assert(t.menu("Save"))
+    let version = t.state.drafts["src/a.go"].version()
+    assert_eq(t.state.asks.last(), Some(Save("src/a.go", "no \none\ntwo\n", Some("one\ntwo\n"), version)))
+    // typed on before the answer came: that is not saved
+    hears(mut t, ui.Pressed("x", no_keys()))
+    t.tell(Saved("src/a.go", version, "no \none\ntwo\n"))
+    assert(t.state.has_unsaved())
+    // the disk's text is older, and does not come over it
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.live("src/a.go", "src/a.go", "", "one\ntwo\n".to_bytes(), "no \none\ntwo\n".to_bytes())]))
+    assert_eq(written(t.state), "no |xone|two|")
+    // closing asks first
+    assert(t.menu("Close Editor"))
+    assert_eq(t.state.tabs.len(), 1)
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    let Some(Save(path, text, _, last)) = t.state.asks.last() else { panic("nothing is saved") }
+    assert_eq(t.state.tabs.len(), 1)
+    t.tell(Saved(path, last, text))
+    assert_eq(t.state.tabs.len(), 0)
+}
+
+test "closing without saving forgets it, and so does the window" {
+    let mut t = writes("one\n")
+    hears(mut t, ui.Pressed("x", no_keys()))
+    let mut back = t.state.asked_to_leave()
+    assert(!back.over_now())
+    step(mut back, In(ui.Pressed("Down", no_keys())))
+    step(mut back, In(ui.Pressed("Enter", no_keys())))
+    assert(back.over_now())
+    assert(t.menu("Close Editor"))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert_eq(t.state.tabs.len(), 1)
+    assert(t.menu("Close Editor"))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((t.state.tabs.len(), t.state.has_unsaved()), (0, false))
+}
+
+test "a change is written in, on its new side" for split in [true, false] {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    if !split { t.tell(Split) }
+    assert(t.choose("a.go"))
+    give(mut t, [doc.live("src/a.go", "src/a.go", "M", text(300, -1), text(300, 40))])
+    // the caret is at the first change, "changed 40"
+    hears(mut t, ui.Pressed("End", ui.held(true, false, false)))
+    assert_eq(chosen_text(t.state), "changed 40")
+    hears(mut t, ui.Pressed("Backspace", no_keys()))
+    for k in ["l", "i", "n", "e"] { hears(mut t, ui.Pressed(k, no_keys())) }
+    for k in [" ", "4", "0"] { hears(mut t, ui.Pressed(k, no_keys())) }
+    // it is as it was: one change less, and the caret still in sight
+    assert_eq(t.state.tabs[0].sections[0].came, 5)
+    assert_eq(free_section(t.state), Some(0))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    hears(mut t, ui.Pressed("y", no_keys()))
+    assert_eq(t.state.tabs[0].sections[0].new.lines[41], "y")
+    // the same file by itself has it too
+    t.tell(Visit("src/a.go", -1, 0, 0))
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.live("src/a.go", "src/a.go", "", text(300, -1), text(300, 40))]))
+    assert_eq(t.state.tabs[1].sections[0].new.lines[41], "y")
+    // the old side is only to read
+    t.tell(ToTab(0))
+    if split {
+        let f = frame(t.state, t.state.tabs[0])
+        hears(mut t, ui.Down(f.pane(true).0 + 30.0, 200.0, 1, no_keys()))
+        hears(mut t, ui.Up(f.pane(true).0 + 30.0, 200.0))
+        assert_eq(free_section(t.state), None)
+    }
+}
+
+test "text is cut, pasted and undone" {
+    let mut t = writes("one\ntwo\nthree")
+    hears(mut t, ui.Pressed("Down", ui.held(true, false, false)))
+    assert(t.menu("Cut"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("one\n")))
+    assert_eq(written(t.state), "two|three")
+    hears(mut t, ui.Pressed("Down", ui.held(false, false, true)))
+    assert(t.menu("Paste"))
+    t.tell(Pasted("\n1\n2"))
+    assert_eq(written(t.state), "two|three|1|2")
+    assert(t.menu("Toggle Line Comment"))
+    assert_eq(written(t.state), "two|three|1|// 2")
+    hears(mut t, ui.Pressed("Up", ui.held(false, true, false)))
+    assert_eq(written(t.state), "two|three|// 2|1")
+    for _ in 0..<4 { t.tell(Undo) }
+    assert_eq(written(t.state), "one|two|three")
+    assert(!t.state.has_unsaved())
+}
+
+test "the disk has another text" {
+    let mut t = writes("one\n")
+    hears(mut t, ui.Pressed("x", no_keys()))
+    t.tell(Clash("src/a.go"))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Save("src/a.go", "xone\n", None, t.state.drafts["src/a.go"].version())))
+}
+
+test "a new file" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.menu("New File…"))
+    hears(mut t, ui.Edited("+docs/new.md", 12, 12))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Create("docs/new.md")))
+    t.tell(Created("docs/new.md"))
+    t.tell(Loaded(Plain("docs/new.md"), [], [doc.live("docs/new.md", "docs/new.md", "", bytes([]), bytes([]))]))
+    hears(mut t, ui.Pressed("a", no_keys()))
+    assert_eq(written(t.state), "a")
 }

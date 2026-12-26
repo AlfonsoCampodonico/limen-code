@@ -22,8 +22,7 @@ fn main(root: Root) -> Result[(), Str] {
     app.step(mut a, app.Msg.In(ui.Sized(size(2, 1100).to_float(), size(3, 700).to_float())))
     if args.get(1) != Some("split") { app.step(mut a, app.Msg.Split) }
     app.step(mut a, app.Msg.Logged([c], true))
-    app.step(mut a, app.Msg.Show(app.Side.History))
-    app.step(mut a, app.Msg.Go(0))
+    app.step(mut a, app.Msg.Reveal(app.Target.Made(c.id)))
     let laid = root.clock.now_ns()
     app.step(mut a, app.Msg.Loaded(app.Target.Made(c.id), changes, sections))
     root.stderr.print("lay out {ms(laid)}")

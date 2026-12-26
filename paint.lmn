@@ -52,6 +52,39 @@ fn like_c(quotes: Str, words: Str) -> Lang {
     lang(Code, ["//"], [("/*", "*/", Comment)], quotes, words)
 }
 
+// What a file is written in, to say it.
+pub fn name(path: Str) -> Str {
+    let last = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    let ending = last.to_lower().slice((last.last_index_of(".") ?? last.len() - 1) + 1, last.len())
+    match ending {
+        "lmn" => "Limen",
+        "md" | "markdown" | "mdx" => "Markdown",
+        "yaml" | "yml" => "YAML",
+        "json" => "JSON",
+        "toml" => "TOML",
+        "go" => "Go",
+        "rs" => "Rust",
+        "py" => "Python",
+        "rb" => "Ruby",
+        "js" | "mjs" | "cjs" | "jsx" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "sh" | "bash" | "zsh" => "Shell",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "hpp" => "C++",
+        "m" => "Objective-C",
+        "java" => "Java",
+        "kt" => "Kotlin",
+        "swift" => "Swift",
+        "php" => "PHP",
+        "html" => "HTML",
+        "css" => "CSS",
+        "sql" => "SQL",
+        "tf" | "hcl" => "Terraform",
+        "" => if last == "Dockerfile" || last == "Makefile" { last } else { "Plain Text" },
+        _ => if ending.len() < 6 { ending.to_upper() } else { "Plain Text" },
+    }
+}
+
 fn known(path: Str) -> Option[Lang] {
     let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
     let low = name.to_lower()
@@ -102,6 +135,11 @@ fn known(path: Str) -> Option[Lang] {
             }
         },
     })
+}
+
+// What starts a comment in a file, "" where nothing does.
+pub fn sign(path: Str) -> Str {
+    known(path).flat_map(|l| l.notes.get(0)) ?? ""
 }
 
 // The coloured parts of each line, in order; none for a language that is not

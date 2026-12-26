@@ -1,0 +1,178 @@
+// Finding things: a text in a line, a text in every file, and a name by a few
+// of its letters. Large and small letters are the same here.
+use diff
+
+// Where `low`, in small letters, is in a line, from byte to byte.
+pub fn all(line: Str, low: Str) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    if low == "" { return out }
+    let mut rest = line.to_lower()
+    let mut at = 0
+    while let Some(i) = rest.index_of(low) {
+        out.push((at + i, at + i + low.len()))
+        at = at + i + low.len()
+        rest = rest.slice(i + low.len(), rest.len())
+    }
+    out
+}
+
+// ---------- in files ----------
+
+// The lines of a file that have the text.
+pub struct Found {
+    pub path: Str,
+    pub lines: List[Hit],
+}
+
+pub struct Hit {
+    // from 0
+    pub line: Int,
+    // the line, or the part of it around the place
+    pub text: Str,
+    // the first place in the line itself
+    pub from: Int,
+    pub to: Int,
+}
+
+// Lines of one file that are worth listing.
+fn plenty() -> Int { 200 }
+
+pub fn in_file(path: Str, data: Bytes, low: Str) -> Option[Found] {
+    // nobody looks for text in a large file or one that is no text
+    if low == "" || data.len() > 2 * 1024 * 1024 { return None }
+    let text = data.to_str()
+    if !text.to_lower().contains(low) || data.slice(0, 8000).to_str().contains("\0") { return None }
+    let mut lines: List[Hit] = []
+    for (n, line) in diff.text(text).lines.with_index() {
+        if let Some(i) = line.to_lower().index_of(low) {
+            lines.push(Hit { line: n, text: around(line, i, low.len()), from: i, to: i + low.len() })
+            if lines.len() == plenty() { break }
+        }
+    }
+    if lines.is_empty() { None } else { Some(Found { path: path, lines: lines }) }
+}
+
+// What a sidebar has room for, with the place near its start.
+fn around(line: Str, at: Int, n: Int) -> Str {
+    let b = line.to_bytes()
+    let mut from = 0
+    while from < at && (b[from] == 32 || b[from] == 9) { from = from + 1 }
+    let mut cut = ""
+    if at - from > 24 {
+        from = at - 16
+        while from < at && b[from] & 0xc0 == 0x80 { from = from + 1 }
+        cut = "…"
+    }
+    let mut to = (at + n + 160).min(b.len())
+    while to < b.len() && b[to] & 0xc0 == 0x80 { to = to + 1 }
+    cut + line.slice(from, to).replace("\t", " ")
+}
+
+// ---------- by a few letters ----------
+
+// How well a name answers a search and which of its bytes do, `None` when it
+// does not. The letters are all there and in order. They count for more
+// together, at the start of a word, and in a path's last part.
+pub fn rank(name: Str, low: Str) -> Option[(Int, List[Int])] {
+    if low == "" { return Some((0, [])) }
+    if name.len() < low.len() { return None }
+    let own = name.to_lower()
+    let base = (own.last_index_of("/") ?? -1) + 1
+    let last = own.slice(base, own.len())
+    if let Some(i) = last.index_of(low) {
+        let score = if i == 0 { 5000 } else if starts_word(name, base + i) { 4500 } else { 4000 }
+        return Some((score - name.len(), run(base + i, low.len())))
+    }
+    let q = low.to_bytes()
+    if let Some(at) = spread(name, own.to_bytes(), q, base) { return Some((3000 - loose(at) * 20 - name.len(), at)) }
+    if let Some(i) = own.index_of(low) { return Some((2500 - name.len(), run(i, low.len()))) }
+    spread(name, own.to_bytes(), q, 0).map(|at| (1500 - loose(at) * 20 - name.len(), at))
+}
+
+fn run(from: Int, n: Int) -> List[Int] { (from..<from + n).map(|i| i) }
+
+// How many times the letters are not together.
+fn loose(at: List[Int]) -> Int {
+    let mut n = 0
+    for i in 1..<at.len() {
+        if at[i] != at[i - 1] + 1 { n = n + 1 }
+    }
+    n
+}
+
+fn starts_word(name: Str, i: Int) -> Bool {
+    if i == 0 { return true }
+    let b = name.to_bytes()
+    let (before, c) = (b[i - 1], b[i])
+    let letter = before >= 97 && before <= 122 || before >= 65 && before <= 90 || before >= 48 && before <= 57 || before >= 128
+    !letter || c >= 65 && c <= 90 && !(before >= 65 && before <= 90)
+}
+
+// Each letter in turn: after the one before, or at the start of a word when
+// the rest is found from there too, or wherever it is next.
+fn spread(name: Str, own: Bytes, q: Bytes, from: Int) -> Option[List[Int]] {
+    if !holds(own, from, q, 0) { return None }
+    let mut out: List[Int] = []
+    let mut i = from
+    for k in 0..<q.len() {
+        let mut best = -1
+        for j in i..<own.len() {
+            if own[j] != q[k] { continue }
+            if k > 0 && j == i || starts_word(name, j) {
+                if holds(own, j + 1, q, k + 1) { best = j }
+                break
+            }
+        }
+        if best < 0 {
+            best = i
+            while own[best] != q[k] { best = best + 1 }
+        }
+        out.push(best)
+        i = best + 1
+    }
+    Some(out)
+}
+
+fn holds(own: Bytes, from: Int, q: Bytes, of: Int) -> Bool {
+    let mut k = of
+    let mut i = from
+    while k < q.len() && i < own.len() {
+        if own[i] == q[k] { k = k + 1 }
+        i = i + 1
+    }
+    k == q.len()
+}
+
+test "every place in a line" {
+    assert_eq(all("Foo foo f", "foo"), [(0, 3), (4, 7)])
+    assert_eq(all("aaa", "aa"), [(0, 2)])
+    assert_eq(all("é FOO", "foo"), [(3, 6)])
+    assert_eq(all("x", ""), [])
+}
+
+test "lines of a file" {
+    let f = in_file("a", "one\n\tTwo two\nthree\n".to_bytes(), "two")
+    assert_eq(f, Some(Found { path: "a", lines: [Hit { line: 1, text: "Two two", from: 1, to: 4 }] }))
+    assert_eq(in_file("a", "two\0".to_bytes(), "two"), None)
+    let times = |s: Str, n: Int| (0..<n).map(|_| s).join("")
+    let long = in_file("a", (times("é", 100) + "two" + times("x", 500)).to_bytes(), "two")
+    assert_eq(long.map(|f| f.lines[0].text.len()), Some(3 + 16 + 3 + 160))
+}
+
+test "a name by some letters" for (name, low, want) in [
+    ("src/app.lmn", "app", Some([4, 5, 6])),
+    ("src/deep/c.go", "scgo", Some([0, 9, 11, 12])),
+    ("goToFile", "gf", Some([0, 4])),
+    ("limen_code.lmn", "lc", Some([0, 6])),
+    ("abc", "cb", None),
+    ("a", "abc", None),
+] {
+    assert_eq(rank(name, low).map(|r| r.1), want)
+}
+
+test "better answers come first" {
+    let score = |name: Str, low: Str| (rank(name, low) ?? (0, [])).0
+    assert(score("src/app.lmn", "app") > score("app/readme.md", "app"))
+    assert(score("app.lmn", "app") > score("my_app.lmn", "app"))
+    assert(score("a/find.lmn", "find") > score("a/f_i_n_d.lmn", "find"))
+}

@@ -3,15 +3,19 @@
 use app
 use diff
 use doc
+use find
 use git
 use ui
 
 // What is open: a folder, and the repository in it if there is one.
 struct Desk {
+    // only read, but for the files that are saved
     fs: Fs,
+    full: Fs,
     repo: Option[git.Repo],
     // what the window was last told
     told: Option[git.Status],
+    files: List[Str],
 }
 
 // Answers the window until `asks` is closed. `here` is a folder to begin
@@ -22,15 +26,33 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
     if let Some((name, fs)) = here {
         on = open(fs, name, inbox)
     }
+    let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
     while true {
-        let ask = select {
-            a = asks.recv() => match a {
-                Some(a) => a,
-                None => { return },
-            },
-            clock.after(pause) => app.Ask.Look,
+        if waiting.is_empty() {
+            let ask = select {
+                a = asks.recv() => match a {
+                    Some(a) => a,
+                    None => { return },
+                },
+                clock.after(pause) => app.Ask.Look,
+            }
+            waiting.push(ask)
         }
+        // what else was asked meanwhile: of searches only the last one counts
+        let mut more = true
+        while more {
+            select {
+                a = asks.recv() => match a {
+                    Some(a) => waiting.push(a),
+                    None => { return },
+                },
+                _ => { more = false },
+            }
+        }
+        let ask = waiting[0]
+        waiting = waiting.skip(1)
+        if is_search(ask) && waiting.any(|a| is_search(a)) { continue }
         let start = clock.now_ms()
         match ask {
             AskFolder => match ui.open_folder(desk, "Open a folder", []) {
@@ -42,6 +64,11 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
             },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
+            Paste => match ui.paste(desk) {
+                Ok(Some(s)) => inbox.send(app.Msg.Pasted(s)),
+                Ok(None) => {},
+                Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+            },
             _ => {
                 if let Some(d) = on {
                     let mut d = d
@@ -55,8 +82,38 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
     }
 }
 
+fn is_search(a: app.Ask) -> Bool {
+    if let Search(_) = a { true } else { false }
+}
+
+// So many lines are found at most: nobody reads more of them.
+fn enough_lines() -> Int { 5000 }
+
+// Every file that has the text, some at a time.
+fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
+    let low = text.to_lower()
+    let lines = atomic(0)
+    group g {
+        for some in files.chunks((files.len() / 16).max(16)) {
+            g.go(|| {
+                let mut out: List[find.Found] = []
+                for path in some {
+                    if lines.get() > enough_lines() { break }
+                    let Ok(data) = fs.read(path) else { continue }
+                    if let Some(f) = find.in_file(path, data.to_bytes(), low) {
+                        let _ = lines.add(f.lines.len())
+                        out.push(f)
+                    }
+                }
+                out
+            })
+        }
+    }.flat_map(|x| x)
+}
+
 fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
-    let fs = fs.read_only()
+    let full = fs
+    let fs = full.read_only()
     let mut trouble = ""
     let repo = match git.open(fs) {
         Ok(r) => r,
@@ -65,21 +122,66 @@ fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
             None
         },
     }
-    let mut d = Desk { fs: fs, repo: repo, told: None }
+    let mut d = Desk { fs: fs, full: full, repo: repo, told: None, files: [] }
     inbox.send(app.Msg.Opened(name, repo.is_some()))
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
     Some(d)
 }
 
+// Writes a file, unless it is another by now than the one that was read.
+fn save(d: Desk, path: Str, text: Str, base: Option[Str], version: Int, inbox: Chan[app.Msg]) -> Result[(), Str] {
+    if let Some(was) = base && let Ok(now) = d.fs.read(path) && now != was {
+        inbox.send(app.Msg.Clash(path))
+        return Ok(())
+    }
+    d.full.write(path, text).map_error(|e| "{path} is not saved: {e.message()}")?
+    inbox.send(app.Msg.Trouble(""))
+    inbox.send(app.Msg.Saved(path, version, text))
+    Ok(())
+}
+
+// Makes an empty file, and the folders it is in.
+fn create(d: Desk, path: Str) -> Result[(), Str] {
+    if d.fs.exists(path) { return Err("{path} is there already") }
+    let mut end = 0
+    while let Some(i) = path.slice(end, path.len()).index_of("/") {
+        let under = path.slice(0, end + i)
+        if !d.fs.is_dir(under) { d.full.make_dir(under).map_error(|e| e.message())? }
+        end = end + i + 1
+    }
+    d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+}
+
 fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
+    match ask {
+        Save(path, text, base, version) => {
+            save(d, path, text, base, version, inbox)?
+            // what changed is another thing now
+            return if d.repo.is_some() { answer(mut d, app.Ask.Look, inbox) } else { Ok(()) }
+        },
+        Create(path) => {
+            create(d, path)?
+            if d.repo.is_none() { d.told = None }
+            answer(mut d, app.Ask.Look, inbox)?
+            inbox.send(app.Msg.Created(path))
+            return Ok(())
+        },
+        _ => {},
+    }
+    if let Search(text) = ask {
+        let files = if d.repo.is_some() { d.told.map(|s| s.files) ?? [] } else { d.files }
+        inbox.send(app.Msg.Results(text, search(d.fs, files, text)))
+        return Ok(())
+    }
     let Some(r) = d.repo else {
         match ask {
             Look => if d.told.is_none() {
-                inbox.send(app.Msg.FoundFiles(git.files(d.fs)))
+                d.files = git.files(d.fs)
+                inbox.send(app.Msg.FoundFiles(d.files))
                 d.told = Some(git.Status { head: git.Head { branch: "", commit: "" }, staged: [], changed: [], files: [] })
             },
-            Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path)])),
+            Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])),
             _ => {},
         }
         return Ok(())
@@ -110,15 +212,25 @@ fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan
         },
         ListFiles(c) => inbox.send(app.Msg.Touched(c.id, r.changes(c)?)),
         Load(of, changes) => inbox.send(app.Msg.Loaded(of, changes, sections(mut r, changes))),
-        Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(r.work, path)])),
+        Read(path) => {
+            // what it was before, for the marks beside the lines that changed
+            let was = match told.flat_map(|s| s.changed.find(|c| c.path == path && c.how != Untracked)) {
+                Some(c) => match r.content(c, false) {
+                    Ok(b) => Some(b),
+                    Err(_) => None,
+                },
+                None => None,
+            }
+            inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(r.work, path, was)]))
+        },
         _ => {},
     }
     Ok(())
 }
 
-fn read(fs: Fs, path: Str) -> doc.Section {
+fn read(fs: Fs, path: Str, was: Option[Bytes]) -> doc.Section {
     match fs.read(path) {
-        Ok(s) => doc.whole(path, s.to_bytes()),
+        Ok(s) => doc.live(path, path, "", was ?? s.to_bytes(), s.to_bytes()),
         Err(e) => doc.said(path, path, "", e.message()),
     }
 }
@@ -151,10 +263,46 @@ pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section]
             g.go(|| some.map(|p| {
                 let (c, texts) = p
                 match texts {
-                    Ok((a, b)) => doc.section(c.path, c.was, app.letter(c.how), a, b),
+                    Ok((a, b)) => if git.is_live(c) { doc.live(c.path, c.was, app.letter(c.how), a, b) } else { doc.section(c.path, c.was, app.letter(c.how), a, b) },
                     Err(e) => doc.said(c.path, c.was, app.letter(c.how), e),
                 }
             }))
         }
     }.flat_map(|x| x)
+}
+
+// ---------- tests ----------
+
+fn heard(inbox: Chan[app.Msg]) -> List[app.Msg] {
+    let mut out: List[app.Msg] = []
+    let mut more = true
+    while more {
+        select {
+            m = inbox.recv() => match m {
+                Some(m) => out.push(m),
+                None => { more = false },
+            },
+            _ => { more = false },
+        }
+    }
+    out
+}
+
+test "a file is made and saved, but not over another's change" (fs: virtual Fs) {
+    let inbox: Chan[app.Msg] = channel(100)
+    let Some(d) = open(fs, "demo", inbox) else { panic("not open") }
+    let mut d = d
+    assert_eq(answer(mut d, app.Ask.Create("a/b/new.txt"), inbox), Ok(()))
+    assert_eq(heard(inbox).last(), Some(app.Msg.Created("a/b/new.txt")))
+    assert_eq(d.files, ["a/b/new.txt"])
+    assert(answer(mut d, app.Ask.Create("a/b/new.txt"), inbox).is_err())
+    // bytes that are no text stay as they are
+    let odd = bytes([97, 13, 10, 255, 10]).to_str()
+    assert_eq(answer(mut d, app.Ask.Save("a/b/new.txt", odd, Some(""), 4), inbox), Ok(()))
+    assert_eq(heard(inbox).last(), Some(app.Msg.Saved("a/b/new.txt", 4, odd)))
+    assert_eq(fs.read("a/b/new.txt").map(|s| s.to_bytes()), Ok(bytes([97, 13, 10, 255, 10])))
+    assert_eq(answer(mut d, app.Ask.Save("a/b/new.txt", "mine", Some(""), 5), inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.Clash("a/b/new.txt")])
+    assert_eq(answer(mut d, app.Ask.Save("a/b/new.txt", "mine", None, 5), inbox), Ok(()))
+    assert_eq(fs.read("a/b/new.txt"), Ok("mine"))
 }

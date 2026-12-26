@@ -661,6 +661,11 @@ pub fn content(mut self: Repo, c: Change, new: Bool) -> Result[Bytes, Str] {
     self.read(id).map(|o| o.data)
 }
 
+// Whether the new side is a file on the disk that can be written.
+pub fn is_live(c: Change) -> Bool {
+    c.on_disk && c.how != Deleted && !is_link(c.new_mode) && !is_module(c.new_mode)
+}
+
 // ---------- the index, and the files on the disk ----------
 
 // A file git knows of, as it was when git last looked.

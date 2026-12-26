@@ -1,7 +1,7 @@
-// Limen Code: a desktop app for reading diffs.
+// Limen Code: a desktop app for reading diffs, and changing files.
 //
 //   limen run limen_code.lmn                       pick a folder in the window
-//   limen run limen_code.lmn --grant fs=REPO:ro    start with one
+//   limen run limen_code.lmn --grant fs=REPO       start with one
 use app
 use ui
 use work
@@ -24,11 +24,26 @@ fn main(root: Root) -> Result[(), IoError] {
     let end: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g until closed.recv() {
         g.go(|| work.run(root.ui, root.clock, here, asks, inbox))
-        end.set(ui.run(root.ui, "Limen Code", app.first(), inbox, app.view, |mut a: app.App, m: app.Msg| {
-            app.step(mut a, m)
-            for ask in a.asks { asks.send(ask) }
-            a.asks = []
-        }).map(|_| ()))
+        let mut state = app.first()
+        while true {
+            let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {
+                app.step(mut a, m)
+                for ask in a.asks { asks.send(ask) }
+                a.asks = []
+                if a.over_now() { closed.close() }
+            })
+            match left {
+                Ok(s) => {
+                    // closed with something that is not saved, it comes back to ask
+                    if !s.has_unsaved() { break }
+                    state = s.asked_to_leave()
+                },
+                Err(e) => {
+                    end.set(Err(e))
+                    break
+                },
+            }
+        }
         closed.close()
     }
     end.get()
