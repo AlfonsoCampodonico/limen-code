@@ -43,7 +43,7 @@ to the reader of `.git`.
 9. Worktrees, submodules, bare repositories and borrowed objects.
 10. Staging, discarding and committing.
 11. Making and removing worktrees.
-11. The agents at work on this computer, to look at.
+12. The agents at work on this computer, to look at.
 
 ## Next
 
