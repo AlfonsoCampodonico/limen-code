@@ -340,6 +340,23 @@ fn base(path: Str) -> Str {
     path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
 }
 
+// The folder to show beside a file's name in the sidebar: the end of it that
+// leaves the name its room, as the system cuts the name and not the folder.
+fn beside(path: Str) -> Str {
+    let all = folder(path).chars()
+    let room = 24 - base(path).chars().len()
+    if all.len() <= room { return folder(path) }
+    if room < 6 { return "" }
+    "…" + (all.len() - room + 1..<all.len()).map(|i| all[i]).join("")
+}
+
+test "a long folder makes way for the file's name" {
+    assert_eq(beside("src/a.lmn"), "src")
+    assert_eq(beside("a.lmn"), "")
+    assert_eq(beside("test/run/quic-path/quic-path.lmn"), "…/quic-path")
+    assert_eq(beside("src/a_name_that_is_very_long.lmn"), "")
+}
+
 fn folder(path: Str) -> Str {
     path.slice(0, path.last_index_of("/") ?? 0)
 }
@@ -358,7 +375,7 @@ pub fn letter(h: git.How) -> Str {
 
 fn file_line(c: git.Change) -> ui.Place {
     let mark = letter(c.how)
-    ui.WithMenu(ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), folder(c.path))))
+    ui.WithMenu(ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), beside(c.path))))
 }
 
 fn places(a: App) -> List[(ui.Place, Act)] {
@@ -447,7 +464,7 @@ fn files(a: App) -> List[(ui.Place, Act)] {
     let marks = marks(a)
     if q != "" {
         for (f, _) in best(a.files, q, 200) {
-            out.push((ui.WithMenu(inked(marks, f, ui.Counted(ui.Document, base(f), folder(f)))), To(Plain(f))))
+            out.push((ui.WithMenu(inked(marks, f, ui.Counted(ui.Document, base(f), beside(f)))), To(Plain(f))))
         }
         if out.is_empty() { out.push((ui.Section("Nothing found"), Stay)) }
         return out
