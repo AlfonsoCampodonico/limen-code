@@ -29,7 +29,9 @@ Apple silicon comes first.
   [Limark](https://github.com/AlfonsoCampodonico/markdown)'s page.
 - **Worktrees and submodules**, also of a bare repository, are listed in Source
   Control with their branches. A press, or *Switch Worktree…*, goes to one, at
-  the same file. A worktree's history is in another folder, which the app asks
+  the same file. *New Worktree…* makes one for a branch, beside the main folder,
+  and a right click removes one, not without asking when that would lose
+  something. A worktree's history is in another folder, which the app asks
   you for once, as it can only read what you pick.
 - **Stage, discard and commit**, from Source Control, the status bar and the
   Git menu: a file, a folder or all of it, also to amend the last commit or
@@ -50,7 +52,8 @@ talk to them, and has no terminal and no extensions.
 A Limen program can do only what it is granted, and macOS's sandbox holds it
 to that. This one is granted a window, the folder you pick in the system's
 dialog, and the clipboard. It writes there only the files you save, make or
-discard, and in `.git` only when you stage or commit. It has no network and
+discard, the worktrees you ask for, and in `.git` only what these and staging
+and committing need. It has no network and
 starts no other program, `git` included: [git.lmn](git.lmn) reads `.git`
 itself, [record.lmn](record.lmn) and [write.lmn](write.lmn) write to it, and
 [diff.lmn](diff.lmn) compares the files.
@@ -134,7 +137,7 @@ previous change, `]` and `[` to files, and space scrolls.
   has no network.
 - Your global gitignore, and changes to a file's mode alone.
 
-## What a commit here does not do
+## What it leaves to git
 
 - Run hooks or sign: it tells you and asks before it commits without them. It
   sees only the repository's own settings, not your `~/.gitconfig`, so a global
@@ -144,6 +147,10 @@ previous change, `]` and `[` to files, and space scrolls.
 - Run filters: files under Git LFS are refused.
 - See whether a new file can be run. It says so when one starts with `#!`.
 - Discard a change to a link, a conflict or a submodule.
+- Make a worktree of a commit with symbolic links or files under filters, or
+  remove one that is locked, has submodules checked out, or is at a commit that
+  no branch has. A branch that is only on a remote is made from there, but is
+  not set to follow it.
 
 ## Work on it
 

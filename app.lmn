@@ -941,7 +941,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
             usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))),
             ui.Item("Copy Path", "", Put(n.path)),
             ui.Line,
-            usable(!n.here && makes_trees(), ui.Item("Remove Worktree…", "", ask_to_drop(n))),
+            usable(!n.here, ui.Item("Remove Worktree…", "", ask_to_drop(n))),
         ],
         To(Talk(kind, id)) => {
             let at = agent_of(a, Talk(kind, id)).map(|x| x.at) ?? ""
@@ -972,10 +972,7 @@ fn index_menu(some: List[git.Change], staged: Bool) -> List[ui.Entry[Msg]] {
     [ui.Item("Stage{what}", "", StageThese(some)), ui.Item("Discard{what} Changes…", "", DiscardThese(some))]
 }
 
-// Making and removing worktrees is asked for here, and not done yet.
-fn makes_trees() -> Bool { false }
-
-fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)}? Its branch stays", [("Remove its folder", DropIt(n.path, false)), ("Cancel", All([]))]) }
+fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)}? Its branch stays, and what git ignores in it goes too", [("Cancel", All([])), ("Remove its folder", DropIt(n.path, false))]) }
 
 // Where the button of the start page is.
 fn button(a: App) -> (Float, Float, Float, Float) {
@@ -1132,7 +1129,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
-            c("New Worktree…", "", makes_trees() && a.head.commit != "", Field(Branch)),
+            c("New Worktree…", "", a.head.commit != "", Field(Branch)),
         ]),
         ("Go", [
             c("Go to Line…", "=:", tab, Quick(":")),

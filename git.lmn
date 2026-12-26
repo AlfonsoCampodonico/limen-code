@@ -465,6 +465,29 @@ pub fn id_of(self: Repo, id: Str) -> Result[Bytes, Str] {
     }
 }
 
+// The path of what it shares with its worktrees.
+pub fn root_path(self: Repo) -> Str { self.root }
+
+// Where a branch or another name is, "" when there is none.
+pub fn at_ref(self: Repo, name: Str) -> Str { self.resolve(name) }
+
+// Reads what is in objects, for tasks of their own too.
+pub fn reader(self: Repo) -> fn(List[Bytes]) -> Result[List[Bytes], Str] {
+    let r = { self with kept: map(), weight: 0, modules: map() }
+    |ids: List[Bytes]| {
+        let mut r = r
+        let mut out: List[Bytes] = []
+        let mut bad = ""
+        for id in ids {
+            match r.read(hash.hex(id)) {
+                Ok(o) => out.push(o.data),
+                Err(e) => { bad = e },
+            }
+        }
+        if bad == "" { Ok(out) } else { Err(bad) }
+    }
+}
+
 // Its own git data, to read.
 pub fn data(self: Repo) -> Fs { self.git }
 
@@ -963,7 +986,7 @@ pub struct Status {
     // the other folders there are to it
     pub near: List[Near],
     // there are other repositories in it that it does not know of
-    inner: Bool,
+    pub inner: Bool,
 }
 
 fn index(self: Repo) -> Result[Index, Str] {

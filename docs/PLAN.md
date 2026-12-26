@@ -42,13 +42,14 @@ to the reader of `.git`.
 8. Markdown as a page.
 9. Worktrees, submodules, bare repositories and borrowed objects.
 10. Staging, discarding and committing.
+11. Making and removing worktrees.
 11. The agents at work on this computer, to look at.
 
 ## Next
 
-1. Make and remove worktrees.
-2. Compare two branches or commits.
-3. Make and switch branches.
+1. Compare two branches or commits.
+2. Make and switch branches.
+3. Links in new worktrees, with Limen 0.9.23.
 4. A history of one file, and blame.
 5. Rename and delete files in the explorer.
 6. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

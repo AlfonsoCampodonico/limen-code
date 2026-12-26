@@ -294,7 +294,66 @@ def hard():
     os.symlink("../side.txt", repo + "/in/file")
     app(repo, "restore")
     want("a link itself", open(repo + "/side.txt").read() == "x\n" and not os.path.islink(repo + "/in/file") and open(repo + "/in/file").read() == "theirs\n")
-    for at in (repo, linked, sub):
+    # worktrees: one made here is as one git makes
+    trees = top + "/trees"
+    git(top, "clone", "-q", "--no-local", repo, trees)
+    for k, v in [("user.name", "Ada L"), ("user.email", "ada@example.com")]:
+        git(trees, "config", k, v)
+    put(trees, "run.sh", "#!/bin/sh\n")
+    os.chmod(trees + "/run.sh", 0o755)
+    for n in range(300):
+        put(trees, f"many/{n % 7}/ü {n}", f"{n}\n" * (n % 9))
+    git(trees, "add", ".")
+    git(trees, "commit", "-qm", "many")
+    ours, theirs = trees + "-x-ours", trees + "-x-theirs"
+    want("made", app(trees, "add-tree", "x/ours", ours) == "\n")
+    git(trees, "worktree", "add", "-q", "-b", "x/theirs", theirs)
+    want("files", files(ours) == files(theirs) and len(files(ours)) > 300)
+    a, b = (git(t, "ls-files", "-s") + git(t, "status", "--porcelain=v2") + git(t, "log", "--format=%H", "-1") for t in (ours, theirs))
+    want("index", a == b)
+    want("listed", git(trees, "worktree", "list", "--porcelain").replace("ours", "theirs").split("\n\n")[1:3] == [git(trees, "worktree", "list", "--porcelain").split("\n\n")[2]] * 2)
+    want("lists", sorted(os.listdir(trees + "/.git/worktrees/trees-x-ours")) == sorted(f for f in os.listdir(trees + "/.git/worktrees/trees-x-theirs") if f not in ("ORIG_HEAD", "refs")))
+    want("commits in it", order(ours, "x", "--amend").startswith("made") and git(theirs, "log", "-1", "--format=%s") == "many\n")
+    want("there already", "there already" in app(trees, "add-tree", "y", ours, ok=False))
+    want("on another", "only be in one" in app(trees, "add-tree", "x/ours", trees + "-y", ok=False) and not os.path.exists(trees + "-y") and len(os.listdir(trees + "/.git/worktrees")) == 2)
+    # a branch that was fetched, and one that is there
+    want("fetched", "starts at origin/side" in app(trees, "add-tree", "side", trees + "-side") and git(trees + "-side", "rev-parse", "HEAD") == git(repo, "rev-parse", "side"))
+    git(trees, "branch", "old", "HEAD~2")
+    app(trees, "add-tree", "old", trees + "-old")
+    want("old", git(trees + "-old", "rev-parse", "HEAD") == git(trees, "rev-parse", "HEAD~2") and git(trees + "-old", "status", "--porcelain") == "")
+    # removed, but not with work in it
+    put(ours, "new", "x")
+    put(ours, "many/0/ü 0", "y")
+    want("work in it", app(trees, "drop-tree", ours) == "lost 2\n" and os.path.exists(ours + "/new"))
+    want("lost anyway", app(trees, "drop-tree", ours, "--anyway") == "lost 0\n" and not os.path.exists(ours) and not os.path.exists(trees + "/.git/worktrees/trees-x-ours"))
+    want("its branch stays", git(trees, "rev-parse", "-q", "--verify", "x/ours") != "")
+    git(trees, "worktree", "lock", theirs)
+    want("locked", "locked" in app(trees, "drop-tree", theirs, "--anyway", ok=False) and len(files(theirs)) > 300)
+    git(trees, "worktree", "unlock", theirs)
+    git(theirs, "checkout", "-q", "--detach")
+    git(theirs, "commit", "-q", "--allow-empty", "-m", "nowhere else")
+    want("a commit of no branch", "no branch has" in app(trees, "drop-tree", theirs, "--anyway", ok=False) and os.path.exists(theirs + "/run.sh"))
+    git(theirs, "checkout", "-q", "x/theirs")
+    want("the first one", "not a worktree" in app(trees, "drop-tree", trees, "--anyway", ok=False) and os.path.exists(trees + "/run.sh"))
+    # a folder that another repository's worktree has by now
+    git(repo, "worktree", "add", "-q", "--detach", top + "/theirs2")
+    shutil.rmtree(theirs)
+    shutil.copytree(top + "/theirs2", theirs, symlinks=True)
+    want("of another", "another repository" in app(trees, "drop-tree", theirs, "--anyway", ok=False) and os.path.exists(theirs + "/a.txt"))
+    shutil.rmtree(theirs)
+    want("gone", app(trees, "drop-tree", theirs) == "lost 0\n" and "theirs" not in git(trees, "worktree", "list"))
+    # what cannot be made as git would leaves nothing behind
+    os.symlink("run.sh", trees + "/link")
+    git(trees, "add", ".")
+    git(trees, "commit", "-qm", "link")
+    want("link", "symbolic link" in app(trees, "add-tree", "z", trees + "-z", ok=False) and not os.path.exists(trees + "-z") and git(trees, "branch", "--list", "z") == "")
+    git(trees, "rm", "-q", "link")
+    put(trees, "many/.gitattributes", "0/* filter=lfs\n")
+    git(trees, "add", ".")
+    git(trees, "commit", "-qm", "lfs")
+    want("filter in a tree", "filter `lfs`" in app(trees, "add-tree", "z", trees + "-z", ok=False) and not os.path.exists(trees + "-z") and git(trees, "branch", "--list", "z") == "")
+    want("nothing left", "prunable" not in git(trees, "worktree", "list", "--porcelain") and git(trees, "worktree", "prune", "-n", "-v") == "")
+    for at in (repo, linked, sub, trees):
         git(at, "fsck", "--strict", "--no-dangling")
     return failed
 

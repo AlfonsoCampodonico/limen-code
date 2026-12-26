@@ -347,13 +347,8 @@ pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
         None => None,
     }
     if o.amend && last.is_none() { return Err("there is no commit to amend") }
-    let now = p.clock.now_ms()
-    let zone = match time.local_zone(p.clock) {
-        Ok(z) => time.offset_in(now, z).value(),
-        Err(_) => 0,
-    }
-    let Some((name, mail)) = who(r, o.who) else { return Ok(Nameless) }
-    let me = write.Person { name: name, mail: mail, at: now.value() / 1000, zone: zone }
+    if who(r, o.who).is_none() { return Ok(Nameless) }
+    let me = me(r, p, o.who)
     if !o.anyway {
         if let Some(what) = stopped(r, w, last, me) { return Ok(Stopped(what)) }
     }
@@ -454,6 +449,14 @@ fn person(s: Str) -> Option[write.Person] {
     Some(write.Person { name: s.slice(0, from).trim(), mail: s.slice(from + 1, to), at: (when.get(0) ?? "").parse_int() ?? 0, zone: if z.starts_with("-") { -minutes } else { minutes } })
 }
 
+// How many minutes it is ahead of UTC here.
+fn zone(clock: Clock) -> Int {
+    match time.local_zone(clock) {
+        Ok(z) => time.offset_in(clock.now_ms(), z).value(),
+        Err(_) => 0,
+    }
+}
+
 // Who makes the commit: who is told, who the repository's settings say, or who
 // did something here last.
 fn who(r: git.Repo, told: Str) -> Option[(Str, Str)] {
@@ -488,6 +491,120 @@ fn stopped(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> 
         out.push("your last commit here is signed, which this one will not be")
     }
     if out.is_empty() { None } else { Some(out.join(", and ")) }
+}
+
+// ---------- worktrees ----------
+
+// Makes a worktree at a path, on a branch, which is made when it is not there.
+// Gives what is to be said about it.
+pub fn add_tree(mut r: git.Repo, p: Place, branch: Str, path: Str) -> Result[Str, Str] {
+    let w = where(p, r)?
+    let yes = |s: Option[Str]| ["true", "yes", "on", "1"].contains((s ?? "").to_lower())
+    if yes(r.set("core", "sparsecheckout")) { return Err("this repository has only some of its files in worktrees, which is for git to do") }
+    if r.data().exists("config.worktree") { return Err("this worktree has settings of its own, which git would copy and this app does not") }
+    let mut said: List[Str] = []
+    let mut from = r.at_ref("refs/heads/{branch}")
+    let fresh = from == ""
+    if fresh {
+        // as git, from where a fetch has seen it
+        if let Some(n) = r.refs().find(|n| n.kind == git.Named.Remote && n.name.slice((n.name.index_of("/") ?? -1) + 1, n.name.len()) == branch) {
+            from = n.commit
+            said.push("{branch} starts at {n.name}, and is not set to follow it")
+        } else {
+            from = (r.head()?).commit
+        }
+    }
+    if from == "" { return Err("there is no commit yet to have in it") }
+    let commit = r.id_of(from)?
+    let read = r.reader()
+    let files = write.files(w, r.id_of((r.commit(from)?).tree)?, read)?
+
+    let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    let Some(beside) = p.held.reach(ground.above(path)) else { return Err("the folder {ground.above(path)} is not open to this app") }
+    if beside.exists(name) || beside.read_link(name).is_ok() { return Err("{path} is there already") }
+    beside.make_dir(name).map_error(|e| "{path}: {e.message()}")?
+    let to = beside.under(name)
+    let mut marks = { marks_of(r) with work: to }
+    for f in files {
+        if f.path == ".gitattributes" || f.path.ends_with("/.gitattributes") {
+            marks.read[f.path.slice(0, f.path.len() - 14)] = ((read([f.id]) ?? []).get(0) ?? bytes([])).to_str()
+        }
+    }
+    let done = match marks.can_write_all(files, read) {
+        Ok(_) => write.add_tree(w, write.Plan {
+            to: to,
+            path: to.full_path("") ?? path,
+            shared_path: r.root_path(),
+            branch: branch,
+            fresh: fresh,
+            commit: commit,
+            files: files,
+            // `path.make_link` is not in the Limen that this is to work with
+            link: None,
+            who: me(r, p, ""),
+        }, read),
+        Err(e) => Err(e),
+    }
+    if let Err(e) = done {
+        let _ = beside.remove(name)
+        return Err(e)
+    }
+    let hooks = r.set("core", "hookspath") ?? "hooks"
+    if [r.shared(), r.work].any(|fs| fs.exists("{hooks}/post-checkout")) { said.push("the hook post-checkout was not run") }
+    Ok(said.join("; "))
+}
+
+// Whoever it is known to be, for what only a log says.
+fn me(r: git.Repo, p: Place, told: Str) -> write.Person {
+    let (name, mail) = who(r, told) ?? ("nobody", "")
+    write.Person { name: name, mail: mail, at: p.clock.now_ms().value() / 1000, zone: zone(p.clock) }
+}
+
+fn can_write_all(mut self: Marks, files: List[write.File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[(), Str] {
+    if self.extra == "" && self.crlf != "true" && self.read.is_empty() { return Ok(()) }
+    for f in files {
+        if f.mode != write.file_mode(true) && f.mode != write.file_mode(false) { continue }
+        let all = self.of(f.path)
+        if self.crlf != "true" && !["filter", "working-tree-encoding", "ident", "eol"].any(|k| all.contains(k)) { continue }
+        for data in read([f.id])? { self.can_write(f.path, data).map_error(|e| "{f.path} {e}")? }
+    }
+    Ok(())
+}
+
+// Removes a worktree and its folder, and gives 0; or how many files would be
+// lost with it, and leaves it, unless it is to go anyway.
+pub fn drop_tree(mut r: git.Repo, p: Place, path: Str, anyway: Bool) -> Result[Int, Str] {
+    let w = where(p, r)?
+    let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    if !(r.status()?).near.any(|n| n.path == path && n.how == git.Relation.Linked && !n.here) { return Err("{path} is not a worktree that can be removed from here") }
+    let Some(to) = p.held.reach(path) else { return Err("{path} is not open to this app") }
+    let beside = p.held.reach(ground.above(path))
+    if let Some(b) = beside && !b.exists(name) {
+        write.forget_tree(w, path)?
+        return Ok(0)
+    }
+    let mut there = match git.open(to, path, p.held)? {
+        Here(x) => x,
+        _ => { return Err("{path} is not a worktree any more: its .git is gone") },
+    }
+    if there.root_path() != r.root_path() { return Err("{path} is of another repository now") }
+    let s = there.status()?
+    if s.near.any(|n| n.how == git.Relation.Module && !n.gone) { return Err("{name} has submodules in it, which may have work of their own: remove it with git") }
+    if s.inner { return Err("{name} has another repository in it: move it away first") }
+    // what only its own HEAD leads to is lost with it
+    if s.head.branch == "" {
+        let ends = r.refs().map(|n| n.commit) + [(r.head()?).commit]
+        let mut walk = r.walk_all(ends)
+        let mut kept = false
+        while !kept && !walk.is_done() { kept = r.more(mut walk, 1000).any(|c| c.id == s.head.commit) }
+        if !kept { return Err("{name} is at a commit that no branch has: make a branch of it first") }
+    }
+    let lost = map((s.staged + s.changed).map(|c| (c.path, true))).len()
+    if lost > 0 && !anyway { return Ok(lost) }
+    write.remove_tree(w, to)?
+    let Some(b) = beside else { return Err("the worktree is removed, but its empty folder is left: {path}") }
+    b.remove(name).map_error(|e| "the worktree is removed, but its folder is left: {e.message()}")?
+    Ok(0)
 }
 
 // ---------- tests ----------

@@ -155,6 +155,15 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                     if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
                 }
             },
+            AddTree(_, path) | DropTree(path, _) => if let Some(d) = on {
+                // a new one is beside the others, and an old one is in its folder
+                let need = if let AddTree(..) = ask { ground.above(path) } else { path }
+                if held.reach(need).is_some() || pick(desk, need, mut held, inbox) {
+                    let mut d = { d with held: held }
+                    if let Err(e) = answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
+                    on = Some(d)
+                }
+            },
             EnterTop(path) => if held.reach(path).is_some() || pick(desk, path, mut held, inbox) {
                 let to = top(held, path)
                 if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
@@ -353,6 +362,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         // it shows what is so now, and then what went wrong
         answer(mut d, app.Ask.Look, inbox)?
         let said = done?
+        if let AddTree(_, path) = ask { answer(mut d, app.Ask.Enter(path), inbox)? }
         if said != "" { inbox.send(app.Msg.Trouble(said)) }
         return Ok(())
     }
@@ -380,6 +390,11 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
         Stage(some) => Some(record.stage(mut r, p, some)),
         Unstage(some) => Some(record.unstage(mut r, p, some).map(|_| "")),
         Restore(some) => Some(record.restore(mut r, p, some).map(|_| "")),
+        AddTree(branch, path) => Some(record.add_tree(mut r, p, branch, path).map_error(|e| "No worktree was made: {e}")),
+        DropTree(path, anyway) => Some(record.drop_tree(mut r, p, path, anyway).map(|lost| {
+            if lost > 0 { inbox.send(app.Msg.Dirty(path, lost)) }
+            ""
+        })),
         Make(c) => Some(match record.commit(mut r, p, record.Order { message: c.message, all: c.all, amend: c.amend, who: c.who, anyway: c.anyway }) {
             Ok(Made(id, said)) => {
                 inbox.send(app.Msg.Committed(id.slice(0, 7), c.message.trim().split("\n")[0]))
