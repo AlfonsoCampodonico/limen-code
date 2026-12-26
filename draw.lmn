@@ -67,6 +67,8 @@ pub fn ink(p: paint.Paint) -> ui.Ink {
         Type => ui.Teal,
         Call => ui.Blue,
         Key => ui.Blue,
+        Came => ui.Green,
+        Gone => ui.Red,
     }
 }
 

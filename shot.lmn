@@ -6,6 +6,8 @@
 // A step is a command's title ("Side by Side"), a line of the sidebar by its
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
+// Folders of agents are given as to the app: --grant folder=codex=DIR:ro
+use agents
 use app
 use ground
 use ui
@@ -24,9 +26,11 @@ fn main(root: Root) -> Result[(), Str] {
     let Some(there) = held.reach(at) else { return Err("nothing to open") }
     let Some(d) = work.open(there, at, root.clock, if args.contains("alone") { ground.none() } else { held }, inbox) else { return Err("nothing to open") }
     let mut d = d
+    let mut e = work.ears(agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode")))
+    let now = root.clock.now_ms().value()
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
-    settle(mut a, mut d, inbox)
+    settle(mut a, mut d, mut e, now, inbox)
     for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone") {
         let start = root.clock.now_ns()
         let what = if s.starts_with("#") {
@@ -47,7 +51,7 @@ fn main(root: Root) -> Result[(), Str] {
         app.step(mut a, what)
         keep(app.view(a))
         let there = root.clock.now_ns()
-        settle(mut a, mut d, inbox)
+        settle(mut a, mut d, mut e, now, inbox)
         let ms = |t: Int[ns]| "{t.to_float() / 1000000.0:.1}"
         root.stderr.print("{s}: {ms(there - start)} ms, and the answers {ms(root.clock.now_ns() - there)}")
     }
@@ -57,10 +61,11 @@ fn main(root: Root) -> Result[(), Str] {
 }
 
 // Answers what is asked, until nothing is.
-fn settle(mut a: app.App, mut d: work.Desk, inbox: Chan[app.Msg]) {
+fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, inbox: Chan[app.Msg]) {
     let mut more = true
     while more {
         for ask in a.asks {
+            if work.hear(mut e, ask, now, inbox) { continue }
             if let Err(e) = work.answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
         }
         a.asks = []

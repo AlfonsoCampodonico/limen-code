@@ -2,6 +2,7 @@
 //
 //   limen run limen_code.lmn                       pick a folder in the window
 //   limen run limen_code.lmn --grant fs=REPO       start with one
+use agents
 use app
 use ui
 use work
@@ -18,12 +19,15 @@ fn main(root: Root) -> Result[(), IoError] {
         Ok(path) => Some((path.slice(0, path.len() - 2), root.fs)),
         Err(_) => None,
     }
+    // and it may be given those of agents, which otherwise are picked in the
+    // window: dev/mac_app.sh has them
+    let homes = agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode"))
     let asks: Chan[app.Ask] = channel(4096)
     let inbox: Chan[app.Msg] = channel(0)
     let closed: Chan[()] = channel(0)
     let end: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g until closed.recv() {
-        g.go(|| work.run(root.ui, root.clock, here, asks, inbox))
+        g.go(|| work.run(root.ui, root.clock, here, homes, asks, inbox))
         let mut state = app.first()
         while true {
             let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {

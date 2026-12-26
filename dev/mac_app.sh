@@ -1,6 +1,9 @@
 #!/bin/sh
 # Makes build/Limen Code.app, on a Mac.
 #   sh dev/mac_app.sh        LIMEN=path/to/limen for another limen
+#   AGENTS=1 sh dev/mac_app.sh   an app that can always read the sessions of
+#                                Claude Code, Codex and OpenCode on this Mac,
+#                                and need not ask for their folders each time
 set -e
 cd "$(dirname "$0")/.."
 limen=${LIMEN:-limen}
@@ -14,6 +17,13 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 # these are built into the program, or before limen could do that given to it
 # by a small script.
 grants="--grant ui=window --grant ui=files --grant ui=clipboard"
+if [ -n "$AGENTS" ]; then
+  for f in "claude=$HOME/.claude/projects" "claude_open=$HOME/.claude/sessions" \
+           "codex=$HOME/.codex/sessions" "opencode=$HOME/.local/share/opencode"; do
+    case $f in *" "*) echo "left out, for the space in it: $f" >&2; continue ;; esac
+    [ -d "${f#*=}" ] && grants="$grants --grant folder=$f:ro"
+  done
+fi
 if "$limen" build --help 2>&1 | grep -q -e --grant; then
   "$limen" build $grants limen_code.lmn -o "$app/Contents/MacOS/limen-code"
 else

@@ -13,6 +13,9 @@ pub enum Paint {
     Call,
     // what a value is given to: a key, a tag's attribute
     Key,
+    // a line that came, and one that went, in a diff
+    Came,
+    Gone,
 }
 
 // Part of a line, from one byte to another.
@@ -166,6 +169,7 @@ pub fn file_in(language: Str) -> Str {
 }
 
 pub fn lines(path: Str, text: List[Str]) -> List[List[Span]] {
+    if path.ends_with(".diff") || path.ends_with(".patch") { return text.map(|l| in_diff(l)) }
     let Some(l) = known(path) else { return text.map(|_| []) }
     // which of `long` goes on from the line before, or -1
     let mut open = -1
@@ -181,6 +185,11 @@ pub fn lines(path: Str, text: List[Str]) -> List[List[Span]] {
         open = still
     }
     out
+}
+
+fn in_diff(line: Str) -> List[Span] {
+    let paint = if line.starts_with("+") { Came } else if line.starts_with("-") { Gone } else if line.starts_with("@@") { Comment } else { return [] }
+    [Span { from: 0, to: line.len(), paint: paint }]
 }
 
 fn starts(b: Bytes, at: Int, s: Str) -> Bool {
@@ -399,6 +408,10 @@ test "no text breaks it" for all (path: Bool, text: Str) {
             }
         }
     }
+}
+
+test "a diff" {
+    assert_eq(lines(file_in("diff"), ["@@", " a", "-b", "+c", ""]).map(|l| l.map(|s| s.paint)), [[Comment], [], [Gone], [Came], []])
 }
 
 test "a fence in the middle of a line opens nothing" {

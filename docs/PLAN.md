@@ -22,6 +22,8 @@ to the reader of `.git`.
 - **Git can be at work too.** `.git` is written under git's own locks, and each
   file is moved into place whole. What git would run or knows from elsewhere,
   as hooks and signing, is looked for and asked about, not passed over.
+- **Agents are read from their files**, as `.git` is: no network and no program
+  asked. Only the folders that were picked, and only while they are shown.
 - **VSCode's layout and keys**, where a Mac's menus can have them.
 - **Myers' algorithm** in linear space, after lines found on one side only are
   set aside, with a limit on how long it looks for the shortest answer. Changes
@@ -40,6 +42,7 @@ to the reader of `.git`.
 8. Markdown as a page.
 9. Worktrees, submodules, bare repositories and borrowed objects.
 10. Staging, discarding and committing.
+11. The agents at work on this computer, to look at.
 
 ## Next
 

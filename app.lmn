@@ -1,6 +1,7 @@
 // The app without its window: its state, what the window shows of it, and
 // what each thing the user does changes. It touches no file. What it needs
 // from outside it puts in `asks`, and the answers come back as messages.
+use agents
 use diff
 use doc
 use edit
@@ -96,6 +97,18 @@ pub struct App {
     waiting: Bool,
     // the column the caret keeps as it goes up and down, or -1
     goal: Int,
+    // the agents at work on this computer, and those whose folder is not held
+    agents: List[agents.Agent],
+    lacks: List[agents.Kind],
+    met: Bool,
+    // whether the worker looks at them, and which conversations it is to follow
+    watched: (Bool, List[(agents.Kind, Str)]),
+    // how a conversation is shown
+    talked: Paged,
+    // what changed is to be shown: a folder was asked for to do that, and it
+    // is there
+    seeking: Bool,
+    reveal: Bool,
     // what the worker is to do, in order
     pub asks: List[Ask],
 }
@@ -113,6 +126,8 @@ pub enum Side {
     Search,
     // what changed, and the commits
     Source,
+    // the agents that write code here
+    Agents,
 }
 
 // What stands over the text and has the keys.
@@ -184,6 +199,8 @@ pub enum Target {
     Plain(Str),
     // the commits of every branch, as a tree
     Tree,
+    // what an agent and its user said, by the session's name
+    Talk(agents.Kind, Str),
 }
 
 struct Tab {
@@ -265,6 +282,14 @@ pub enum Ask {
     AddTree(Str, Str),
     // one that is there, also with changes that would be lost
     DropTree(Str, Bool),
+    // an agent's folder, for the user to let the app into
+    Meet(agents.Kind),
+    // whether to look at the agents, and the conversations to follow
+    Watch(Bool, List[(agents.Kind, Str)]),
+    // one of those now
+    Listen(agents.Kind, Str),
+    // the repository that this folder is in
+    EnterTop(Str),
 }
 
 pub enum Msg {
@@ -345,7 +370,11 @@ pub enum Msg {
     CloseThis,
     OpenFile,
     Unfold,
+    Introduce(agents.Kind),
+    // what changed in the folder an agent works in
+    ItsChanges(Str),
     // answers
+    Agents(List[agents.Agent], List[agents.Kind]),
     Opened(Str, Bool),
     Away(Str),
     Found(git.Status),
@@ -425,6 +454,13 @@ pub fn first() -> App {
         after: None,
         waiting: false,
         goal: -1,
+        agents: [],
+        lacks: agents.every(),
+        met: false,
+        watched: (false, []),
+        talked: Page,
+        seeking: false,
+        reveal: false,
         asks: [],
     }
 }
@@ -450,6 +486,8 @@ enum Act {
     Near(git.Near),
     Needs(Str),
     ToCommit,
+    // asks for an agent's folder
+    Meeting(agents.Kind),
 }
 
 pub fn base(path: Str) -> Str {
@@ -519,6 +557,7 @@ test "a path is cut to its last folders" {
 }
 
 fn places(a: App) -> List[(ui.Place, Act)] {
+    if a.side == Side.Agents { return agent_places(a) }
     if a.name == "" {
         return [(ui.Section("No folder open"), Stay)]
     }
@@ -531,6 +570,7 @@ fn places(a: App) -> List[(ui.Place, Act)] {
             history(a, mut out)
             out
         },
+        Agents => [],
     }
 }
 
@@ -654,6 +694,40 @@ fn files(a: App) -> List[(ui.Place, Act)] {
     out
 }
 
+// The agents, by whose turn it is. Those whose folder the app was not let into
+// are named under them.
+fn agent_places(a: App) -> List[(ui.Place, Act)] {
+    let q = a.query.to_lower()
+    let mut out: List[(ui.Place, Act)] = []
+    let some = a.agents.filter(|x| has(x.title, q) || has(x.at, q) || has(x.branch, q) || has(agents.called(x.kind), q))
+    for (title, state) in [("Working", agents.State.Working), ("Waiting for You", agents.State.Waiting), ("Earlier Today", agents.State.Over)] {
+        let these = some.filter(|x| x.state == state)
+        if these.is_empty() { continue }
+        let key = "agents:{title}"
+        let open = !a.shut.contains(key)
+        out.push((ui.Fold(open, ui.Section("{title} ({these.len()})")), Turn(key)))
+        if !open { continue }
+        for x in these { out.push((ui.WithMenu(ui.Noted(x.title, agent_note(x))), To(Talk(x.kind, x.id)))) }
+    }
+    if out.is_empty() && a.lacks.len() < agents.every().len() {
+        out.push((ui.Section(if !a.met { "Looking…" } else if q != "" { "No such agents" } else { "No agents today" }), Stay))
+    }
+    if a.lacks.len() > 0 && q == "" {
+        out.push((ui.Section("Show Sessions Of"), Stay))
+        for k in a.lacks { out.push((ui.Place(ui.Folder, "{agents.called(k)}…"), Meeting(k))) }
+    }
+    out
+}
+
+fn agent_note(x: agents.Agent) -> Str {
+    let what = if x.doing != "" { x.doing } else if x.state == agents.State.Working { "thinking" } else { x.ago }
+    [agents.called(x.kind), base(x.at), what].filter(|w| w != "").join(", ")
+}
+
+fn agent_of(a: App, t: Target) -> Option[agents.Agent] {
+    if let Talk(kind, id) = t { a.agents.find(|x| x.kind == kind && x.id == id) } else { None }
+}
+
 // The names that answer a search best, and which of their bytes do.
 fn best(names: List[Str], low: Str, n: Int) -> List[(Str, List[Int])] {
     let mut found: List[(Int, Str, List[Int])] = []
@@ -724,7 +798,7 @@ fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: I
 
 // ---------- the view ----------
 
-fn title(t: Target) -> Str {
+fn title(a: App, t: Target) -> Str {
     match t {
         Work(path, staged) => "{base(path)} ({if staged { "Index" } else { "Working Tree" }})",
         AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
@@ -732,6 +806,7 @@ fn title(t: Target) -> Str {
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
         Plain(path) => base(path),
         Tree => "Git Graph",
+        Talk(kind, _) => agent_of(a, t).map(|x| x.title) ?? agents.called(kind),
     }
 }
 
@@ -739,6 +814,7 @@ fn icon(t: Target) -> ui.Icon {
     match t {
         Made(_) => ui.Clock,
         Tree => ui.Link,
+        Talk(..) => ui.Terminal,
         AllWork(_) => ui.Copies,
         _ => ui.Document,
     }
@@ -755,7 +831,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         None => -1,
     }
     // a window that shows a drawing alone starts large, and has it to its edges
-    let page = if a.name == "" {
+    let page = if a.name == "" && a.tabs.is_empty() {
         ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i))
     } else {
         let menu = if in_tree(a) {
@@ -779,14 +855,16 @@ pub fn view(a: App) -> ui.Node[Msg] {
             Explorer => "Filter files",
             Search => "Search",
             Source => "Filter changes",
+            Agents => "Filter agents",
         }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), page))))
     }
-    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(t.of) } else { "● {title(t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
+    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
     ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar([
         ui.Mode(ui.Folder, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
         ui.Mode(ui.Lens, "Search", a.side == Side.Search && !a.hidden, Show(Side.Search)),
         ui.Mode(ui.Web, "Source Control", a.side == Source && !a.hidden, Show(Source)),
+        ui.Mode(ui.Terminal, "Agents", a.side == Side.Agents && !a.hidden, Show(Side.Agents)),
         if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") },
         ui.Space,
         changes_or_file(a),
@@ -794,7 +872,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
     ] + if reads(a) {
-        [ui.Toggle(ui.Columns, "Page Beside Text", a.paged == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", a.paged == Page, AsPage(true))]
+        [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split), ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole)]
     }, titled))
@@ -802,12 +880,20 @@ pub fn view(a: App) -> ui.Node[Msg] {
 
 // Between a file and what changed in it, as VSCode has beside its tabs.
 fn changes_or_file(a: App) -> ui.Tool[Msg] {
+    if let Some(x) = shown_agent(a) { return ui.Action(ui.Copies, "Open Changes", ItsChanges(x.at)) }
     let path = this_file(a)
     match a.tabs.get(a.at).map(|t| t.of) {
         Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
-        Some(Plain(_)) | Some(Tree) | None => ui.NoAction(ui.Copies, "Open Changes"),
+        Some(Plain(_)) | Some(Tree) | Some(Talk(..)) | None => ui.NoAction(ui.Copies, "Open Changes"),
         _ => ui.Action(ui.Document, "Open File", OpenFile),
     }
+}
+
+// The agent whose conversation the tab is, if it says where it works.
+fn shown_agent(a: App) -> Option[agents.Agent] {
+    let t = a.tabs.get(a.at)?
+    let x = agent_of(a, t.of)?
+    if x.at == "" { None } else { Some(x) }
 }
 
 fn branch_name(a: App) -> Str {
@@ -857,6 +943,16 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
             ui.Line,
             usable(!n.here && makes_trees(), ui.Item("Remove Worktree…", "", ask_to_drop(n))),
         ],
+        To(Talk(kind, id)) => {
+            let at = agent_of(a, Talk(kind, id)).map(|x| x.at) ?? ""
+            [
+                ui.Item("Open Conversation", "", Reveal(Talk(kind, id))),
+                usable(at != "", ui.Item("Open Changes", "", ItsChanges(at))),
+                ui.Line,
+                usable(at != "", ui.Item("Copy Folder's Path", "", Put(at))),
+                ui.Item("Copy Session ID", "", Put(id)),
+            ]
+        },
         Near(n) => [usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))), ui.Item("Copy Path", "", Put(n.path))],
         _ => [],
     }
@@ -920,6 +1016,9 @@ fn status(a: App) -> Str {
         return if a.is_repo { "{many(a.staged.len() + a.changed.len(), "change")}" } else { "" }
     }
     if !t.loaded { return "Loading…" }
+    if let Talk(kind, _) = t.of {
+        return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
+    }
     let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if s.mark == "" {
@@ -966,7 +1065,10 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Revert File", "", is_dirty(a, path), Discard([path])),
             line,
             c("Open File", "", tab, OpenFile),
-            c("Open Changes", "", a.changed.any(|x| x.path == path), Reveal(Work(path, false))),
+            match shown_agent(a) {
+                Some(x) => c("Open Changes", "", true, ItsChanges(x.at)),
+                None => c("Open Changes", "", a.changed.any(|x| x.path == path), Reveal(Work(path, false))),
+            },
             c("Copy Relative Path", "alt+shift+C", path != "", Put(path)),
             line,
             c("Keep Editor", "K", shown.map(|t| !t.kept) ?? false, Keep),
@@ -1004,13 +1106,14 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Explorer", "shift+E", a.side == Explorer && !a.hidden, Show(Explorer)),
             tick("Search", "", a.side == Side.Search && !a.hidden, Show(Side.Search)),
             tick("Source Control", "alt+G", a.side == Source && !a.hidden, Show(Source)),
+            tick("Agents", "alt+A", a.side == Side.Agents && !a.hidden, Show(Side.Agents)),
             tick("Primary Side Bar", "B", !a.hidden, ToggleSide),
             line,
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
             line,
-            tick("Markdown: Page", "shift+V", a.paged == Page, AsPage(true)),
-            tick("Markdown: Page Beside Text", "alt+V", a.paged == Both, AsPage(false)),
+            tick("Markdown: Page", "shift+V", paged(a) == Page, AsPage(true)),
+            tick("Markdown: Page Beside Text", "alt+V", paged(a) == Both, AsPage(false)),
             line,
             c("Zoom In", "=", true, Larger),
             c("Zoom Out", "-", true, Smaller),
@@ -1079,31 +1182,53 @@ fn this_file(a: App) -> Str {
     let Some(t) = a.tabs.get(a.at) else { return "" }
     match t.of {
         Work(path, _) | PartOf(_, path) | Plain(path) => path,
+        Talk(..) => "",
         _ => if t.sections.is_empty() { "" } else { t.sections[t.rows.section_at(top_row(a, t))].path },
     }
 }
 
 // ---------- the canvas ----------
 
-fn is_split(a: App, t: Tab) -> Bool {
-    if let Plain(_) = t.of { false } else { a.split }
+// Whether a tab is of one text, with no older one beside it.
+fn is_single(of: Target) -> Bool {
+    match of {
+        Plain(_) | Talk(..) => true,
+        _ => false,
+    }
 }
 
-// Whether a tab is a Markdown file, which has a page.
+fn is_split(a: App, t: Tab) -> Bool { !is_single(t.of) && a.split }
+
+// Whether a tab is a Markdown file or a conversation, which have a page.
 fn is_read(t: Tab) -> Bool {
-    if let Plain(path) = t.of { sheet.is_markdown(path) && t.loaded && t.sections.len() == 1 && t.sections[0].note == "" } else { false }
+    let has = match t.of {
+        Plain(path) => sheet.is_markdown(path),
+        Talk(..) => true,
+        _ => false,
+    }
+    has && t.loaded && t.sections.len() == 1 && t.sections[0].note == ""
 }
 
 fn reads(a: App) -> Bool { a.tabs.get(a.at).map(|t| is_read(t)) ?? false }
 
+// What an agent and its user said has a page too, which it opens on: whether
+// that is shown alone is not for Markdown files as well.
+fn paged(a: App) -> Paged {
+    if let Some(Talk(..)) = a.tabs.get(a.at).map(|t| t.of) { a.talked } else { a.paged }
+}
+
+fn set_paged(mut a: App, to: Paged) {
+    if let Some(Talk(..)) = a.tabs.get(a.at).map(|t| t.of) { a.talked = to } else { a.paged = to }
+}
+
 // Whether there is only the page.
-fn only_page(a: App) -> Bool { a.paged == Page && reads(a) }
+fn only_page(a: App) -> Bool { paged(a) == Page && reads(a) }
 
 fn half(a: App) -> Float { (a.area.0 / 2.0).to_int().to_float() }
 
 // Where the page is, where its text starts in that, and how wide it is.
 fn sheet_box(a: App) -> (Float, Float, Float) {
-    let x = if a.paged == Both { half(a) + 1.0 } else { 0.0 }
+    let x = if paged(a) == Both { half(a) + 1.0 } else { 0.0 }
     let room = a.area.0 - x - 56.0
     let wide = greater(if room > 760.0 { 760.0 } else { room }, 120.0)
     (x, x + (a.area.0 - x - wide) / 2.0, wide)
@@ -1118,7 +1243,7 @@ fn sheet_top(a: App, t: Tab) -> Float {
     let end = sheet_most(a)
     let f = frame(a, t)
     let last = most(f, t)
-    if a.paged == Page || last <= 0.0 { return within(t.read, end) }
+    if paged(a) == Page || last <= 0.0 { return within(t.read, end) }
     let line = greater(t.top / f.tall - 1.0, 0.0)
     let y = a.sheet.down_to(line) + if line > 0.0 { above() } else { 0.0 }
     // both come to their ends together
@@ -1140,7 +1265,7 @@ fn draw_sheet(a: App, t: Tab, mut out: List[ui.Shape]) {
     }
     out.push(ui.Within(x, 0.0, a.area.0 - x, h, inside))
     let end = sheet_most(a)
-    if end > 0.0 && a.paged == Page {
+    if end > 0.0 && paged(a) == Page {
         let tall = greater(h * h / (end + h), 24.0)
         out.push(ui.Box(a.area.0 - 7.0, (top + above()) / end * (h - tall), 5.0, tall, ui.Sheer(ui.Grey, 0.35)))
     }
@@ -1149,8 +1274,12 @@ fn draw_sheet(a: App, t: Tab, mut out: List[ui.Shape]) {
 // Lays the page out, and asks for its pictures.
 fn prepare_sheet(mut a: App) {
     let t = a.tabs[a.at]
-    let Plain(path) = t.of else { return }
-    if a.paged == Text && a.aim == "" || !is_read(t) { return }
+    let path = match t.of {
+        Plain(path) => path,
+        Talk(kind, id) => "{kind}:{id}",
+        _ => { return },
+    }
+    if paged(a) == Text && a.aim == "" || !is_read(t) { return }
     let letters = a.fonts ?? fonts.load()
     a.fonts = Some(letters)
     let mut photos: Map[Str, ui.Photo] = map()
@@ -1160,7 +1289,8 @@ fn prepare_sheet(mut a: App) {
     let (_, _, wide) = sheet_box(a)
     a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + 1.5, photos)
     let anew = a.sheet.wants.filter(|w| !a.photos.contains((path, w)))
-    if anew.len() > 0 {
+    // those that an agent names are of another folder
+    if anew.len() > 0 && this_file(a) != "" {
         for w in anew { a.photos[(path, w)] = None }
         a.asks.push(Photos(path, anew))
     }
@@ -1177,7 +1307,7 @@ fn to_heading(mut a: App, name: Str) {
         a.said = "No heading “{name}”"
         return
     }
-    if a.paged == Page { a.tabs[a.at].read = a.sheet.down_to(line.to_float()) + above() } else { to_top(mut a, line) }
+    if paged(a) == Page { a.tabs[a.at].read = a.sheet.down_to(line.to_float()) + above() } else { to_top(mut a, line) }
 }
 
 // Puts the caret on a line of the file, and that at the top.
@@ -1190,21 +1320,21 @@ fn to_top(mut a: App, line: Int) {
 
 fn as_page(mut a: App, alone: Bool) {
     let to = if alone { Page } else { Both }
-    let next = if a.paged != to { to } else if alone { a.beside } else { Text }
-    if next == Page { a.beside = a.paged }
+    let next = if paged(a) != to { to } else if alone { a.beside } else { Text }
+    if next == Page { a.beside = paged(a) }
     if reads(a) {
         let t = a.tabs[a.at]
         // the same place in the other view
-        if a.paged == Page {
+        if paged(a) == Page {
             let line = a.sheet.line_at(greater(t.read - above(), 0.0))
-            a.paged = next
+            set_paged(mut a, next)
             let f = frame(a, t)
             a.tabs[a.at].top = if t.read < 1.0 { 0.0 } else { within((line + 1).to_float() * f.tall, most(f, t)) }
         } else if next == Page {
-            if a.paged == Both { a.tabs[a.at].read = sheet_top(a, t) } else { a.tabs[a.at].read = 0.0 }
+            if paged(a) == Both { a.tabs[a.at].read = sheet_top(a, t) } else { a.tabs[a.at].read = 0.0 }
         }
     }
-    a.paged = next
+    set_paged(mut a, next)
 }
 
 // The text has to be there for what is done in it.
@@ -1231,7 +1361,7 @@ fn sheet_down(mut a: App, x: Float, y: Float, times: Int) {
         Some((layout.Toggle(n), first)) => tick_box(mut a, first + n),
         _ => {
             let line = a.sheet.line_at(at)
-            if a.paged == Page {
+            if paged(a) == Page {
                 if times > 1 {
                     as_page(mut a, true)
                     go_line(mut a, 0, false, line, 0, 0)
@@ -1308,8 +1438,8 @@ fn page_key(mut a: App, k: Str, held: ui.Held) {
 }
 
 fn frame(a: App, t: Tab) -> draw.Frame {
-    let plain = if let Plain(_) = t.of { true } else { false }
-    let wide = if a.paged == Both && is_read(t) { half(a) } else { a.area.0 }
+    let plain = is_single(t.of)
+    let wide = if paged(a) == Both && is_read(t) { half(a) } else { a.area.0 }
     let f = draw.frame(wide, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
     { f with left: (t.left / f.letter).to_int() }
 }
@@ -1334,11 +1464,11 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
     if in_tree(a) { return [] }
     let mut words = [if reads(a) {
-        (match a.paged {
+        (match paged(a) {
             Text => "Text",
             Both => "Text and Page",
             Page => "Page",
-        }, AsPage(a.paged == Both))
+        }, AsPage(paged(a) == Both))
     } else {
         (if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)
     }]
@@ -1392,7 +1522,7 @@ pub fn board(a: App) -> List[ui.Shape] {
         Some(t) => shapes(a, t),
         None => nothing_open(a),
     }
-    if a.paged != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
+    if paged(a) != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
     out
@@ -2354,7 +2484,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
         return
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
-    let look = doc.Look { split: a.split, whole: a.whole, only: if let Plain(_) = of { true } else { false }, open: map(), shut: map() }
+    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map() }
     let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0 }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
@@ -2391,6 +2521,7 @@ fn go_to(mut a: App, of: Target) {
             a.tree_asked = tree_page()
             Graph(tree_page())
         },
+        Talk(kind, id) => Listen(kind, id),
         PartOf(id, path) => Load(of, (a.touched.get(id) ?? []).filter(|c| c.path == path)),
         _ => Load(of, current(a, of)),
     }
@@ -2412,6 +2543,7 @@ fn act(mut a: App, what: Act) {
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
         Needs(path) => act_on(mut a, Permit(path)),
         ToCommit => act_on(mut a, Write(false)),
+        Meeting(kind) => act_on(mut a, Introduce(kind)),
         More => a.asks.push(Log(a.log.len() + page())),
         Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
         Line(path, l) => visit(mut a, path, Some((l.line, l.from, l.to))),
@@ -2767,7 +2899,7 @@ fn hear(mut a: App, what: ui.Input) {
         a.area = (w, h - bar())
         return
     }
-    if a.name == "" {
+    if a.name == "" && a.tabs.is_empty() {
         let (left, top, wide, tall) = button(a)
         if let ui.Down(x, y, _, _) = what && x >= left && x < left + wide && y >= top && y < top + tall {
             a.asks.push(AskFolder)
@@ -2803,8 +2935,8 @@ fn hear(mut a: App, what: ui.Input) {
     if a.at >= a.tabs.len() { return }
     if in_tree(a) { return tree_hears(mut a, what) }
     if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
-    if a.paged != Text && reads(a) {
-        let alone = a.paged == Page
+    if paged(a) != Text && reads(a) {
+        let alone = paged(a) == Page
         match what {
             ui.Down(x, y, times, _) if alone || x >= half(a) => { return sheet_down(mut a, x, y, times) },
             ui.Wheel(_, dy) if alone || most(frame(a, a.tabs[a.at]), a.tabs[a.at]) <= 0.0 => {
@@ -2859,7 +2991,26 @@ fn enter(mut a: App, ask: Ask) {
 fn resume(mut a: App) {
     let Some((_, path)) = a.entering else { return }
     a.entering = None
-    if a.tabs.is_empty() && path != "" && a.files.binary_search(path).is_some() { visit(mut a, path, None) }
+    if a.tabs.all(|t| is_talk(t.of)) && path != "" && a.files.binary_search(path).is_some() { visit(mut a, path, None) }
+}
+
+fn is_talk(of: Target) -> Bool {
+    if let Talk(..) = of { true } else { false }
+}
+
+// To what an agent changed, now that its folder is open.
+fn reveal(mut a: App) {
+    if !a.reveal { return }
+    a.reveal = false
+    a.side = if a.is_repo { Source } else { Explorer }
+    a.hidden = false
+    if a.changed.len() > 0 {
+        go_to(mut a, AllWork(false))
+    } else if a.staged.len() > 0 {
+        go_to(mut a, AllWork(true))
+    } else {
+        a.said = if a.is_repo { "Nothing is changed in {a.name} that is not committed" } else { "{a.name} is no git repository" }
+    }
 }
 
 fn found(mut a: App, s: git.Status) {
@@ -2890,6 +3041,7 @@ fn found(mut a: App, s: git.Status) {
         }
     }
     resume(mut a)
+    reveal(mut a)
 }
 
 fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
@@ -2903,6 +3055,8 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     }
     a.tabs[i].loaded = true
     a.tabs[i].from = if let Plain(path) = of { a.changed.filter(|c| c.path == path) } else { from }
+    // a conversation is read from its end, and goes on there
+    let ended = is_talk(of) && (!anew || i == a.at && a.tabs[i].read >= sheet_most(a) - 40.0)
     let old = a.tabs[i]
     let was = old.top
     // what is written here and not saved is over what the disk has
@@ -2914,6 +3068,7 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     }
     refit(mut a, i, old)
     a.tabs[i].top = was
+    if ended { a.tabs[i].read = 1.0e9 }
     if let Some(place) = a.tabs[i].wanted && i == a.at {
         a.tabs[i].wanted = None
         go_wanted(mut a, place)
@@ -2937,6 +3092,7 @@ pub fn step(mut a: App, m: Msg) {
         In(_) => now == was && a.tabs.len() == tabs,
         _ => false,
     }
+    watch(mut a)
     if !still || a.list.is_empty() { a.list = places(a) }
     let same = match m {
         Loaded(..) | CloseTab(_) | CloseThis => false,
@@ -2946,13 +3102,25 @@ pub fn step(mut a: App, m: Msg) {
     prepare(mut a)
 }
 
+// The agents are looked at only while something of them is shown.
+fn watch(mut a: App) {
+    let mut talks: List[(agents.Kind, Str)] = []
+    for t in a.tabs {
+        if let Talk(kind, id) = t.of { talks.push((kind, id)) }
+    }
+    let now = (a.side == Side.Agents && !a.hidden || talks.len() > 0, talks)
+    if now == a.watched { return }
+    a.watched = now
+    a.asks.push(Watch(now.0, now.1))
+}
+
 fn act_on(mut a: App, m: Msg) {
     match m {
         In(what) => hear(mut a, what),
         Go(i) => if let Some(p) = a.list.get(i) { act(mut a, p.1) },
         Show(side) => {
             // a second press goes back to the files
-            let side = if side == Source && a.side == Source && !a.hidden { Explorer } else { side }
+            let side = if (side == Source || side == Side.Agents) && a.side == side && !a.hidden { Explorer } else { side }
             // a second time, it goes to what is typed over it
             if a.side == side && !a.hidden { a.seeks = a.seeks + 1 }
             if a.side != side { a.query = "" }
@@ -2987,6 +3155,25 @@ fn act_on(mut a: App, m: Msg) {
             _ => go_to(mut a, of),
         },
         Put(s) => a.asks.push(ToClipboard(s)),
+        Introduce(kind) => a.asks.push(Meet(kind)),
+        ItsChanges(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", ItsChanges(path)) } else {
+            // to go back and forth
+            for (i, t) in a.tabs.with_index() {
+                if is_talk(t.of) { a.tabs[i].kept = true }
+            }
+            if a.near.any(|n| n.here && n.path == path) {
+                a.reveal = true
+                return reveal(mut a)
+            }
+            a.seeking = true
+            a.entering = Some((Source, ""))
+            a.asks.push(EnterTop(path))
+        },
+        Agents(some, lacks) => {
+            a.agents = some
+            a.lacks = lacks
+            a.met = true
+        },
         Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else {
             a.entering = None
             a.asks.push(AskFolder)
@@ -3157,7 +3344,9 @@ fn act_on(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering }
+            // the conversations stay, as they are of no folder
+            let tabs = a.tabs.filter(|t| is_talk(t.of))
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, watched: a.watched, talked: a.talked, reveal: a.seeking }
         },
         Away(path) => {
             a.away = path
@@ -3167,6 +3356,7 @@ fn act_on(mut a: App, m: Msg) {
         FoundFiles(files) => {
             a.files = files
             resume(mut a)
+            reveal(mut a)
         },
         Results(q, some) => if q == a.sought {
             a.results = some
@@ -3191,6 +3381,8 @@ fn act_on(mut a: App, m: Msg) {
         },
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
         Trouble(s) => {
+            // a folder that was asked for did not open
+            a.seeking = false
             a.trouble = s
             if s != "" { a.after = None }
             if s != "" && a.said == "Committing…" { a.said = "" }
@@ -3774,4 +3966,61 @@ test "the tree of commits" {
     assert_eq(t.state.picked, "r")
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(ListFiles(some[3])))
+}
+
+test "the agents, what one said, and what it changed" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.hear("Start", ui.Sized(900.0, 600.0)))
+    // also before a folder is open
+    assert(t.click("Agents"))
+    assert_eq(t.state.asks, [Watch(true, [])])
+    let press = |a: App, text: Str| Go(a.list.with_index().find(|p| "{p.1.0}".contains("\"{text}")).map(|p| p.0) ?? -1)
+    t.tell(press(t.state, "Codex"))
+    assert_eq(t.state.asks.last(), Some(Meet(agents.Kind.Codex)))
+    let one = |id: Str, title: Str, state: agents.State, doing: Str| agents.made_up(id, title, "/r/demo", state, doing)
+    let some = [one("a", "Fix the port", Working, "Bash: make"), one("b", "Bump it", Waiting, ""), one("c", "Old", Over, "")]
+    t.tell(Msg.Agents(some, [agents.Kind.Codex, agents.Kind.OpenCode]))
+    assert(lists(t.state, "Working (1)") && lists(t.state, "Waiting for You (1)") && lists(t.state, "Earlier Today (1)"))
+    assert(lists(t.state, "Claude Code, demo, Bash: make") && lists(t.state, "Claude Code, demo, 3 min"))
+    assert(!lists(t.state, "Claude Code…"))
+    t.tell(Query("bump"))
+    assert(lists(t.state, "Bump it") && !lists(t.state, "Fix the port"))
+    t.tell(Query(""))
+    t.tell(press(t.state, "Fix the port"))
+    let of = Talk(agents.Kind.Claude, "a")
+    assert_eq(t.state.asks.skip(t.state.asks.len() - 2), [Listen(agents.Kind.Claude, "a"), Watch(true, [(agents.Kind.Claude, "a")])])
+    let page = |n: Int| [doc.whole("Claude Code.md", (0..<n).map(|i| "word {i}\n\n").join("").to_bytes())]
+    t.tell(Loaded(of, [], page(100)))
+    // it begins at the end and stays there, but not once one has gone up
+    let end = t.state.tabs[0].read
+    assert(end > 500.0 && end == sheet_most(t.state))
+    t.tell(Loaded(of, [], page(120)))
+    assert(t.state.tabs[0].read > end)
+    hears(mut t, ui.Wheel(0.0, -900.0))
+    let read = t.state.tabs[0].read
+    t.tell(Loaded(of, [], page(140)))
+    assert_eq(t.state.tabs[0].read, read)
+    assert_eq(status(t.state), "Claude Code, demo, Bash: make")
+    // what it is shown as is not what Markdown files are shown as
+    assert(t.menu("Markdown: Page") && t.state.paged == Both && !only_page(t.state))
+    assert(t.menu("Markdown: Page") && only_page(t.state))
+    // its changes, in its folder
+    assert(t.click("Open Changes"))
+    assert_eq(t.state.asks.last(), Some(EnterTop("/r/demo")))
+    t.tell(Trouble(""))
+    t.tell(Found(git.nothing()))
+    assert_eq(t.state.side, Side.Agents)
+    assert(t.click("Open Changes"))
+    t.tell(Opened("demo", true))
+    t.tell(Found({ git.nothing() with changed: [changed("a.go", Modified)], files: ["a.go"], near: [git.Near { path: "/r/demo", how: First, branch: "main", here: true, gone: false }] }))
+    assert_eq(t.state.side, Source)
+    assert_eq(t.state.tabs.map(|x| x.of), [of, AllWork(false)])
+    // it is open now, and need not be opened again
+    t.tell(ToTab(0))
+    let asked = t.state.asks.len()
+    assert(t.click("Open Changes"))
+    assert_eq((t.state.at, t.state.asks.len()), (1, asked))
+    // with nothing of them in sight nobody looks at them
+    t.tell(CloseTab(0))
+    assert_eq(t.state.asks.last(), Some(Watch(false, [])))
 }

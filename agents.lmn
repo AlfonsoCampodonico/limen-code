@@ -1,0 +1,749 @@
+// The agents that write code on this computer, from the files they keep of
+// their sessions: Claude Code, OpenAI's Codex and OpenCode. Only reads, and
+// only in the folders that the user has let the app into for this.
+//
+// Claude Code says itself which of its sessions are open and busy. Of the
+// others only the conversation is there: they work until their turn has ended.
+use diff
+use json
+use sqlite
+
+pub enum Kind {
+    Claude,
+    Codex,
+    OpenCode,
+}
+
+pub enum State {
+    Working,
+    // its turn is over, or it asks something
+    Waiting,
+    // closed, or quiet for long
+    Over,
+}
+
+pub struct Agent {
+    pub kind: Kind,
+    pub id: Str,
+    pub title: Str,
+    // the folder it works in, and the branch it was on
+    pub at: Str,
+    pub branch: Str,
+    pub state: State,
+    // what it does now, or waits for
+    pub doing: Str,
+    // when it last wrote something, in milliseconds, and how long ago in words
+    pub moved: Int,
+    pub ago: Str,
+    // where its conversation is
+    path: Str,
+}
+
+// The folders that are held, and what was read in them.
+pub struct Homes {
+    // Claude Code's: which sessions are open, and what was said in each
+    sessions: Option[Fs],
+    projects: Option[Fs],
+    codex: Option[Fs],
+    opencode: Option[Fs],
+    // by path, with the size and time of the file it was read from
+    seen: Map[Str, (Int, Int, Agent)],
+    // where the conversation of a session of Claude Code is, by its name
+    where: Map[Str, Str],
+    // those that are not open, and when they were last looked for
+    late: List[(Str, Int)],
+    looked: Int,
+    // OpenCode's, and what its files were then
+    code: List[Agent],
+    stamp: (Int, Int, Int),
+}
+
+pub fn none() -> Homes {
+    Homes { sessions: None, projects: None, codex: None, opencode: None, seen: map(), where: map(), late: [], looked: 0, code: [], stamp: (0, 0, 0) }
+}
+
+pub fn every() -> List[Kind] { [Claude, Codex, OpenCode] }
+
+pub fn called(k: Kind) -> Str {
+    match k {
+        Claude => "Claude Code",
+        Codex => "Codex",
+        OpenCode => "OpenCode",
+    }
+}
+
+// Where each keeps its sessions, as a user would write it.
+pub fn home(k: Kind) -> Str {
+    match k {
+        Claude => "~/.claude",
+        Codex => "~/.codex",
+        OpenCode => "~/.local/share/opencode",
+    }
+}
+
+pub fn has(self: Homes, k: Kind) -> Bool {
+    match k {
+        Claude => self.projects.is_some(),
+        Codex => self.codex.is_some(),
+        OpenCode => self.opencode.is_some(),
+    }
+}
+
+// Takes a folder as that of an agent. Of the folder only what is needed is
+// kept, and that only to read. False when the agent has nothing there.
+pub fn hold(mut self: Homes, k: Kind, fs: Fs) -> Bool {
+    let fs = fs.read_only()
+    match k {
+        Claude => {
+            if !fs.is_dir("projects") { return false }
+            self.projects = Some(fs.under("projects"))
+            self.sessions = Some(fs.under("sessions"))
+            self.looked = 0
+        },
+        Codex => {
+            if !fs.is_dir("sessions") || fs.is_dir("projects") { return false }
+            self.codex = Some(fs.under("sessions"))
+        },
+        OpenCode => {
+            if !fs.exists("opencode.db") { return false }
+            self.opencode = Some(fs)
+            self.stamp = (0, 0, 0)
+        },
+    }
+    true
+}
+
+// With folders that the program was started with, each no more than is needed:
+// ~/.claude/projects and ~/.claude/sessions, ~/.codex/sessions, and
+// ~/.local/share/opencode, where the database is among other things.
+pub fn held(projects: Fs, sessions: Fs, codex: Fs, opencode: Fs) -> Homes {
+    let there = |fs: Fs| if fs.list("").is_ok() { Some(fs.read_only()) } else { None }
+    { none() with projects: there(projects), sessions: there(sessions), codex: there(codex), opencode: if opencode.exists("opencode.db") { Some(opencode.read_only()) } else { None } }
+}
+
+fn day() -> Int { 24 * 60 * 60 * 1000 }
+
+fn minutes(n: Int) -> Int { n * 60 * 1000 }
+
+// So many are listed that are not open.
+fn plenty() -> Int { 25 }
+
+// The agents there are, the last to move first. `now` is in milliseconds.
+pub fn look(mut self: Homes, now: Int) -> List[Agent] {
+    let mut out: List[Agent] = []
+    self.claude(now, mut out)
+    self.rollouts(now, mut out)
+    self.database(now, mut out)
+    let all = out.sort_by(|a| (-a.moved, a.id)).map(|a| { a with ago: ago(now - a.moved) })
+    all.filter(|a| a.state != Over) + all.filter(|a| a.state == Over).take(plenty())
+}
+
+pub fn ago(ms: Int) -> Str {
+    let min = ms / minutes(1)
+    if min < 1 { "now" } else if min < 60 { "{min} min" } else if min < 48 * 60 { "{min / 60} h" } else { "{min / 60 / 24} days" }
+}
+
+// Without a word from the program itself: a turn that has not ended may have
+// been broken off, and one that has may be of a window that was closed.
+fn guess(works: Bool, quiet: Int) -> State {
+    if works && quiet < minutes(10) { Working } else if quiet < minutes(60) { Waiting } else { Over }
+}
+
+// ---------- files of a line each ----------
+
+// So much of a file's end tells what goes on in it.
+fn near() -> Int { 256 * 1024 }
+
+// And so much is read of a conversation to show it.
+fn far() -> Int { 2 * 1024 * 1024 }
+
+fn values(b: Bytes, from: Int) -> List[json.Value] {
+    // the first line may be a part of one
+    let mut out: List[json.Value] = []
+    for l in b.to_str().split("\n").skip(if from > 0 { 1 } else { 0 }) {
+        if l != "" && let Ok(v) = json.parse(l) { out.push(v) }
+    }
+    out
+}
+
+fn ends(fs: Fs, path: Str, size: Int, n: Int) -> List[json.Value] {
+    let from = (size - n).max(0)
+    values(fs.read_at(path, from, n) ?? bytes([]), from)
+}
+
+fn begins(fs: Fs, path: Str) -> List[json.Value] { values(fs.read_at(path, 0, near()) ?? bytes([]), 0) }
+
+fn word(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+fn deep(v: json.Value, keys: List[Str]) -> Str {
+    let mut at = v
+    for k in keys { at = at.get(k) ?? json.Null }
+    at.as_str() ?? ""
+}
+
+fn items(v: json.Value, key: Str) -> List[json.Value] { v.get(key).flat_map(|x| x.as_list()) ?? [] }
+
+fn yes(v: json.Value, key: Str) -> Bool { v.get(key).flat_map(|x| x.as_bool()) ?? false }
+
+// The first line of a text, for a title or what a tool is given.
+fn line(s: Str) -> Str {
+    let one = (s.trim().lines().get(0) ?? "").trim()
+    let all = one.chars()
+    if all.len() > 100 { all.take(99).join("") + "…" } else { one }
+}
+
+// What a tool was given that says the most of it.
+fn given(v: json.Value) -> Str {
+    for key in ["command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url", "description", "prompt"] {
+        match v.get(key) {
+            Some(Str(s)) => { return line(s) },
+            Some(Arr(all)) => { return line(all.map(|x| x.as_str() ?? "").join(" ")) },
+            _ => {},
+        }
+    }
+    ""
+}
+
+fn does(name: Str, what: Str) -> Str {
+    if what == "" { name } else { "{name}: {what}" }
+}
+
+// What a program says to its model in the user's name.
+fn is_machine(s: Str) -> Bool { s == "" || s.starts_with("<") || s.starts_with("# AGENTS.md") || s.starts_with("Caveat:") }
+
+// ---------- what is said ----------
+
+enum Turn {
+    Asked(Str),
+    Said(Str),
+    Did(Str, Str),
+    // a file, and what was changed in it
+    Changed(Str, Str),
+}
+
+// A conversation as Markdown.
+fn sheet(a: Agent, turns: List[Turn], cut: Bool) -> Str {
+    let mut out = ["# {if a.title == "" { "Session" } else { a.title }}", "", "*{called(a.kind)} in* {code(a.at)}{if a.branch == "" { "" } else { " *on* {code(a.branch)}" }}"]
+    if cut { out = out + ["", "*What was said before this is not shown.*"] }
+    // a file in the agent's folder is called as it is there
+    let near = |s: Str| if a.at != "" && s.starts_with("{a.at}/") { s.slice(a.at.len() + 1, s.len()) } else { s }
+    let mut listed = false
+    for t in turns {
+        let tool = if let Did(..) = t { true } else { false }
+        if !(tool && listed) { out.push("") }
+        listed = tool
+        match t {
+            Asked(s) => {
+                for l in s.trim().lines() { out.push("> {l}") }
+            },
+            Said(s) => out.push(s.trim()),
+            Did(name, what) => out.push("- **{name}**{if what == "" { "" } else { " {code(near(what))}" }}"),
+            Changed(path, change) => {
+                out.push("**Changed** {code(near(path))}")
+                out.push("")
+                let all = change.lines()
+                let mut fence = "```"
+                while change.contains(fence) { fence = fence + "`" }
+                out.push("{fence}diff")
+                out = out + all.take(300)
+                if all.len() > 300 { out.push("… {all.len() - 300} more lines") }
+                out.push(fence)
+            },
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+fn code(s: Str) -> Str { "`{s.replace("`", "'")}`" }
+
+// What changed from one text to another, with a sign before each line.
+fn compared(old: Str, new: Str) -> Str {
+    let (a, b) = (diff.text(old), diff.text(new))
+    let mut out: List[Str] = []
+    for r in diff.runs(a, b) {
+        if r.same {
+            for i in r.a..<r.a + r.n { out.push(" {a.lines[i]}") }
+        } else {
+            for i in r.a..<r.a + r.n { out.push("-{a.lines[i]}") }
+            for i in r.b..<r.b + r.m { out.push("+{b.lines[i]}") }
+        }
+    }
+    out.join("\n")
+}
+
+// The files in a patch as Codex and OpenCode write them.
+fn patched(patch: Str, mut out: List[Turn]) {
+    let mut path = ""
+    let mut some: List[Str] = []
+    for l in patch.lines() + ["*** End Patch"] {
+        if l.starts_with("*** ") {
+            if path != "" && !l.starts_with("*** Move to: ") {
+                out.push(Changed(path, some.join("\n")))
+                path = ""
+                some = []
+            }
+            for sign in ["*** Update File: ", "*** Add File: ", "*** Delete File: ", "*** Move to: "] {
+                if l.starts_with(sign) { path = l.slice(sign.len(), l.len()) }
+            }
+        } else if path != "" { some.push(l) }
+    }
+}
+
+// The conversation of an agent, as Markdown. Err when it can't be read.
+pub fn talk(self: Homes, a: Agent) -> Result[Str, Str] {
+    let (fs, read) = match a.kind {
+        Claude => (self.projects, claude_turns),
+        Codex => (self.codex, codex_turns),
+        OpenCode => { return self.code_talk(a) },
+    }
+    let Some(fs) = fs else { return Err("not open to this app") }
+    let info = fs.info(a.path).map_error(|e| e.message())?
+    Ok(sheet(a, read(ends(fs, a.path, info.size, far())), info.size > far()))
+}
+
+// ---------- Claude Code ----------
+
+// sessions/PID.json says which are open, and is gone once they are closed.
+// projects/FOLDER/SESSION.jsonl is what was said.
+fn claude(mut self: Homes, now: Int, mut out: List[Agent]) {
+    let Some(projects) = self.projects else { return }
+    let mut open: Map[Str, Bool] = map()
+    if let Some(sessions) = self.sessions {
+        for name in sessions.list("") ?? [] {
+            if !name.ends_with(".json") { continue }
+            let Ok(v) = json.parse(sessions.read(name) ?? "") else { continue }
+            let id = word(v, "sessionId")
+            if id == "" || open.contains(id) { continue }
+            open[id] = true
+            let path = self.find(projects, id, word(v, "cwd"))
+            let info = projects.info(path)
+            let mut a = match info {
+                Ok(i) => self.read(projects, path, i.size, i.modified_ms.value(), Claude),
+                // nothing was said yet
+                Err(_) => blank(Claude, id, path, v.get("updatedAt").flat_map(|x| x.as_int()) ?? 0),
+            }
+            // one that was given, not made up from the folder
+            if word(v, "name") != "" && word(v, "nameSource") != "derived" { a.title = word(v, "name") }
+            if a.title == "" { a.title = "New session" }
+            a.at = word(v, "cwd")
+            let status = word(v, "status")
+            a.state = match status {
+                "busy" => Working,
+                // without one, of an older version, it goes by what was said
+                "" => if a.state == Working { Working } else { Waiting },
+                _ => Waiting,
+            }
+            if status == "waiting" {
+                a.doing = "asks: {if word(v, "waitingFor") != "" { word(v, "waitingFor") } else { a.doing }}"
+            } else if a.state == Waiting { a.doing = "" }
+            // one that was not closed as it should be
+            if a.state == Waiting && now - a.moved > 3 * day() { a.state = Over }
+            out.push(a)
+        }
+    }
+    // those that are closed: there can be thousands, so now and then
+    if self.looked == 0 || now - self.looked > 30000 {
+        self.looked = now
+        let mut late: List[(Str, Int)] = []
+        for dir in projects.list("") ?? [] {
+            for name in projects.list(dir) ?? [] {
+                if !name.ends_with(".jsonl") { continue }
+                let path = "{dir}/{name}"
+                if let Ok(i) = projects.info(path) && now - i.modified_ms.value() < day() { late.push((path, i.modified_ms.value())) }
+            }
+        }
+        self.late = late.sort_by(|p| -p.1).take(plenty() * 2)
+    }
+    for (path, _) in self.late {
+        let id = path.slice((path.last_index_of("/") ?? -1) + 1, path.len() - 6)
+        if open.contains(id) { continue }
+        let Ok(i) = projects.info(path) else { continue }
+        let a = self.read(projects, path, i.size, i.modified_ms.value(), Claude)
+        // one that nothing was asked in is not worth a line
+        if a.title != "" { out.push({ a with state: Over, doing: "" }) }
+    }
+}
+
+// The folder of a session is named after where it began, and it may be
+// elsewhere by now.
+fn find(mut self: Homes, projects: Fs, id: Str, at: Str) -> Str {
+    if let Some(path) = self.where.get(id) { return path }
+    let dir = at.to_bytes().to_list().map(|c| if c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 { bytes([c]).to_str() } else { "-" }).join("")
+    let name = "{id}.jsonl"
+    let dirs = [dir] + if projects.exists("{dir}/{name}") { [] } else { projects.list("") ?? [] }
+    match dirs.find(|d| projects.exists("{d}/{name}")) {
+        Some(d) => {
+            self.where[id] = "{d}/{name}"
+            "{d}/{name}"
+        },
+        None => "{dir}/{name}",
+    }
+}
+
+fn blank(kind: Kind, id: Str, path: Str, moved: Int) -> Agent {
+    Agent { kind: kind, id: id, title: "", at: "", branch: "", state: Waiting, doing: "", moved: moved, ago: "", path: path }
+}
+
+// One for the tests of what shows them.
+pub fn made_up(id: Str, title: Str, at: Str, state: State, doing: Str) -> Agent {
+    { blank(Claude, id, "", 0) with title: title, at: at, state: state, doing: doing, ago: "3 min" }
+}
+
+// What a file says of its session, read again only when it is another.
+fn read(mut self: Homes, fs: Fs, path: Str, size: Int, moved: Int, kind: Kind) -> Agent {
+    let key = "{kind}/{path}"
+    let was = self.seen.get(key)
+    if let Some((s, m, a)) = was && s == size && m == moved { return a }
+    let id = path.slice((path.last_index_of("/") ?? -1) + 1, path.len() - 6)
+    let mut a = was.map(|w| { w.2 with moved: moved }) ?? blank(kind, id, path, moved)
+    let last = ends(fs, path, size, near())
+    if kind == Claude {
+        if a.title == "" { a.title = claude_title(begins(fs, path)) }
+        claude_now(last, mut a)
+    } else {
+        if a.at == "" { codex_start(begins(fs, path), mut a) }
+        codex_now(last, mut a)
+    }
+    self.seen[key] = (size, moved, a)
+    a
+}
+
+// The words in what the user or the model said.
+fn words(content: Option[json.Value]) -> Str {
+    match content {
+        Some(Str(s)) => s,
+        Some(Arr(all)) => all.filter(|b| ["text", "input_text", "output_text"].contains(word(b, "type"))).map(|b| word(b, "text")).join("\n"),
+        _ => "",
+    }
+}
+
+// What the user said, "" where it is a tool's answer or the program's own.
+fn asked(v: json.Value) -> Str {
+    if word(v, "type") != "user" || yes(v, "isMeta") || yes(v, "isSidechain") || yes(v, "isCompactSummary") { return "" }
+    let s = words(v.get("message").flat_map(|m| m.get("content"))).trim()
+    if is_machine(s) { "" } else { s }
+}
+
+fn claude_title(all: List[json.Value]) -> Str { line(all.map(|v| asked(v)).find(|s| s != "") ?? "") }
+
+fn claude_now(all: List[json.Value], mut a: Agent) {
+    let mut open: List[(Str, Str)] = []
+    let mut works = false
+    for v in all {
+        if yes(v, "isSidechain") { continue }
+        let kind = word(v, "type")
+        let title = word(v, if kind == "custom-title" { "customTitle" } else { "aiTitle" })
+        if title != "" { a.title = title }
+        if kind != "user" && kind != "assistant" { continue }
+        if word(v, "cwd") != "" { a.at = word(v, "cwd") }
+        if word(v, "gitBranch") != "" { a.branch = word(v, "gitBranch") }
+        let Some(m) = v.get("message") else { continue }
+        for b in items(m, "content") {
+            match word(b, "type") {
+                "tool_use" => open.push((word(b, "id"), does(word(b, "name"), given(b.get("input") ?? json.Null)))),
+                "tool_result" => { open = open.filter(|o| o.0 != word(b, "tool_use_id")) },
+                _ => {},
+            }
+        }
+        if kind == "assistant" { works = deep(m, ["stop_reason"]) != "end_turn" } else if !yes(v, "isMeta") { works = !words(m.get("content")).starts_with("[Request interrupted") }
+    }
+    a.doing = open.last().map(|o| o.1) ?? ""
+    a.state = if works { Working } else { Waiting }
+}
+
+fn claude_turns(all: List[json.Value]) -> List[Turn] {
+    let mut out: List[Turn] = []
+    for v in all {
+        if yes(v, "isSidechain") { continue }
+        if asked(v) != "" { out.push(Asked(asked(v))) }
+        if word(v, "type") != "assistant" { continue }
+        for b in v.get("message").map(|m| items(m, "content")) ?? [] {
+            match word(b, "type") {
+                "text" => if word(b, "text").trim() != "" { out.push(Said(word(b, "text"))) },
+                "tool_use" => tool(word(b, "name"), b.get("input") ?? json.Null, mut out),
+                _ => {},
+            }
+        }
+    }
+    out
+}
+
+// A tool of Claude Code or OpenCode, which are named and used much alike.
+fn tool(name: Str, v: json.Value, mut out: List[Turn]) {
+    let path = if word(v, "file_path") != "" { word(v, "file_path") } else { word(v, "filePath") }
+    let edits = items(v, "edits") + [v]
+    match name.to_lower() {
+        "edit" | "multiedit" => {
+            for e in edits {
+                let (old, new) = if e.get("old_string").is_some() { (word(e, "old_string"), word(e, "new_string")) } else { (word(e, "oldString"), word(e, "newString")) }
+                if old != "" || new != "" { out.push(Changed(path, compared(old, new))) }
+            }
+        },
+        "write" => out.push(Changed(path, compared("", word(v, "content")))),
+        "apply_patch" | "patch" => patched(word(v, "patchText"), mut out),
+        _ => out.push(Did(name, given(v))),
+    }
+}
+
+// ---------- Codex ----------
+
+// sessions/YEAR/MONTH/DAY/rollout-TIME-ID.jsonl, in the folder of the day a
+// session began, which can be a while ago.
+fn rollouts(mut self: Homes, now: Int, mut out: List[Agent]) {
+    let Some(fs) = self.codex else { return }
+    let mut days: List[Str] = [""]
+    for _ in 0..<3 {
+        // the last ones, by their numbers
+        days = days.flat_map(|d| (fs.list(d) ?? []).reverse().map(|n| if d == "" { n } else { "{d}/{n}" })).filter(|d| fs.is_dir(d)).take(14)
+    }
+    for dir in days {
+        for name in fs.list(dir) ?? [] {
+            if !name.ends_with(".jsonl") { continue }
+            let path = "{dir}/{name}"
+            let Ok(i) = fs.info(path) else { continue }
+            let quiet = now - i.modified_ms.value()
+            if quiet > day() { continue }
+            let a = self.read(fs, path, i.size, i.modified_ms.value(), Codex)
+            // one that another agent has started, or with nothing asked yet
+            if a.title == "" { continue }
+            let state = guess(a.state == Working, quiet)
+            out.push({ a with state: state, doing: if state == Working { a.doing } else { "" } })
+        }
+    }
+}
+
+fn codex_asked(p: json.Value) -> Str {
+    if word(p, "type") != "message" || word(p, "role") != "user" { return "" }
+    let s = words(p.get("content")).trim()
+    if is_machine(s) { "" } else { s }
+}
+
+fn codex_start(all: List[json.Value], mut a: Agent) {
+    for v in all {
+        let p = v.get("payload") ?? json.Null
+        if word(v, "type") == "session_meta" && a.at == "" {
+            a.at = word(p, "cwd")
+            a.branch = deep(p, ["git", "branch"])
+            if let Some(id) = p.get("id").flat_map(|x| x.as_str()) { a.id = id }
+            if p.get("source").flat_map(|s| s.get("subagent")).is_some() { return }
+        }
+        if codex_asked(p) != "" {
+            a.title = line(codex_asked(p))
+            return
+        }
+    }
+}
+
+fn codex_now(all: List[json.Value], mut a: Agent) {
+    let mut open: List[(Str, Str)] = []
+    let mut works = a.state == Working
+    for v in all {
+        let p = v.get("payload") ?? json.Null
+        let id = word(p, "call_id")
+        match word(p, "type") {
+            "task_started" => { works = true },
+            "task_complete" | "turn_aborted" => {
+                works = false
+                open = []
+            },
+            "function_call" => open.push((id, does(word(p, "name"), given(json.parse(word(p, "arguments")) ?? json.Null)))),
+            "custom_tool_call" => open.push((id, word(p, "name"))),
+            "function_call_output" | "custom_tool_call_output" => { open = open.filter(|o| o.0 != id) },
+            _ => {},
+        }
+        if word(v, "type") == "turn_context" && word(p, "cwd") != "" { a.at = word(p, "cwd") }
+    }
+    a.doing = open.last().map(|o| o.1) ?? ""
+    a.state = if works { Working } else { Waiting }
+}
+
+fn codex_turns(all: List[json.Value]) -> List[Turn] {
+    let mut out: List[Turn] = []
+    for v in all {
+        // the same is there again as an event
+        if word(v, "type") != "response_item" { continue }
+        let p = v.get("payload") ?? json.Null
+        let name = word(p, "name")
+        match word(p, "type") {
+            "message" => if codex_asked(p) != "" {
+                out.push(Asked(codex_asked(p)))
+            } else if word(p, "role") == "assistant" { out.push(Said(words(p.get("content")))) },
+            "custom_tool_call" => if name == "apply_patch" { patched(word(p, "input"), mut out) } else { out.push(Did(name, line(word(p, "input")))) },
+            "function_call" => {
+                let more = json.parse(word(p, "arguments")) ?? json.Null
+                if name == "apply_patch" { patched(word(more, "input"), mut out) } else { out.push(Did(name, given(more))) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// ---------- OpenCode ----------
+
+// Everything is in one database: sessions, their messages, and the parts of
+// those, each with most of it in a column of JSON.
+fn database(mut self: Homes, now: Int, mut out: List[Agent]) {
+    let Some(fs) = self.opencode else { return }
+    let time = |name: Str| fs.info(name).map(|i| (i.modified_ms.value(), i.size)) ?? (0, 0)
+    let (log, long) = time("opencode.db-wal")
+    let stamp = (time("opencode.db").0, log, long)
+    if stamp != self.stamp {
+        if let Ok(some) = sessions(fs, now) {
+            self.code = some
+            self.stamp = stamp
+        }
+    }
+    for a in self.code {
+        let quiet = now - a.moved
+        if quiet > day() { continue }
+        let state = guess(a.state == Working, quiet)
+        out.push({ a with state: state, doing: if state == Working { a.doing } else { "" } })
+    }
+}
+
+fn sessions(fs: Fs, now: Int) -> Result[List[Agent], Str] {
+    let mut b = sqlite.open(fs, "opencode.db")?
+    let mut out: List[Agent] = []
+    for r in b.rows("session", ["id", "title", "directory", "time_updated", "parent_id", "time_archived"]) {
+        let moved = r[3].whole()
+        // not those that another agent has started
+        if now - moved > day() || r[4].text() != "" || r[5].whole() > 0 { continue }
+        let mut a = { blank(OpenCode, r[0].text(), "", moved) with title: line(r[1].text()), at: r[2].text() }
+        let all = b.ids("message_session_time_created_id_idx", a.id)
+        if let Some(n) = all.last() && let Some(m) = b.row("message", n, ["id", "data"]) {
+            let v = json.parse(m[1].text()) ?? json.Null
+            let done = v.get("time").flat_map(|t| t.get("completed")).is_some() && word(v, "finish") != "tool-calls"
+            if !(word(v, "role") == "assistant" && (done || v.get("error").is_some())) {
+                a.state = Working
+                for p in parts(mut b, m[0].text()) {
+                    if ["running", "pending"].contains(deep(p, ["state", "status"])) { a.doing = does(word(p, "tool"), given(p.get("state").flat_map(|s| s.get("input")) ?? json.Null)) }
+                }
+            }
+        }
+        out.push(a)
+    }
+    Ok(out)
+}
+
+fn parts(mut b: sqlite.Base, message: Str) -> List[json.Value] {
+    let mut out: List[json.Value] = []
+    for n in b.ids("part_message_id_id_idx", message) {
+        if let Some(r) = b.row("part", n, ["data"]) && let Ok(v) = json.parse(r[0].text()) { out.push(v) }
+    }
+    out
+}
+
+fn code_talk(self: Homes, a: Agent) -> Result[Str, Str] {
+    let Some(fs) = self.opencode else { return Err("not open to this app") }
+    let mut b = sqlite.open(fs, "opencode.db")?
+    let all = b.ids("message_session_time_created_id_idx", a.id)
+    let most = 300
+    let mut out: List[Turn] = []
+    for n in all.skip((all.len() - most).max(0)) {
+        let Some(m) = b.row("message", n, ["id", "data"]) else { continue }
+        let mine = word(json.parse(m[1].text()) ?? json.Null, "role") == "user"
+        for p in parts(mut b, m[0].text()) {
+            match word(p, "type") {
+                "text" => if !yes(p, "synthetic") && word(p, "text").trim() != "" {
+                    out.push(if mine { Asked(word(p, "text")) } else { Said(word(p, "text")) })
+                },
+                "tool" => {
+                    let state = p.get("state") ?? json.Null
+                    let change = deep(state, ["metadata", "diff"])
+                    let input = state.get("input") ?? json.Null
+                    // without the lines that name the file
+                    if change != "" && word(input, "filePath") != "" {
+                        out.push(Changed(word(input, "filePath"), change.lines().skip_while(|l| !l.starts_with("@@")).join("\n")))
+                    } else { tool(word(p, "tool"), input, mut out) }
+                },
+                _ => {},
+            }
+        }
+    }
+    Ok(sheet(a, out, all.len() > most))
+}
+
+// ---------- tests ----------
+
+fn rows(all: List[Str]) -> Str { all.join("\n") + "\n" }
+
+fn stamped(fs: Fs, path: Str) -> Int { fs.info(path).map(|i| i.modified_ms.value()) ?? 0 }
+
+fn claude_home(fs: Fs) {
+    for d in ["c", "c/projects", "c/projects/-w-app", "c/sessions"] { assert(fs.make_dir(d).is_ok()) }
+    assert(fs.write("c/projects/-w-app/s1.jsonl", rows([
+        `{"type":"user","isMeta":true,"message":{"role":"user","content":"about the folder"}}`,
+        `{"type":"user","cwd":"/w/app","gitBranch":"main","message":{"role":"user","content":"Fix the \u0060port\u0060\nplease"}}`,
+        `{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"hm"}],"stop_reason":"tool_use"}}`,
+        `{"type":"assistant","message":{"content":[{"type":"text","text":"I look."},{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"/w/app/x.yaml"}}],"stop_reason":"tool_use"}}`,
+        `{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"port: 1"}]}}`,
+        "not json",
+        `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Edit","input":{"file_path":"/w/app/x.yaml","old_string":"a\nport: 1","new_string":"a\nport: 2"}}],"stop_reason":"tool_use"}}`,
+    ])).is_ok())
+    assert(fs.write("c/sessions/12.json", `{"pid":12,"sessionId":"s1","cwd":"/w/app","status":"busy"}`).is_ok())
+}
+
+test "Claude Code says what is open, and what each does" (fs: virtual Fs) {
+    claude_home(fs)
+    let mut h = none()
+    assert(!h.hold(Codex, fs.under("c")))
+    assert(!h.hold(Claude, fs))
+    assert(h.hold(Claude, fs.under("c")))
+    let now = stamped(fs, "c/projects/-w-app/s1.jsonl") + minutes(5)
+    let all = h.look(now)
+    assert_eq(all.map(|a| (a.title, a.at, a.branch, a.state, a.doing, a.ago)), [("Fix the `port`", "/w/app", "main", Working, "Edit: /w/app/x.yaml", "5 min")])
+    // it asks, and then it is closed
+    assert(fs.write("c/sessions/12.json", `{"sessionId":"s1","cwd":"/w/app","name":"port","status":"waiting","waitingFor":"permission"}`).is_ok())
+    assert_eq(h.look(now).map(|a| (a.title, a.state, a.doing)), [("port", Waiting, "asks: permission")])
+    assert(fs.remove("c/sessions/12.json").is_ok())
+    assert_eq(h.look(now).map(|a| a.state), [Over])
+    assert_eq(h.look(now + 2 * day()), [])
+}
+
+test "a conversation is a page" (fs: virtual Fs) {
+    claude_home(fs)
+    let mut h = none()
+    assert(h.hold(Claude, fs.under("c")))
+    let Some(a) = h.look(stamped(fs, "c/projects/-w-app/s1.jsonl")).first() else { panic("none") }
+    assert_eq(h.talk(a), Ok("# Fix the `port`\n\n*Claude Code in* `/w/app` *on* `main`\n\n> Fix the `port`\n> please\n\nI look.\n\n- **Read** `x.yaml`\n\n**Changed** `x.yaml`\n\n```diff\n a\n-port: 1\n+port: 2\n```\n"))
+}
+
+test "Codex" (fs: virtual Fs) {
+    for d in ["x", "x/sessions", "x/sessions/2026", "x/sessions/2026/12", "x/sessions/2026/12/26"] { assert(fs.make_dir(d).is_ok()) }
+    let path = "x/sessions/2026/12/26/rollout-1.jsonl"
+    let start = [
+        `{"type":"session_meta","payload":{"id":"u1","cwd":"/w/app","source":"cli","git":{"branch":"topic"}}}`,
+        `{"type":"event_msg","payload":{"type":"task_started"}}`,
+        `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>"}]}}`,
+        `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add a test"}]}}`,
+        `{"type":"response_item","payload":{"type":"custom_tool_call","name":"apply_patch","call_id":"p","input":"*** Begin Patch\n*** Add File: a.go\n+one\n*** Update File: b.go\n@@\n-x\n+y\n*** End Patch"}}`,
+        `{"type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"p"}}`,
+        `{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"q","arguments":"{\"cmd\":\"go test\"}"}}`,
+    ]
+    assert(fs.write(path, rows(start)).is_ok())
+    // one that this one has started is not listed
+    assert(fs.write("x/sessions/2026/12/26/rollout-2.jsonl", rows([start[0].replace(`"cli"`, `{"subagent":{}}`)] + start.skip(1))).is_ok())
+    let mut h = none()
+    assert(h.hold(Codex, fs.under("x")))
+    let now = stamped(fs, path) + 1000
+    assert_eq(h.look(now).map(|a| (a.id, a.title, a.at, a.branch, a.state, a.doing)), [("u1", "Add a test", "/w/app", "topic", Working, "exec_command: go test")])
+    let Ok(page) = h.talk(h.look(now)[0]) else { panic("no page") }
+    assert(page.contains("> Add a test\n\n**Changed** `a.go`\n\n```diff\n+one\n```\n\n**Changed** `b.go`\n\n```diff\n@@\n-x\n+y\n```\n\n- **exec_command** `go test`\n"))
+    // quiet for so long, it was broken off
+    assert_eq(h.look(now + minutes(30)).map(|a| (a.state, a.doing)), [(Waiting, "")])
+    assert_eq(h.look(now + minutes(90)).map(|a| a.state), [Over])
+    assert(fs.append(path, `{"type":"event_msg","payload":{"type":"task_complete"}}` + "\n").is_ok())
+    assert_eq(h.look(stamped(fs, path)).map(|a| a.state), [Waiting])
+}
+
+test "OpenCode" (fs: virtual Fs) {
+    assert(fs.write("opencode.db", embed_bytes("test/opencode.db").to_str()).is_ok())
+    let mut h = none()
+    assert(h.hold(OpenCode, fs))
+    // as dev/agents.py has it
+    let now = 1700000100000
+    assert_eq(h.look(now).map(|a| (a.id, a.title, a.at, a.state, a.doing)), [("ses_2", "Working one", "/w/two", Working, "bash: make"), ("ses_1", "Done one", "/w/one", Waiting, "")])
+    let Ok(page) = h.talk(h.look(now)[1]) else { panic("no page") }
+    assert(page.contains("> Make it\n\n**Changed** `a.txt`\n\n```diff\n+one\n```\n\n**Changed** `b.txt`\n\n```diff\n@@ -1 +1 @@\n-x\n+y\n```\n\nThere it is.\n"))
+}

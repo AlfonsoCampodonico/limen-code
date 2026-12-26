@@ -1,0 +1,373 @@
+// Reads a SQLite database from its files, as git.lmn reads a repository: no
+// library, and nothing is written, not even a lock. What a program that has it
+// open wrote lately is in the log beside it ("-wal"), and is read too.
+// https://www.sqlite.org/fileformat2.html
+//
+// A database can change while it is read. What does not fit together then is
+// left out: nothing here fails, or goes on for ever, on a file that is broken.
+
+pub struct Base {
+    fs: Fs,
+    path: Str,
+    // bytes of a page, and of those what is used
+    size: Int,
+    room: Int,
+    // where in the log a page's newest text is, by its number
+    log: Map[Int, Int],
+    pages: Map[Int, Bytes],
+    tables: Map[Str, Table],
+}
+
+struct Table {
+    root: Int,
+    columns: List[Str],
+}
+
+pub enum Cell {
+    Nothing,
+    Whole(Int),
+    // not read further: nobody has asked for one yet
+    Real,
+    Text(Str),
+}
+
+pub fn text(self: Cell) -> Str {
+    if let Text(s) = self { s } else { "" }
+}
+
+pub fn whole(self: Cell) -> Int {
+    if let Whole(n) = self { n } else { 0 }
+}
+
+pub fn open(fs: Fs, path: Str) -> Result[Base, Str] {
+    let head = fs.read_at(path, 0, 100).map_error(|e| e.message())?
+    if head.len() < 100 || !head.to_str().starts_with("SQLite format 3") { return Err("{path} is no SQLite database") }
+    if number(head, 56, 4) > 1 { return Err("{path} is not in UTF-8") }
+    let size = match number(head, 16, 2) {
+        1 => 65536,
+        n => n,
+    }
+    let room = size - number(head, 20, 1)
+    if size < 512 || room < 480 { return Err("{path} is broken") }
+    let mut b = Base { fs: fs, path: path, size: size, room: room, log: read_log(fs, "{path}-wal", size), pages: map(), tables: map() }
+    let mut all: List[List[Cell]] = []
+    b.leaves(1, 0, [0, 1, 3, 4], mut all)
+    for r in all {
+        let kind = r[0].text()
+        if kind != "table" && kind != "index" { continue }
+        b.tables[r[1].text()] = Table { root: r[2].whole(), columns: columns(r[3].text()) }
+    }
+    Ok(b)
+}
+
+// Which pages the log has: those up to the last whole change, written since
+// the log was last begun again.
+fn read_log(fs: Fs, path: Str, size: Int) -> Map[Int, Int] {
+    let mut out: Map[Int, Int] = map()
+    let head = fs.read_at(path, 0, 32) ?? bytes([])
+    if head.len() < 32 || number(head, 0, 4) / 2 != 0x377f0682 / 2 || number(head, 8, 4) != size { return out }
+    let step = size + 24
+    // a few frames at a time
+    let some = (4 * 1024 * 1024 / step).max(1)
+    let mut at = 32
+    let mut open: List[(Int, Int)] = []
+    while true {
+        let part = fs.read_at(path, at, some * step) ?? bytes([])
+        let mut i = 0
+        while i + step <= part.len() {
+            if part.slice(i + 8, i + 16) != head.slice(16, 24) { return out }
+            open.push((number(part, i, 4), at + i + 24))
+            if number(part, i + 4, 4) > 0 {
+                for (page, place) in open { out[page] = place }
+                open = []
+            }
+            i = i + step
+        }
+        if part.len() < some * step { return out }
+        at = at + i
+    }
+    out
+}
+
+// The names of a table's columns, from the words that made it.
+fn columns(sql: Str) -> List[Str] {
+    let Some(from) = sql.index_of("(") else { return [] }
+    let mut out: List[Str] = []
+    let mut deep = 0
+    let mut start = from + 1
+    for (i, c) in sql.to_bytes().to_list().with_index() {
+        if i <= from { continue }
+        // ( ) ,
+        if c == 40 { deep = deep + 1 }
+        if c == 41 { deep = deep - 1 }
+        if c == 44 && deep == 0 || deep < 0 {
+            let part = sql.slice(start, i).trim()
+            let name = part.split(" ")[0].replace("`", "").replace("\"", "").replace("[", "").replace("]", "")
+            if !["CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK"].contains(name.to_upper()) { out.push(name) }
+            start = i + 1
+        }
+        if deep < 0 { break }
+    }
+    out
+}
+
+// Every row of a table, with these columns.
+pub fn rows(mut self: Base, table: Str, wanted: List[Str]) -> List[List[Cell]] {
+    let mut out: List[List[Cell]] = []
+    if let Some(t) = self.tables.get(table) { self.leaves(t.root, 0, places(t, wanted), mut out) }
+    out
+}
+
+// The one row with this number.
+pub fn row(mut self: Base, table: Str, id: Int, wanted: List[Str]) -> Option[List[Cell]] {
+    let t = self.tables.get(table)?
+    let mut n = t.root
+    for _ in 0..<deepest() {
+        let b = self.page(n)
+        let (kind, count, cells) = shape(b, n)
+        if kind == 5 {
+            // the first one that goes so far
+            let i = first(count, |i| varint(b, cell(b, cells, i) + 4).0 >= id)
+            n = if i < count { number(b, cell(b, cells, i), 4) } else { number(b, cells - 4, 4) }
+        } else if kind == 13 {
+            let i = first(count, |i| varint(b, varint(b, cell(b, cells, i)).1).0 >= id)
+            if i == count { return None }
+            let (long, at) = varint(b, cell(b, cells, i))
+            let (key, at) = varint(b, at)
+            return if key == id { Some(self.record(b, at, long, true, places(t, wanted))) } else { None }
+        } else { return None }
+    }
+    None
+}
+
+// The numbers of the rows whose first column in an index is this text, in the
+// index's order.
+pub fn ids(mut self: Base, index: Str, key: Str) -> List[Int] {
+    let mut out: List[Int] = []
+    if let Some(t) = self.tables.get(index) {
+        let _ = self.among(t.root, 0, key, mut out)
+    }
+    out
+}
+
+// Whether what comes after can still have the key.
+fn among(mut self: Base, n: Int, deep: Int, key: Str, mut out: List[Int]) -> Bool {
+    if deep > deepest() { return false }
+    let b = self.page(n)
+    let (kind, count, cells) = shape(b, n)
+    if kind != 2 && kind != 10 { return false }
+    let inner = kind == 2
+    for i in 0..<count {
+        let c = cell(b, cells, i)
+        let (long, at) = varint(b, if inner { c + 4 } else { c })
+        let r = self.record(b, at, long, false, [0, -1])
+        let now = r[0].text()
+        if now < key { continue }
+        if inner && !self.among(number(b, c, 4), deep + 1, key, mut out) { return false }
+        if now != key { return false }
+        out.push(r[1].whole())
+    }
+    if inner { self.among(number(b, cells - 4, 4), deep + 1, key, mut out) } else { true }
+}
+
+fn deepest() -> Int { 30 }
+
+// -1 is the last column, and -2 one that is not there.
+fn places(t: Table, wanted: List[Str]) -> List[Int] {
+    wanted.map(|w| t.columns.with_index().find(|c| c.1 == w).map(|c| c.0) ?? -2)
+}
+
+fn leaves(mut self: Base, n: Int, deep: Int, wanted: List[Int], mut out: List[List[Cell]]) {
+    if deep > deepest() { return }
+    let b = self.page(n)
+    let (kind, count, cells) = shape(b, n)
+    if kind == 5 {
+        for i in 0..<count { self.leaves(number(b, cell(b, cells, i), 4), deep + 1, wanted, mut out) }
+        self.leaves(number(b, cells - 4, 4), deep + 1, wanted, mut out)
+    } else if kind == 13 {
+        for i in 0..<count {
+            let (long, at) = varint(b, cell(b, cells, i))
+            out.push(self.record(b, varint(b, at).1, long, true, wanted))
+        }
+    }
+}
+
+// What kind a page is, how many cells it has, and where the list of them is.
+fn shape(b: Bytes, n: Int) -> (Int, Int, Int) {
+    // the first page starts with the file's own head
+    let at = if n == 1 { 100 } else { 0 }
+    let kind = number(b, at, 1)
+    let cells = at + if kind == 2 || kind == 5 { 12 } else { 8 }
+    (kind, number(b, at + 3, 2).min((b.len() - cells).max(0) / 2), cells)
+}
+
+fn cell(b: Bytes, cells: Int, i: Int) -> Int { number(b, cells + i * 2, 2) }
+
+fn first(n: Int, yes: fn(Int) -> Bool) -> Int {
+    let mut low = 0
+    let mut high = n
+    while low < high {
+        let middle = (low + high) / 2
+        if yes(middle) { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+// Columns of a record of `long` bytes that starts at `at` in a page. The rest
+// of a long one is in pages of its own, read as far as they are needed.
+fn record(mut self: Base, b: Bytes, at: Int, long: Int, leaf: Bool, wanted: List[Int]) -> List[Cell] {
+    let least = (self.room - 12) * 32 / 255 - 23
+    let most = if leaf { self.room - 35 } else { (self.room - 12) * 64 / 255 - 23 }
+    let near = if long <= most { long } else {
+        let some = least + (long - least) % (self.room - 4)
+        if some <= most { some } else { least }
+    }
+    let mut data = b.slice(at, at + near)
+    let mut next = if near < long { number(b, at + near, 4) } else { 0 }
+    let (head, _) = varint(data, 0)
+    self.further(mut data, mut next, head.min(long), long)
+    let mut kinds: List[(Int, Int)] = []
+    let mut i = varint(data, 0).1
+    let mut place = head
+    while i < head && i < data.len() {
+        let (kind, after) = varint(data, i)
+        kinds.push((kind, place))
+        place = place + width(kind)
+        i = after
+    }
+    let which = wanted.map(|w| if w == -1 { kinds.len() - 1 } else { w })
+    let end = which.map(|w| kinds.get(w).map(|k| k.1 + width(k.0)) ?? 0).max() ?? 0
+    self.further(mut data, mut next, end.min(long), long)
+    which.map(|w| match kinds.get(w) {
+        Some((kind, from)) => value(data, kind, from),
+        None => Nothing,
+    })
+}
+
+fn further(mut self: Base, mut data: Bytes, mut next: Int, end: Int, long: Int) {
+    while data.len() < end && next > 0 {
+        let b = self.page(next)
+        if b.is_empty() { return }
+        data.push_all(b.slice(4, 4 + (self.room - 4).min(long - data.len())))
+        next = number(b, 0, 4)
+    }
+}
+
+fn width(kind: Int) -> Int {
+    match kind {
+        0 | 8 | 9 | 10 | 11 => 0,
+        1 | 2 | 3 | 4 => kind,
+        5 => 6,
+        6 | 7 => 8,
+        _ => (kind - 12) / 2,
+    }
+}
+
+fn value(b: Bytes, kind: Int, at: Int) -> Cell {
+    let n = width(kind)
+    if at + n > b.len() { return Nothing }
+    match kind {
+        0 | 10 | 11 => Nothing,
+        7 => Real,
+        8 => Whole(0),
+        9 => Whole(1),
+        6 => Whole(b.i64_be(at)),
+        1 | 2 | 3 | 4 | 5 => {
+            let x = number(b, at, n)
+            Whole(if x >> (n * 8 - 1) == 1 { x - (1 << (n * 8)) } else { x })
+        },
+        _ => Text(b.slice(at, at + n).to_str()),
+    }
+}
+
+fn page(mut self: Base, n: Int) -> Bytes {
+    if n < 1 { return bytes([]) }
+    if let Some(b) = self.pages.get(n) { return b }
+    let read = match self.log.get(n) {
+        Some(at) => self.fs.read_at("{self.path}-wal", at, self.size),
+        None => self.fs.read_at(self.path, (n - 1) * self.size, self.size),
+    }
+    let b = read ?? bytes([])
+    // enough for the upper pages, which are read again and again
+    if self.pages.len() > 2000 { self.pages = map() }
+    self.pages[n] = b
+    b
+}
+
+// `n` bytes as a number, the highest first; what is not there is 0.
+fn number(b: Bytes, at: Int, n: Int) -> Int {
+    let mut out = 0
+    for i in at..<at + n { out = out << 8 | (b.get(i) ?? 0) }
+    out
+}
+
+// A number of seven bits a byte, and where it ends. None here has nine bytes:
+// that would be a length or a row past any there can be.
+fn varint(b: Bytes, at: Int) -> (Int, Int) {
+    let mut n = 0
+    for i in 0..<8 {
+        let c = b.get(at + i) ?? 0
+        n = n << 7 | c & 127
+        if c < 128 { return (n, at + i + 1) }
+    }
+    (0, at + 9)
+}
+
+// ---------- tests ----------
+
+test "the names of columns" {
+    assert_eq(columns("CREATE TABLE `a` (\n `id` text PRIMARY KEY,\n \"n\" real DEFAULT (1, 2),\n plain integer, CONSTRAINT `x` FOREIGN KEY (`id`) REFERENCES `b`(`id`)\n)"), ["id", "n", "plain"])
+    assert_eq(columns("CREATE INDEX x"), [])
+}
+
+test "numbers" {
+    assert_eq(varint(bytes([0x81, 0x00]), 0), (128, 2))
+    assert_eq(varint(bytes([]), 0), (0, 1))
+    assert_eq(value(bytes([255, 254]), 2, 0), Whole(-2))
+    assert_eq(value(bytes([1, 2]), 6, 0), Nothing)
+}
+
+// test/agents.db and its log are made by dev/agents.py
+fn sample(fs: Fs, log: Bool) {
+    assert(fs.write("a.db", embed_bytes("test/agents.db").to_str()).is_ok())
+    if log { assert(fs.write("a.db-wal", embed_bytes("test/agents.db-wal").to_str()).is_ok()) }
+}
+
+test "rows, long texts and an index of several levels" (fs: virtual Fs) {
+    sample(fs, false)
+    let Ok(b) = open(fs, "a.db") else { panic("not open") }
+    let mut b = b
+    let all = b.rows("many", ["name", "n"])
+    assert_eq(all.len(), 900)
+    assert_eq(all[899], [Text("name 899"), Whole(-899)])
+    assert_eq(b.row("many", 500, ["n"]), Some([Whole(-499)]))
+    assert_eq(b.row("many", 5000, ["n"]), None)
+    let ids = b.ids("many_kind", "kind 3")
+    assert_eq(ids.len(), 90)
+    assert_eq(ids.sort().take(2), [4, 14])
+    assert_eq(b.ids("many_kind", "kind"), [])
+    let long = b.rows("long", ["text", "last"])
+    assert_eq(long.map(|r| r[0].text().len()), [30000, 5])
+    assert_eq(long.map(|r| r[1]), [Whole(7), Whole(8)])
+}
+
+test "what the log has is over what the file has" (fs: virtual Fs) {
+    sample(fs, true)
+    let Ok(b) = open(fs, "a.db") else { panic("not open") }
+    let mut b = b
+    assert_eq(b.rows("long", ["last"]), [[Whole(7)], [Whole(8)], [Whole(9)]])
+    assert_eq(b.row("many", 1, ["name"]), Some([Text("another")]))
+}
+
+test "a broken file gives less, and does not fail" (fs: virtual Fs) for cut in [120, 4096, 9000, 50000] {
+    let mut all = embed_bytes("test/agents.db")
+    // a page that leads to itself
+    for i in 4096..<4096 + 200 { all[i] = i * 7 % 256 }
+    assert(fs.write("a.db", all.slice(0, cut).to_str()).is_ok())
+    if let Ok(b) = open(fs, "a.db") {
+        let mut b = b
+        assert(b.rows("many", ["name"]).len() < 900)
+        let _ = b.ids("many_kind", "kind 3")
+        let _ = b.row("many", 700, ["name"])
+    }
+}

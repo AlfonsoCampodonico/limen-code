@@ -1,5 +1,6 @@
 // What the window asks for and must not wait for: reading the repository and
 // comparing files. It runs in a task of its own.
+use agents
 use app
 use diff
 use doc
@@ -29,16 +30,88 @@ pub struct Desk {
     tree: Int,
 }
 
+// What is known of the agents on this computer, and what the window was told.
+pub struct Ears {
+    homes: agents.Homes,
+    // whether they are shown, and which conversations are
+    on: Bool,
+    talks: List[(agents.Kind, Str)],
+    told: Option[(List[agents.Agent], List[agents.Kind])],
+    // when a conversation had last moved as it was sent
+    heard: Map[(agents.Kind, Str), Int],
+}
+
+// With the folders of agents that are held from the start.
+pub fn ears(homes: agents.Homes) -> Ears { Ears { homes: homes, on: false, talks: [], told: None, heard: map() } }
+
+pub fn listen(mut e: Ears, now: Int, inbox: Chan[app.Msg]) {
+    if !e.on { return }
+    let all = e.homes.look(now)
+    let news = (all, agents.every().filter(|k| !e.homes.has(k)))
+    if e.told != Some(news) {
+        e.told = Some(news)
+        inbox.send(app.Msg.Agents(news.0, news.1))
+    }
+    for (kind, id) in e.talks {
+        let of = app.Target.Talk(kind, id)
+        let name = "{agents.called(kind)}.md"
+        let Some(a) = all.find(|a| a.kind == kind && a.id == id) else {
+            if !e.heard.contains((kind, id)) { inbox.send(app.Msg.Loaded(of, [], [doc.said(name, name, "", "This session is not there any more")])) }
+            e.heard[(kind, id)] = 0
+            continue
+        }
+        if e.heard.get((kind, id)) == Some(a.moved) { continue }
+        e.heard[(kind, id)] = a.moved
+        inbox.send(app.Msg.Loaded(of, [], [match e.homes.talk(a) {
+            Ok(text) => doc.whole(name, text.replace("\0", "").to_bytes()),
+            Err(why) => doc.said(name, name, "", why),
+        }]))
+    }
+}
+
+// What the window asks about agents; false for anything else.
+pub fn hear(mut e: Ears, ask: app.Ask, now: Int, inbox: Chan[app.Msg]) -> Bool {
+    match ask {
+        Watch(on, talks) => {
+            e.on = on
+            e.talks = talks
+            for k in e.heard.keys() {
+                if !talks.contains(k) { e.heard.remove(k) }
+            }
+        },
+        Listen(kind, id) => {
+            // it is new in the window
+            e.on = true
+            e.heard.remove((kind, id))
+            if !e.talks.contains((kind, id)) { e.talks.push((kind, id)) }
+        },
+        _ => { return false },
+    }
+    listen(mut e, now, inbox)
+    true
+}
+
+// Takes the folder of an agent that the user has picked.
+pub fn meet(mut e: Ears, kind: agents.Kind, path: Str, fs: Fs, now: Int, inbox: Chan[app.Msg]) {
+    if e.homes.hold(kind, fs) {
+        inbox.send(app.Msg.Trouble(""))
+        listen(mut e, now, inbox)
+    } else {
+        inbox.send(app.Msg.Trouble("{path} has no sessions of {agents.called(kind)}: they are in {agents.home(kind)}"))
+    }
+}
+
 // Answers the window until `asks` is closed. `here` is a folder to begin
 // with, for a program started in one. Between questions it looks at the
 // files again, so what the window shows is never old for long.
-pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
+pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut on: Option[Desk] = None
     let mut held = ground.none()
     if let Some((at, fs)) = here {
         held = held.with(at, fs)
         on = open(fs, at, clock, held, inbox)
     }
+    let mut ears = ears(homes)
     let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
     while true {
@@ -82,6 +155,18 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
                     if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
                 }
             },
+            EnterTop(path) => if held.reach(path).is_some() || pick(desk, path, mut held, inbox) {
+                let to = top(held, path)
+                if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
+            },
+            Meet(kind) => match ui.open_folder(desk, "Choose {agents.home(kind)}, where {agents.called(kind)} keeps its sessions: ⇧⌘. shows hidden folders", []) {
+                Ok(Some(f)) => meet(mut ears, kind, f.path, f.fs, clock.now_ms().value(), inbox),
+                Ok(None) => {},
+                Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+            },
+            Watch(..) | Listen(..) => {
+                let _ = hear(mut ears, ask, clock.now_ms().value(), inbox)
+            },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
             Photos(path, names) => if let Some(d) = on {
                 for name in names { inbox.send(app.Msg.Shown(path, name, picture(desk, d.fs, path, name))) }
@@ -102,9 +187,21 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
                 }
             },
         }
+        if ask == app.Ask.Look { listen(mut ears, clock.now_ms().value(), inbox) }
         // a large repository is not looked at all the time
         if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
     }
+}
+
+// The repository a folder is in, as far as that is held, or the folder itself.
+pub fn top(held: ground.Ground, path: Str) -> Str {
+    let mut at = path
+    while let Some(fs) = held.reach(at) {
+        if fs.exists(".git") { return at }
+        if at == "/" { break }
+        at = ground.above(at)
+    }
+    path
 }
 
 // Has the user pick a folder, or one it is in: a path alone opens nothing.
@@ -422,4 +519,37 @@ test "a file is made and saved, but not over another's change" (fs: virtual Fs, 
     assert_eq(heard(inbox), [app.Msg.Clash("a/b/new.txt")])
     assert_eq(answer(mut d, app.Ask.Save("a/b/new.txt", "mine", None, 5), inbox), Ok(()))
     assert_eq(fs.read("a/b/new.txt"), Ok("mine"))
+}
+
+test "a conversation is sent again when it goes on" (fs: virtual Fs) {
+    let inbox: Chan[app.Msg] = channel(100)
+    let rows = |n: Int| (0..<n).map(|i| "\{\"type\":\"user\",\"cwd\":\"/w/app\",\"message\":\{\"content\":\"say {i}\"}}\n").join("")
+    for d in ["projects", "projects/p"] { assert(fs.make_dir(d).is_ok()) }
+    assert(fs.write("projects/p/s.jsonl", rows(1)).is_ok())
+    let now = fs.info("projects/p/s.jsonl").map(|i| i.modified_ms.value()) ?? 0
+    let mut e = ears(agents.none())
+    // nothing is looked at before it is asked for
+    meet(mut e, agents.Kind.Claude, "/h", fs, now, inbox)
+    assert_eq(heard(inbox), [app.Msg.Trouble("")])
+    meet(mut e, agents.Kind.OpenCode, "/h", fs, now, inbox)
+    assert_eq(heard(inbox), [app.Msg.Trouble("/h has no sessions of OpenCode: they are in ~/.local/share/opencode")])
+    assert(hear(mut e, app.Ask.Watch(true, []), now, inbox))
+    let Some(Agents([one], lacks)) = heard(inbox).last() else { panic("no agent") }
+    assert_eq((one.title, lacks), ("say 0", [agents.Kind.Codex, agents.Kind.OpenCode]))
+    let said = |some: List[app.Msg]| some.map(|m| if let Loaded(_, _, [s]) = m { s.new.lines.len() } else { 0 }).filter(|n| n > 0)
+    assert(hear(mut e, app.Ask.Listen(agents.Kind.Claude, "s"), now, inbox))
+    let first = said(heard(inbox))
+    assert_eq(first.len(), 1)
+    listen(mut e, now, inbox)
+    assert_eq(heard(inbox), [])
+    let _ = hear(mut e, app.Ask.Listen(agents.Kind.Claude, "gone"), now, inbox)
+    assert(heard(inbox).any(|m| "{m}".contains("not there any more")))
+}
+
+test "the repository a folder is in" (fs: virtual Fs) {
+    for d in ["r", "r/.git", "r/src", "x"] { assert(fs.make_dir(d).is_ok()) }
+    let held = ground.none().with("/h", fs)
+    assert_eq(top(held, "/h/r/src"), "/h/r")
+    assert_eq(top(held, "/h/r"), "/h/r")
+    assert_eq(top(held, "/h/x"), "/h/x")
 }

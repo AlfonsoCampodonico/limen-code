@@ -34,12 +34,16 @@ Apple silicon comes first.
 - **Stage, discard and commit**, from Source Control, the status bar and the
   Git menu: a file, a folder or all of it, also to amend the last commit or
   end a merge. What git has no copy of is only thrown away after a yes.
+- **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
+  Mac: which ones work, which wait for you, and those of today. A press shows
+  what was said as a page that follows along, with each change as a diff, and
+  *Open Changes* goes to all that is changed in the folder the agent works in.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It does not push, pull or switch branches, and has no terminal and no
-extensions.
+It does not push, pull or switch branches, only looks at agents and does not
+talk to them, and has no terminal and no extensions.
 
 ## What it may do
 
@@ -54,6 +58,22 @@ itself, [record.lmn](record.lmn) and [write.lmn](write.lmn) write to it, and
 They take git's own locks and move whole files into place, so git can be at
 work in the repository too. `dev/compare_writes.py` does the same random
 changes with git and with this app, and holds the results against each other.
+
+Of an agent it reads the files of its sessions, and nothing before you pick
+the folder they are in: `~/.claude`, `~/.codex` or `~/.local/share/opencode`
+(⇧⌘. shows such folders in the dialog). It sends them nowhere, and writes
+nothing there. It is asked for again each time the app starts, unless the app
+is built to have them, only to read:
+
+```sh
+AGENTS=1 sh dev/mac_app.sh
+```
+
+It can't see which programs run. Claude Code writes down which of its sessions
+are open and busy. Codex and OpenCode do not, so a turn of theirs that has not
+ended counts as at work until it was quiet for ten minutes, and as waiting for
+you for an hour. What Codex does within the ChatGPT app is listed too, where that
+keeps it in `~/.codex`; chats with ChatGPT are not on the disk to be read.
 
 ## Build it
 
@@ -83,7 +103,7 @@ With `:ro` after the path it can write nothing.
 | ⇧⌘P | every command, with its keys |
 | ⌘F, ⌘G, ⇧⌘G | find, next and previous |
 | ⇧⌘F | search in all files |
-| ⇧⌘E, ⌥⌘G, ⌥⇧⌘G | explorer, source control, git graph |
+| ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
 | ⌘B | the sidebar |
 | F7, ⇧F7 | next and previous change |
 | ⌥⌘↓, ⌥⌘↑ | next and previous file |
@@ -135,6 +155,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `git.lmn`, `ignore.lmn` | reads repositories |
 | `record.lmn` | stages, discards and commits |
 | `write.lmn` | writes objects, the index and branches; shared with [limen-git](https://github.com/AlfonsoCampodonico/limen-git) |
+| `agents.lmn` | the sessions of agents, and what was said in them |
+| `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
@@ -149,6 +171,7 @@ previous change, `]` and `[` to files, and space scrolls.
 for f in *.lmn md/*.lmn page/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
 python3 dev/compare_writes.py   # the same for what it writes, in repositories it makes up
+python3 dev/agents.py   # makes the databases in test/ again
 sh dev/places.sh /tmp/places   # makes worktrees, submodules and the like to try that on
 ```
 
