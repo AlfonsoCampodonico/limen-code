@@ -22,6 +22,15 @@ pub enum State {
     Over,
 }
 
+// Where a session is open, as far as its tool says so.
+pub enum Open {
+    Nowhere,
+    // in a terminal or an editor
+    Shown,
+    // it runs on its own
+    Behind,
+}
+
 pub struct Agent {
     pub kind: Kind,
     pub id: Str,
@@ -29,9 +38,16 @@ pub struct Agent {
     // the folder it works in, and the branch it was on
     pub at: Str,
     pub branch: Str,
+    // the worktree that is a part of, where that can be seen
+    pub top: Str,
     pub state: State,
     // what it does now, or waits for
     pub doing: Str,
+    // it waits for a permission or an answer, in the middle of its turn
+    pub asks: Bool,
+    // its turn has not ended, but nothing came for long
+    pub silent: Bool,
+    pub open: Open,
     // when it last wrote something, in milliseconds, and how long ago in words
     pub moved: Int,
     pub ago: Str,
@@ -121,6 +137,15 @@ pub fn held(projects: Fs, sessions: Fs, codex: Fs, opencode: Fs) -> Homes {
     { none() with projects: there(projects), sessions: there(sessions), codex: there(codex), opencode: if opencode.exists("opencode.db") { Some(opencode.read_only()) } else { None } }
 }
 
+// Why it can't be told something now, "" when it can.
+pub fn deaf(a: Agent) -> Str {
+    if a.asks {
+        "It asks for something in the middle of its turn: answer where it runs"
+    } else if a.state == Working {
+        "It is at work: wait until its turn ends"
+    } else if a.at == "" { "It is not known where it works" } else { "" }
+}
+
 fn day() -> Int { 24 * 60 * 60 * 1000 }
 
 fn minutes(n: Int) -> Int { n * 60 * 1000 }
@@ -134,7 +159,7 @@ pub fn look(mut self: Homes, now: Int) -> List[Agent] {
     self.claude(now, mut out)
     self.rollouts(now, mut out)
     self.database(now, mut out)
-    let all = out.sort_by(|a| (-a.moved, a.id)).map(|a| { a with ago: ago(now - a.moved) })
+    let all = out.sort_by(|a| (-a.moved, a.id)).map(|a| { a with top: a.at, ago: ago(now - a.moved) })
     all.filter(|a| a.state != Over) + all.filter(|a| a.state == Over).take(plenty())
 }
 
@@ -333,7 +358,9 @@ fn claude(mut self: Homes, now: Int, mut out: List[Agent]) {
                 "" => if a.state == Working { Working } else { Waiting },
                 _ => Waiting,
             }
-            if status == "waiting" {
+            a.open = if word(v, "kind") == "bg" { Behind } else { Shown }
+            a.asks = status == "waiting"
+            if a.asks {
                 a.doing = "asks: {if word(v, "waitingFor") != "" { word(v, "waitingFor") } else { a.doing }}"
             } else if a.state == Waiting { a.doing = "" }
             // one that was not closed as it should be
@@ -381,12 +408,12 @@ fn find(mut self: Homes, projects: Fs, id: Str, at: Str) -> Str {
 }
 
 fn blank(kind: Kind, id: Str, path: Str, moved: Int) -> Agent {
-    Agent { kind: kind, id: id, title: "", at: "", branch: "", state: Waiting, doing: "", moved: moved, ago: "", path: path }
+    Agent { kind: kind, id: id, title: "", at: "", branch: "", top: "", state: Waiting, doing: "", asks: false, silent: false, open: Nowhere, moved: moved, ago: "", path: path }
 }
 
 // One for the tests of what shows them.
 pub fn made_up(id: Str, title: Str, at: Str, state: State, doing: Str) -> Agent {
-    { blank(Claude, id, "", 0) with title: title, at: at, state: state, doing: doing, ago: "3 min" }
+    { blank(Claude, id, "", 0) with title: title, at: at, top: at, state: state, doing: doing, ago: "3 min" }
 }
 
 // What a file says of its session, read again only when it is another.
@@ -507,7 +534,7 @@ fn rollouts(mut self: Homes, now: Int, mut out: List[Agent]) {
             // one that another agent has started, or with nothing asked yet
             if a.title == "" { continue }
             let state = guess(a.state == Working, quiet)
-            out.push({ a with state: state, doing: if state == Working { a.doing } else { "" } })
+            out.push({ a with state: state, silent: a.state == Working && state != Working, doing: if state == Working { a.doing } else { "" } })
         }
     }
 }
@@ -598,7 +625,7 @@ fn database(mut self: Homes, now: Int, mut out: List[Agent]) {
         let quiet = now - a.moved
         if quiet > day() { continue }
         let state = guess(a.state == Working, quiet)
-        out.push({ a with state: state, doing: if state == Working { a.doing } else { "" } })
+        out.push({ a with state: state, silent: a.state == Working && state != Working, doing: if state == Working { a.doing } else { "" } })
     }
 }
 

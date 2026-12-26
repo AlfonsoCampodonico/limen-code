@@ -30,10 +30,12 @@ fn main(root: Root) -> Result[(), Str] {
     let Some(d) = work.open(there, at, root.clock, if args.contains("alone") { ground.none() } else { held }, inbox) else { return Err("nothing to open") }
     let mut d = d
     let mut e = work.ears(agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode")))
+    e.held = held
     let now = root.clock.now_ms().value()
     let tell: Option[fn(json.Value) -> Result[json.Value, Str]] = if args.contains("helped") { Some(|ask: json.Value| gitwork.answer(root.exec, root.fs, (top, root.fs), ask, |_| ())) } else { None }
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
+    if tell.is_some() { app.step(mut a, app.Msg.Helped(true)) }
     settle(mut a, mut d, mut e, now, tell, inbox)
     for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone" && s != "helped") {
         let start = root.clock.now_ns()

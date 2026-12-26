@@ -4,6 +4,7 @@
 //   limen run limen_code.lmn --grant fs=REPO       start with one
 use agents
 use app
+use errands
 use ui
 use work
 
@@ -25,9 +26,12 @@ fn main(root: Root) -> Result[(), IoError] {
     let asks: Chan[app.Ask] = channel(4096)
     let inbox: Chan[app.Msg] = channel(0)
     let closed: Chan[()] = channel(0)
+    // other programs are started by one beside this, where there is one
+    let runner = errands.new()
     let end: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g until closed.recv() {
-        g.go(|| work.run(root.ui, root.clock, here, homes, asks, inbox))
+        g.go(|| work.run(root.ui, root.clock, here, homes, runner, asks, inbox))
+        g.go(|| runner.serve(root.stdin, root.stdout))
         let mut state = app.first()
         while true {
             let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {

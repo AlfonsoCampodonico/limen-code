@@ -1,0 +1,9 @@
+#!/bin/sh
+# What the Finder starts: the window, and beside it the runner, which starts
+# other programs for it (errands.lmn). A pipe each way joins them. The window
+# takes this process's place, or the Dock would not know it.
+here=$(cd "$(dirname "$0")" && pwd)
+dir=$(mktemp -d "${TMPDIR:-/tmp}/limen-code.XXXXXX") && mkfifo -m 600 "$dir/ask" "$dir/tell" ||
+  exec "$here/limen-code-window" "$@" < /dev/null
+/bin/sh "$here/../Resources/runner/start" "$dir" < /dev/null > /dev/null 2>&1 &
+exec "$here/limen-code-window" "$@" > "$dir/ask" < "$dir/tell"

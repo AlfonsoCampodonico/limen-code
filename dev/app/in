@@ -1,0 +1,6 @@
+#!/bin/sh
+# in PROGRAM FOLDER ARGS...: starts a program in a folder
+program=$1
+cd "$2" || exit 126
+shift 2
+exec "$program" "$@"

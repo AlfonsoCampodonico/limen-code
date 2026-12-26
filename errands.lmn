@@ -1,0 +1,136 @@
+// What the window has other programs do, for it can start none itself: Limen
+// lets no program have both that and the folders its user picks, and what it
+// started would be held to its own sandbox. So a second program without a
+// window, runner.lmn, starts them. The two talk through a pipe each way, a line
+// of JSON at a time:
+//
+//   {"id": 7, "do": "notify", ...}    something to do
+//   {"id": 7, "stop": true}           no longer
+//   {"id": 7, "out": ...}             said in between
+//   {"id": 7, "ok": ...}              done
+//   {"id": 7, "err": "why"}           not done
+//
+// The runner does what is on its own short list. No command line is ever sent.
+// The first line it sends is {"ready": true}: until then, and where there is
+// no runner, as in `limen run`, nothing can be asked.
+use json
+
+struct Wait {
+    say: fn(json.Value),
+    end: fn(Result[json.Value, Str]),
+}
+
+// The window's end, which tasks can share.
+pub struct Errands {
+    // whether there is a runner
+    pub ready: fn() -> Bool,
+    // Has something done, and gives its number, to stop it by. What is said in
+    // between and what comes of it are passed on by the task that listens, so
+    // both must be quick with it.
+    pub send: fn(Str, List[(Str, json.Value)], fn(json.Value), fn(Result[json.Value, Str])) -> Int,
+    pub stop: fn(Int),
+    // takes a line from the runner
+    hear: fn(Str),
+    // the next line for it
+    next: fn() -> Option[Str],
+    // the runner is gone
+    end: fn(),
+}
+
+pub fn new() -> Errands {
+    let ready = shared(false)
+    let last = atomic(0)
+    let waits: Shared[Map[Int, Wait]] = shared(map())
+    let lines: Chan[Str] = channel(1024)
+    Errands {
+        ready: || ready.get(),
+        send: |what, with, say, end| {
+            let id = last.add(1)
+            if ready.get() {
+                let _ = waits.update(|w| put(w, id, Wait { say: say, end: end }))
+                lines.send(line([("id", json.Value.Int(id)), ("do", json.Value.Str(what))] + with))
+            } else {
+                end(Err("This app was started without what runs other programs"))
+            }
+            id
+        },
+        stop: |id| if waits.get().contains(id) { lines.send(line([("id", json.Value.Int(id)), ("stop", json.Value.Bool(true))])) },
+        hear: |s| if let Ok(v) = json.parse(s) {
+            if v.get("ready").is_some() { ready.set(true) }
+            if let Some(id) = v.get("id").flat_map(|x| x.as_int()) && let Some(w) = waits.get().get(id) {
+                match v.get("out") {
+                    Some(x) => (w.say)(x),
+                    None => {
+                        let _ = waits.update(|w| without(w, id))
+                        (w.end)(match v.get("err") {
+                            Some(why) => Err(why.as_str() ?? "it failed"),
+                            None => Ok(v.get("ok") ?? json.Value.Null),
+                        })
+                    },
+                }
+            }
+        },
+        next: || lines.recv(),
+        end: || {
+            ready.set(false)
+            let left = waits.get()
+            waits.set(map())
+            for w in left.values() { (w.end)(Err("What runs other programs has stopped")) }
+        },
+    }
+}
+
+fn put(w: Map[Int, Wait], id: Int, x: Wait) -> Map[Int, Wait] {
+    let mut w = w
+    w[id] = x
+    w
+}
+
+fn without(w: Map[Int, Wait], id: Int) -> Map[Int, Wait] {
+    let mut w = w
+    w.remove(id)
+    w
+}
+
+// Passes on what is asked and what is answered, until the runner is gone.
+pub fn serve(self: Errands, from: Stdin, to: Stdout) {
+    let gone: Chan[()] = channel(0)
+    let _ = group g interleaved until gone.recv() {
+        g.go(|| {
+            while let Some(s) = (self.next)() { to.print(s) }
+        })
+        while let Some(s) = from.read_line() { (self.hear)(s) }
+        gone.close()
+    }
+    (self.end)()
+}
+
+// An object as one line.
+pub fn line(fields: List[(Str, json.Value)]) -> Str { json.stringify(json.Value.Obj(fields.map(|f| json.field(f.0, f.1)))) }
+
+test "what comes back, by its number" {
+    let e = new()
+    let heard: Shared[List[Str]] = shared([])
+    let note = |s: Str| {
+        let _ = heard.update(|l| l + [s])
+    }
+    let ask = |name: Str| (e.send)(name, [], |v| note("{name} says {v.as_str() ?? ""}"), |r| note(match r {
+        Ok(v) => "{name} ends {v.as_int() ?? 0}",
+        Err(why) => "{name} fails: {why}",
+    }))
+    let _ = ask("early")
+    assert_eq(heard.get().len(), 1)
+    (e.hear)("\{\"ready\": true\}")
+    assert((e.ready)())
+    let (a, b) = (ask("a"), ask("b"))
+    (e.hear)("\{\"id\": {b}, \"out\": \"half\"\}")
+    (e.hear)("\{\"id\": {b}, \"ok\": 3\}")
+    (e.hear)("\{\"id\": {b}, \"ok\": 4\}")
+    (e.hear)("no json")
+    (e.hear)("\{\"id\": {a}, \"err\": \"no\"\}")
+    assert_eq(heard.get().skip(1), ["b says half", "b ends 3", "a fails: no"])
+    let _ = ask("c")
+    (e.end)()
+    assert(!(e.ready)())
+    assert_eq(heard.get().last(), Some("c fails: What runs other programs has stopped"))
+}

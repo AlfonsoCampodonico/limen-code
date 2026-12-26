@@ -1,0 +1,28 @@
+#!/bin/sh
+# start DIR: the runner, with the environment of the user's own shell. The
+# Finder gives an app almost none: not where Homebrew's programs are, nor what
+# the shell's files set. DIR has the two pipes, and is removed at the end.
+dir=$1
+cd "$(dirname "$0")" || exit 1
+# held open both ways until the runner has them, so that nobody waits for it
+exec 3<> "$dir/ask" 4<> "$dir/tell"
+mkdir -m 700 "$dir/scratch"
+export LIMEN_CODE_DIR="$dir" LIMEN_CODE_RUN="$PWD/run"
+"${SHELL:-/bin/zsh}" -ilc 'exec "$LIMEN_CODE_RUN"' < /dev/null > /dev/null 2>&1 3<&- 4<&- &
+shell=$!
+# a shell that asks something, or stops on its way, is not waited for
+n=0
+while [ ! -e "$dir/started" ] && [ $n -lt 100 ] && kill -0 $shell 2> /dev/null; do
+  sleep 0.1
+  n=$((n + 1))
+done
+if [ ! -e "$dir/started" ]; then
+  kill -9 $shell 2> /dev/null
+  ./run 3<&- 4<&- &
+  sleep 1
+fi
+rm -f "$dir/ask" "$dir/tell"
+# or neither would see the other end
+exec 3<&- 4<&-
+wait
+rm -rf "$dir"

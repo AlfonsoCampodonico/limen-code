@@ -1,0 +1,69 @@
+// Says something to an agent, by the command that its tool has for that. Each
+// goes on with a session by its name, in the folder that it works in, and with
+// what its user has let it do: nothing here gives an agent more.
+use json
+
+// {"kind", "session", "at", "text"}, and "again" for a session of Claude Code
+// that runs in the background, whose process has to end before it goes on.
+// Ok says what the user should know, "" for nothing.
+pub fn reply(exec: Exec, ask: json.Value) -> Result[json.Value, Str] {
+    let of = |key: Str| ask.get(key).flat_map(|x| x.as_str()) ?? ""
+    let (session, at, text) = (of("session"), of("at"), of("text"))
+    if !is_name(session) || !at.starts_with("/") || text.trim() == "" { return Err("it is not known where that goes") }
+    let run = |program: Str, args: List[Str]| {
+        let r = exec.run("./in", [program, at] + args).map_error(|e| e.message())?
+        if r.code == 0 { Ok(r.stdout) } else { Err(why(program, r)) }
+    }
+    match of("kind") {
+        "Claude Code" => {
+            if ask.get("again").flat_map(|x| x.as_bool()) ?? false {
+                let _ = run("claude", ["stop", session.slice(0, 8)])?
+            }
+            // it goes on in the background. One that is open in a terminal is
+            // left as it is, and a copy goes on
+            let said = run("claude", ["--bg", "--resume", session, "--", text])?
+            Ok(json.Value.Str(copy(said)))
+        },
+        "Codex" => {
+            let _ = run("codex", ["exec", "resume", session, "--", text])?
+            Ok(json.Value.Str(""))
+        },
+        "OpenCode" => {
+            // it puts marks around a text that has spaces in it, but not
+            // around words
+            let _ = run("opencode", ["run", "--session", session, "--"] + text.split(" "))?
+            Ok(json.Value.Str(""))
+        },
+        _ => Err("it is not known how to reply to that"),
+    }
+}
+
+// Such as the tools make them, and never an option.
+fn is_name(s: Str) -> Bool {
+    s != "" && !s.starts_with("-") && s.to_bytes().to_list().all(|c| c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95)
+}
+
+// The name of the copy that Claude Code made, if it says that it made one.
+fn copy(said: Str) -> Str {
+    for l in said.lines() {
+        if let Some(at) = l.index_of("started a copy as ") {
+            return l.slice(at + 18, l.len()).split(".")[0].trim()
+        }
+    }
+    ""
+}
+
+fn why(program: Str, r: ProcessOutput) -> Str {
+    if r.code == 127 { return "{program} is not installed, or not where your shell finds it" }
+    if r.code == 126 { return "the folder that it works in is not there any more" }
+    let said = if r.stderr.trim() != "" { r.stderr } else { r.stdout }.trim().lines().filter(|l| l.trim() != "")
+    said.last().map(|l| "{program}: {l.trim()}") ?? "{program} ended with {r.code}"
+}
+
+test "what a tool answers" {
+    assert_eq(copy("note: session 86e2d7b7 is open in another Claude Code process, so this started a copy as 7fc2ba75. The original conversation is unchanged.\nbackgrounded\n"), "7fc2ba75")
+    assert_eq(copy("backgrounded · ed8155e6\n"), "")
+    assert(is_name("ses_d4cda46a9ffetyYXzFgYHgaERj") && is_name("01a2b325-b419-7d80-884f-7bf0503df5f7"))
+    assert(!is_name("--last") && !is_name("a b") && !is_name("") && !is_name("a/../b"))
+    assert_eq(why("codex", ProcessOutput { code: 1, stdout: "", stderr: "one\nno such session\n\n" }), "codex: no such session")
+}

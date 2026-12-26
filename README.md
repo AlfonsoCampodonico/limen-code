@@ -40,15 +40,16 @@ Apple silicon comes first.
   one *Take ours*, *Take both* and *Take theirs*, which ⌘Z takes back. A file that one
   side deleted is kept or deleted as a whole.
 - **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
-  Mac: which ones work, which wait for you, and those of today. A press shows
-  what was said as a page that follows along, with each change as a diff, and
-  *Open Changes* goes to all that is changed in the folder the agent works in.
+  Mac under the worktree they are in, first where one waits for you, and then
+  those of today. A press shows what was said as a page that follows along, with
+  each change as a diff, and *Open Changes* goes to all that is changed in the
+  folder the agent works in. A notification says when one comes to wait, and
+  *Reply…* (⌥⌘R) says something to it.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It does not push, pull or switch branches, only looks at agents and does not
-talk to them, and has no terminal and no extensions.
+It does not push, pull or switch branches, has no terminal and no extensions.
 
 ## What it may do
 
@@ -56,16 +57,23 @@ A Limen program can do only what it is granted, and macOS's sandbox holds it
 to that. This one is granted a window, the folder you pick in the system's
 dialog, and the clipboard. It writes there only the files you save, make or
 discard, the worktrees you ask for, and in `.git` only what these and staging
-and committing need. It has no network and
-starts no other program, `git` included: [git.lmn](git.lmn) reads `.git`
-itself, [record.lmn](record.lmn) and [write.lmn](write.lmn) write to it, and
-[diff.lmn](diff.lmn) compares the files.
+and committing need. It has no network and can start no other program:
+[git.lmn](git.lmn) reads `.git` itself, [record.lmn](record.lmn) and
+[write.lmn](write.lmn) write to it, and [diff.lmn](diff.lmn) compares the files.
 
 They take git's own locks and move whole files into place, so git can be at
 work in the repository too. `dev/compare_writes.py` does the same random
 changes with git and with this app, and holds the results against each other.
 
-Of an agent it reads the files of its sessions, and nothing before you pick
+What takes another program is started by a second one beside the window,
+[runner.lmn](runner.lmn). It is not held by the sandbox, as what it starts needs
+your files, your settings and the network. What holds it is a short list. It can
+start `git`, `claude`, `codex`, `opencode` and what shows a notification, and
+nothing else, and the window can ask only for what [gitwork.lmn](gitwork.lmn)
+and [replies.lmn](replies.lmn) know, not for a command. An agent that you reply
+to goes on as it does in a terminal, with the permissions you gave it there.
+
+Of an agent the window reads the files of its sessions, and nothing before you pick
 the folder they are in: `~/.claude`, `~/.codex` or `~/.local/share/opencode`
 (⇧⌘. shows such folders in the dialog). It sends them nowhere, and writes
 nothing there. It is asked for again each time the app starts, unless the app
@@ -80,6 +88,13 @@ are open and busy. Codex and OpenCode do not, so a turn of theirs that has not
 ended counts as at work until it was quiet for ten minutes, and as waiting for
 you for an hour. What Codex does within the ChatGPT app is listed too, where that
 keeps it in `~/.codex`; chats with ChatGPT are not on the disk to be read.
+
+A reply starts the agent's own command: `claude --bg --resume`,
+`codex exec resume` or `opencode run --session`. A session of Claude Code that
+is open in a terminal stays there as it is, and a copy of it goes on with your
+reply. One that asks for a permission has to be answered where it runs. Codex
+and OpenCode do not say whether a window of theirs has a session open: such a
+window does not show the reply.
 
 ## Build it
 
@@ -110,6 +125,7 @@ With `:ro` after the path it can write nothing.
 | ⌘F, ⌘G, ⇧⌘G | find, next and previous |
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
+| ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
 | ⌘B | the sidebar |
 | F7, ⇧F7 | next and previous change |
 | ⌥⌘↓, ⌥⌘↑ | next and previous file |
@@ -165,6 +181,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `record.lmn` | stages, discards and commits |
 | `write.lmn` | writes objects, the index and branches; shared with [limen-git](https://github.com/AlfonsoCampodonico/limen-git) |
 | `agents.lmn` | the sessions of agents, and what was said in them |
+| `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
+| `replies.lmn` | says something to an agent |
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |

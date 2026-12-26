@@ -107,6 +107,12 @@ pub struct App {
     agents: List[agents.Agent],
     lacks: List[agents.Kind],
     met: Bool,
+    // whether other programs can be started, which it takes to reply to them
+    // and to notify, and whether to do that
+    helped: Bool,
+    notifies: Bool,
+    // the start of the name of a session to show once it is there
+    awaited: Str,
     // whether the worker looks at them, and which conversations it is to follow
     watched: (Bool, List[(agents.Kind, Str)]),
     // how a conversation is shown
@@ -167,6 +173,8 @@ enum What {
     Who(Commit),
     // the branch of a new worktree
     Branch,
+    // what to say to an agent
+    Answer(agents.Kind, Str),
 }
 
 struct Choice {
@@ -298,6 +306,10 @@ pub enum Ask {
     Watch(Bool, List[(agents.Kind, Str)]),
     // one of those now
     Listen(agents.Kind, Str),
+    // something to say to an agent that works in a folder, and whether what
+    // runs of it is to end first; and a notification
+    Tell(agents.Kind, Str, Str, Str, Bool),
+    Notify(Str, Str),
     // the repository that this folder is in
     EnterTop(Str),
 }
@@ -388,6 +400,17 @@ pub enum Msg {
     ItsChanges(Str),
     // answers
     Agents(List[agents.Agent], List[agents.Kind]),
+    // whether other programs can be started
+    Helped(Bool),
+    // what is typed for an agent, that it is to be sent, and what came of it:
+    // the name of a copy that goes on in its place, or why not
+    Reply(agents.Kind, Str),
+    Say(agents.Kind, Str, Str),
+    Went(Result[Str, Str]),
+    // whether to notify when one waits
+    Notifies,
+    // to the conversation of the next that waits
+    NextWaiting,
     Opened(Str, Bool),
     Away(Str),
     Found(git.Status),
@@ -475,6 +498,9 @@ pub fn first() -> App {
         agents: [],
         lacks: agents.every(),
         met: false,
+        helped: false,
+        notifies: true,
+        awaited: "",
         watched: (false, []),
         talked: Page,
         seeking: false,
@@ -719,15 +745,28 @@ fn agent_places(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
     let some = a.agents.filter(|x| has(x.title, q) || has(x.at, q) || has(x.branch, q) || has(agents.called(x.kind), q))
-    for (title, state) in [("Working", agents.State.Working), ("Waiting for You", agents.State.Waiting), ("Earlier Today", agents.State.Over)] {
-        let these = some.filter(|x| x.state == state)
-        if these.is_empty() { continue }
-        let key = "agents:{title}"
+    let part = |title: Str, key: Str, these: List[agents.Agent], note: fn(agents.Agent) -> Str, mut out: List[(ui.Place, Act)]| {
         let open = !a.shut.contains(key)
-        out.push((ui.Fold(open, ui.Section("{title} ({these.len()})")), Turn(key)))
-        if !open { continue }
-        for x in these { out.push((ui.WithMenu(ui.Noted(x.title, agent_note(x))), To(Talk(x.kind, x.id)))) }
+        out.push((ui.Fold(open, ui.Section(title)), Turn(key)))
+        if open {
+            for x in these { out.push((ui.WithMenu(ui.Noted(x.title, note(x))), To(Talk(x.kind, x.id)))) }
+        }
     }
+    // those at work or waiting stand under their worktree: first where one waits
+    let live = some.filter(|x| x.state != agents.State.Over)
+    let mut tops: List[Str] = []
+    for x in live {
+        if !tops.contains(x.top) { tops.push(x.top) }
+    }
+    let waits = |top: Str| live.count(|x| x.top == top && x.state == agents.State.Waiting)
+    for top in tops.sort_by(|t| (waits(t) == 0, tree_name(t, tops), t)) {
+        let these = live.filter(|x| x.top == top)
+        let branch = these.map(|x| x.branch).find(|b| b != "") ?? ""
+        let title = [if top == "" { "Elsewhere" } else { tree_name(top, tops) }, branch, if waits(top) == 0 { "" } else { "{waits(top)} waiting" }].filter(|w| w != "").join(", ")
+        part(title, "agents:{top}", these.filter(|x| x.state == agents.State.Waiting) + these.filter(|x| x.state != agents.State.Waiting), tree_note, mut out)
+    }
+    let over = some.filter(|x| x.state == agents.State.Over)
+    if over.len() > 0 { part("Earlier Today ({over.len()})", "agents:", over, agent_note, mut out) }
     if out.is_empty() && a.lacks.len() < agents.every().len() {
         out.push((ui.Section(if !a.met { "Looking…" } else if q != "" { "No such agents" } else { "No agents today" }), Stay))
     }
@@ -736,6 +775,35 @@ fn agent_places(a: App) -> List[(ui.Place, Act)] {
         for k in a.lacks { out.push((ui.Place(ui.Folder, "{agents.called(k)}…"), Meeting(k))) }
     }
     out
+}
+
+// What to call a worktree, among others: some of the folders it is in too, when
+// two are called the same.
+fn tree_name(top: Str, all: List[Str]) -> Str {
+    let mut n = 1
+    let parts = top.split("/")
+    let last = |s: Str, n: Int| {
+        let p = s.split("/")
+        p.skip((p.len() - n).max(0)).join("/")
+    }
+    while n < parts.len() - 1 && all.any(|o| o != top && last(o, n) == last(top, n)) { n = n + 1 }
+    last(top, n)
+}
+
+// What to say when an agent has come to wait, as its title and a text.
+fn notice(was: agents.Agent, x: agents.Agent) -> Option[(Str, Str)] {
+    if x.state != agents.State.Waiting || !(was.state == agents.State.Working || x.asks && !was.asks) { return None }
+    let what = if x.asks { x.doing } else if x.silent { "quiet for {x.ago}" } else { "its turn has ended" }
+    Some(("{agents.called(x.kind)} waits in {base(x.top)}", "{x.title}: {what}"))
+}
+
+// Its second line under the name of its worktree.
+fn tree_note(x: agents.Agent) -> Str {
+    let inner = if x.at != x.top && x.at.starts_with("{x.top}/") { x.at.slice(x.top.len() + 1, x.at.len()) } else { "" }
+    let what = if x.asks { x.doing } else if x.state == agents.State.Working {
+        if x.doing == "" { "thinking" } else { x.doing }
+    } else if x.silent { "quiet for {x.ago}" } else { "waits, {x.ago}" }
+    [agents.called(x.kind), inner, what].filter(|w| w != "").join(", ")
 }
 
 fn agent_note(x: agents.Agent) -> Str {
@@ -891,7 +959,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Action(ui.Icon.Up, "Previous Change", Before),
         ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
-    ] + if reads(a) {
+    ] + (if a.helped && let Some(x) = shown_agent(a) { [ui.Action(ui.Compose, "Reply", Reply(x.kind, x.id))] } else { [] }) + if reads(a) {
         [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split), ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole)]
@@ -974,6 +1042,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
             [
                 ui.Item("Open Conversation", "", Reveal(Talk(kind, id))),
                 usable(at != "", ui.Item("Open Changes", "", ItsChanges(at))),
+                usable(a.helped, ui.Item("Reply…", "", Reply(kind, id))),
                 ui.Line,
                 usable(at != "", ui.Item("Copy Folder's Path", "", Put(at))),
                 ui.Item("Copy Session ID", "", Put(id)),
@@ -1077,6 +1146,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let line = Command { title: "", keys: "", on: false, ticked: None, does: None }
     let folder = a.name != ""
     let shown = a.tabs.get(a.at)
+    let talk = shown.flat_map(|t| agent_of(a, t.of))
     let tab = shown.is_some()
     let path = this_file(a)
     let free = free_section(a).is_some()
@@ -1164,6 +1234,12 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
             c("New Worktree…", "", a.head.commit != "", Field(Branch)),
+        ]),
+        ("Agent", [
+            c("Reply…", "alt+R", a.helped && talk.is_some(), if let Some(x) = talk { Reply(x.kind, x.id) } else { Show(Side.Agents) }),
+            c("Next One That Waits", "alt+W", a.agents.any(|x| x.state == agents.State.Waiting), NextWaiting),
+            line,
+            Command { title: "Notify When One Waits", keys: "", on: a.helped, ticked: Some(a.helped && a.notifies), does: Some(Notifies) },
         ]),
         ("Go", [
             c("Go to Line…", "=:", tab, Quick(":")),
@@ -1896,6 +1972,18 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             } else {
                 [said("Your name and mail for commits, as Ada Lovelace <ada@example.com>")]
             }
+        },
+        Answer(kind, id) => {
+            let Some(x) = agent_of(a, Talk(kind, id)) else { return [said("This session is not there any more")] }
+            let why = agents.deaf(x)
+            if why != "" { return [said(why)] }
+            // what can be known only of Claude Code
+            let how = if kind != agents.Kind.Claude {
+                [said("A window of {agents.called(kind)} that has it open does not show this")]
+            } else if x.open == agents.Open.Shown {
+                [said("It is open elsewhere, and stays as it is there: a copy of it goes on")]
+            } else { [] }
+            [if line == "" { said("Type what to say to {agents.called(kind)} in {base(x.at)}") } else { one("Send to {agents.called(kind)} in {base(x.at)}", Say(kind, id, line)) }] + how
         },
         Branch => {
             let path = tree_path(a, line)
@@ -3174,13 +3262,13 @@ pub fn step(mut a: App, m: Msg) {
     prepare(mut a)
 }
 
-// The agents are looked at only while something of them is shown.
+// The agents are looked at while something of them is shown, or to notify.
 fn watch(mut a: App) {
     let mut talks: List[(agents.Kind, Str)] = []
     for t in a.tabs {
         if let Talk(kind, id) = t.of { talks.push((kind, id)) }
     }
-    let now = (a.side == Side.Agents && !a.hidden || talks.len() > 0, talks)
+    let now = (a.side == Side.Agents && !a.hidden || talks.len() > 0 || a.helped && a.notifies, talks)
     if now == a.watched { return }
     a.watched = now
     a.asks.push(Watch(now.0, now.1))
@@ -3242,9 +3330,44 @@ fn act_on(mut a: App, m: Msg) {
             a.asks.push(EnterTop(path))
         },
         Agents(some, lacks) => {
+            if a.met && a.helped && a.notifies {
+                for x in some {
+                    if let Some(was) = a.agents.find(|w| w.kind == x.kind && w.id == x.id) && let Some((title, text)) = notice(was, x) { a.asks.push(Notify(title, text)) }
+                }
+            }
             a.agents = some
             a.lacks = lacks
             a.met = true
+            if a.awaited != "" && let Some(x) = some.find(|x| x.id.starts_with(a.awaited)) {
+                a.awaited = ""
+                go_to(mut a, Talk(x.kind, x.id))
+            }
+        },
+        Helped(yes) => { a.helped = yes },
+        Notifies => { a.notifies = !a.notifies },
+        Reply(kind, id) => act_on(mut a, Field(Answer(kind, id))),
+        Say(kind, id, text) => if let Some(x) = agent_of(a, Talk(kind, id)) && agents.deaf(x) == "" {
+            // a process that waits behind has to end before its session goes on
+            a.asks.push(Tell(kind, id, x.at, text, x.open == agents.Open.Behind))
+            a.said = "Sent to {agents.called(kind)} in {base(x.at)}"
+        },
+        Went(came) => match came {
+            Ok(copy) => if copy != "" {
+                a.awaited = copy
+                a.said = "A copy of it goes on, as it is open elsewhere"
+            },
+            Err(why) => {
+                a.said = ""
+                a.trouble = "Not sent, or broken off: {why}"
+            },
+        },
+        NextWaiting => {
+            let all = a.agents.filter(|x| x.state == agents.State.Waiting)
+            let at = a.tabs.get(a.at).flat_map(|t| all.with_index().find(|p| Talk(p.1.kind, p.1.id) == t.of)).map(|p| p.0) ?? -1
+            if all.len() > 0 {
+                let x = all[(at + 1) % all.len()]
+                go_to(mut a, Talk(x.kind, x.id))
+            }
         },
         Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else {
             a.entering = None
@@ -3446,7 +3569,7 @@ fn act_on(mut a: App, m: Msg) {
         Opened(name, is_repo) => {
             // the conversations stay, as they are of no folder
             let tabs = a.tabs.filter(|t| is_talk(t.of))
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, watched: a.watched, talked: a.talked, reveal: a.seeking }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, awaited: a.awaited, watched: a.watched, talked: a.talked, reveal: a.seeking }
         },
         Away(path) => {
             a.away = path
@@ -4115,8 +4238,8 @@ test "the agents, what one said, and what it changed" {
     let one = |id: Str, title: Str, state: agents.State, doing: Str| agents.made_up(id, title, "/r/demo", state, doing)
     let some = [one("a", "Fix the port", Working, "Bash: make"), one("b", "Bump it", Waiting, ""), one("c", "Old", Over, "")]
     t.tell(Msg.Agents(some, [agents.Kind.Codex, agents.Kind.OpenCode]))
-    assert(lists(t.state, "Working (1)") && lists(t.state, "Waiting for You (1)") && lists(t.state, "Earlier Today (1)"))
-    assert(lists(t.state, "Claude Code, demo, Bash: make") && lists(t.state, "Claude Code, demo, 3 min"))
+    assert(lists(t.state, "demo, 1 waiting") && lists(t.state, "Earlier Today (1)"))
+    assert(lists(t.state, "Claude Code, Bash: make") && lists(t.state, "Claude Code, waits, 3 min") && lists(t.state, "Claude Code, demo, 3 min"))
     assert(!lists(t.state, "Claude Code…"))
     t.tell(Query("bump"))
     assert(lists(t.state, "Bump it") && !lists(t.state, "Fix the port"))
@@ -4158,4 +4281,64 @@ test "the agents, what one said, and what it changed" {
     // with nothing of them in sight nobody looks at them
     t.tell(CloseTab(0))
     assert_eq(t.state.asks.last(), Some(Watch(false, [])))
+}
+
+test "agents by worktree, and those that wait first" {
+    let mut t = began()
+    let one = |id: Str, at: Str, state: agents.State| agents.made_up(id, "T{id}", at, state, "")
+    t.tell(Show(Side.Agents))
+    t.tell(Msg.Agents([one("a", "/w/x/app", Working), one("b", "/w/y/app", Waiting), { one("c", "/w/y/app/sub", Working) with top: "/w/y/app", branch: "topic" }, one("d", "/w/z", Over)], []))
+    let titles = t.state.list.map(|p| "{p.0}").map(|s| s.split("\"").get(1) ?? "")
+    assert_eq(titles, ["y/app, topic, 1 waiting", "Tb", "Tc", "x/app", "Ta", "Earlier Today (1)", "Td"])
+    assert(lists(t.state, "Claude Code, sub, thinking"))
+    assert(t.menu("Next One That Waits"))
+    assert_eq(t.state.tabs.last().map(|x| x.of), Some(Talk(agents.Kind.Claude, "b")))
+}
+
+test "a word to an agent, and a notification when one waits" {
+    let mut t = began()
+    let one = |state: agents.State| agents.made_up("abcdef-1", "Fix it", "/r/demo", state, "")
+    t.tell(Show(Side.Agents))
+    t.tell(Msg.Agents([one(Working)], []))
+    let of = Talk(agents.Kind.Claude, "abcdef-1")
+    t.tell(Reveal(of))
+    // not where nothing can be started
+    assert(!t.click("Reply") && !t.menu("Reply…"))
+    t.tell(Helped(true))
+    t.tell(Msg.Agents([one(Waiting)], []))
+    assert_eq(t.state.asks.last(), Some(Notify("Claude Code waits in demo", "Fix it: its turn has ended")))
+    let asked = t.state.asks.len()
+    t.tell(Msg.Agents([{ one(Waiting) with asks: true, doing: "asks: permission" }], []))
+    assert_eq(t.state.asks.last(), Some(Notify("Claude Code waits in demo", "Fix it: asks: permission")))
+    t.tell(Msg.Agents([{ one(Waiting) with asks: true, doing: "asks: permission" }], []))
+    assert_eq(t.state.asks.len(), asked + 1)
+    // it hears nothing while it asks or works
+    let type_in = |mut t: ui.Trial[App, Msg], s: Str| hears(mut t, ui.Edited(s, s.len(), s.len()))
+    assert(t.click("Reply"))
+    type_in(mut t, "go on")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.len(), asked + 1)
+    t.tell(Msg.Agents([{ one(Waiting) with open: agents.Open.Shown }], []))
+    t.tell(Reply(agents.Kind.Claude, "abcdef-1"))
+    type_in(mut t, "go on")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Tell(agents.Kind.Claude, "abcdef-1", "/r/demo", "go on", false)))
+    assert(t.state.over.is_none())
+    // the copy is shown once it is there
+    t.tell(Went(Ok("12345678")))
+    t.tell(Msg.Agents([one(Waiting), agents.made_up("12345678-9", "Fix it", "/r/demo", Working, "")], []))
+    assert_eq(t.state.tabs.get(t.state.at).map(|x| x.of), Some(Talk(agents.Kind.Claude, "12345678-9")))
+    t.tell(Went(Err("claude is not installed")))
+    assert(status(t.state).contains("claude is not installed"))
+    // no more of them, once that is off, also in another folder
+    assert(t.menu("Notify When One Waits"))
+    t.tell(Opened("other", true))
+    assert(t.state.helped)
+    let asked = t.state.asks.len()
+    t.tell(Msg.Agents([one(Working)], []))
+    t.tell(Msg.Agents([one(Waiting)], []))
+    assert(!t.state.asks.skip(asked).any(|x| match x {
+        Notify(..) => true,
+        _ => false,
+    }))
 }

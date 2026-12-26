@@ -1,0 +1,13 @@
+#!/bin/sh
+# The runner itself, with all the programs that it may start.
+cd "$(dirname "$0")" || exit 1
+dir=$LIMEN_CODE_DIR
+# by their names, as some shells close what they were given
+exec < "$dir/ask" > "$dir/tell"
+: > "$dir/started"
+unset LIMEN_CODE_DIR LIMEN_CODE_RUN
+# what is asked for in a terminal fails, as there is none
+export GIT_TERMINAL_PROMPT=0
+exec ./limen-code-runner --no-sandbox --grant fs=/ --grant 'env=*' --grant exec=git \
+  --grant 'exec=./in claude|codex|opencode' --grant exec=./notify \
+  -- "$dir/scratch"

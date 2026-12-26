@@ -23,7 +23,11 @@ to the reader of `.git`.
   file is moved into place whole. What git would run or knows from elsewhere,
   as hooks and signing, is looked for and asked about, not passed over.
 - **Agents are read from their files**, as `.git` is: no network and no program
-  asked. Only the folders that were picked, and only while they are shown.
+  asked. Only the folders that were picked.
+- **Other programs are started beside the window**, by one that knows a short
+  list of what to do. Limen lets no program both start others and have the
+  folders its user picks, and what it starts would be held to its sandbox. Two
+  pipes join them, so neither needs the network or a file.
 - **VSCode's layout and keys**, where a Mac's menus can have them.
 - **Myers' algorithm** in linear space, after lines found on one side only are
   set aside, with a limit on how long it looks for the shortest answer. Changes
@@ -43,7 +47,8 @@ to the reader of `.git`.
 9. Worktrees, submodules, bare repositories and borrowed objects.
 10. Staging, discarding and committing.
 11. Making and removing worktrees.
-12. The agents at work on this computer, to look at.
+12. The agents at work on this computer, by worktree, with a notification when
+    one waits, and to reply to.
 
 ## Next
 

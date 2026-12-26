@@ -4,6 +4,7 @@ use agents
 use app
 use diff
 use doc
+use errands
 use find
 use git
 use gitwork
@@ -104,6 +105,8 @@ pub fn attend(mut d: Desk, tell: fn(json.Value) -> Result[json.Value, Str], inbo
 // What is known of the agents on this computer, and what the window was told.
 pub struct Ears {
     homes: agents.Homes,
+    // the folders that can be read, to see which worktree each is in
+    pub held: ground.Ground,
     // whether they are shown, and which conversations are
     on: Bool,
     talks: List[(agents.Kind, Str)],
@@ -113,11 +116,11 @@ pub struct Ears {
 }
 
 // With the folders of agents that are held from the start.
-pub fn ears(homes: agents.Homes) -> Ears { Ears { homes: homes, on: false, talks: [], told: None, heard: map() } }
+pub fn ears(homes: agents.Homes) -> Ears { Ears { homes: homes, held: ground.none(), on: false, talks: [], told: None, heard: map() } }
 
 pub fn listen(mut e: Ears, now: Int, inbox: Chan[app.Msg]) {
     if !e.on { return }
-    let all = e.homes.look(now)
+    let all = e.homes.look(now).map(|a| { a with top: top(e.held, a.at) })
     let news = (all, agents.every().filter(|k| !e.homes.has(k)))
     if e.told != Some(news) {
         e.told = Some(news)
@@ -175,7 +178,7 @@ pub fn meet(mut e: Ears, kind: agents.Kind, path: Str, fs: Fs, now: Int, inbox: 
 // Answers the window until `asks` is closed. `here` is a folder to begin
 // with, for a program started in one. Between questions it looks at the
 // files again, so what the window shows is never old for long.
-pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
+pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes, with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut on: Option[Desk] = None
     let mut held = ground.none()
     if let Some((at, fs)) = here {
@@ -185,12 +188,42 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     let mut ears = ears(homes)
     let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
+    // whether other programs can be started, and what came of git's jobs
+    let mut helped = false
+    let came: Chan[(Job, Result[json.Value, Str])] = channel(256)
     while true {
+        if helped != (with.ready)() {
+            helped = !helped
+            inbox.send(app.Msg.Helped(helped))
+        }
+        if let Some(d) = on {
+            let mut d = d
+            if helped && !d.helped {
+                d.helped = true
+                d.learn()
+            }
+            d.helped = helped
+            for j in d.jobs {
+                let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }
+                let _ = (with.send)("git", fields, |_| (), |r| came.send((j, r)))
+            }
+            d.jobs = []
+            on = Some(d)
+        }
+        ears.held = held
         if waiting.is_empty() {
             let ask = select {
                 a = asks.recv() => match a {
                     Some(a) => a,
                     None => { return },
+                },
+                x = came.recv() => {
+                    if let Some((j, r)) = x && let Some(d) = on {
+                        let mut d = d
+                        did(mut d, j, r, inbox)
+                        on = Some(d)
+                    }
+                    continue
                 },
                 clock.after(pause) => app.Ask.Look,
             }
@@ -246,6 +279,16 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             },
             Watch(..) | Listen(..) => {
                 let _ = hear(mut ears, ask, clock.now_ms().value(), inbox)
+            },
+            Tell(kind, id, at, text, again) => {
+                let s = |key: Str, of: Str| (key, json.Value.Str(of))
+                let _ = (with.send)("agent", [s("kind", agents.called(kind)), s("session", id), s("at", at), s("text", text), ("again", json.Value.Bool(again))], |_| (), |r| {
+                    inbox.send(app.Msg.Went(r.map(|v| v.as_str() ?? "")))
+                })
+            },
+            Notify(title, text) => {
+                // one that is not shown is no trouble
+                let _ = (with.send)("notify", [("title", json.Value.Str(title)), ("text", json.Value.Str(text))], |_| (), |_| ())
             },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
             Photos(path, names) => if let Some(d) = on {

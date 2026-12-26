@@ -1,0 +1,100 @@
+// Starts other programs for the window: errands.lmn says why, and how the two
+// talk. dev/mac_app.sh puts it into the app, and has it started and ended with
+// the window. It has what those programs need, so it is not held by the
+// system's sandbox: what holds it is that it may start only the programs it was
+// granted, and does only what is listed in `answer`.
+//
+//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant exec=./notify --grant exec=git -- SCRATCH
+//
+// It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
+// program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
+// a notification. SCRATCH is a folder of its own, for texts that a program
+// reads from a file.
+use errands
+use gitwork
+use json
+use replies
+
+struct Hands {
+    exec: Exec,
+    // the whole disk, only to read
+    disk: Fs,
+    // the scratch folder, by its path
+    scratch: (Str, Fs),
+}
+
+// What it does. Whatever is not here can't be asked for.
+fn answer(h: Hands, what: Str, ask: json.Value, say: fn(json.Value)) -> Result[json.Value, Str] {
+    match what {
+        "notify" => {
+            let r = h.exec.run("./notify", [text(ask, "title"), text(ask, "text")]).map_error(|e| e.message())?
+            if r.code == 0 { Ok(json.Value.Null) } else { Err(r.stderr.trim()) }
+        },
+        "git" => gitwork.answer(h.exec, h.disk, h.scratch, ask, |s| say(json.Value.Str(s))),
+        "agent" => replies.reply(h.exec, ask),
+        _ => Err("it does not know how to {what}"),
+    }
+}
+
+// Whether it goes on once the window is closed.
+fn stays(what: Str) -> Bool { what == "agent" }
+
+fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+fn main(root: Root) -> Result[(), Str] {
+    let scratch = root.args().get(0) ?? ""
+    if !scratch.starts_with("/") { return Err("it is started by Limen Code") }
+    let h = Hands { exec: root.exec, disk: root.fs.read_only(), scratch: (scratch, root.fs.under(scratch.slice(1, scratch.len()))) }
+    let out = root.stdout
+    // what goes on, and how to stop it
+    let going: Shared[Map[Int, (Str, Chan[()])]] = shared(map())
+    // nobody reads any more once the window is closed
+    let heard = shared(true)
+    let tell = |fields: List[(Str, json.Value)]| if heard.get() { out.print(errands.line(fields)) }
+    tell([("ready", json.Value.Bool(true))])
+    let _ = group g interleaved {
+        while let Some(s) = root.stdin.read_line() {
+            let Ok(v) = json.parse(s) else { continue }
+            let Some(id) = v.get("id").flat_map(|x| x.as_int()) else { continue }
+            if v.get("stop").is_some() {
+                if let Some((_, stop)) = take(going, id) { stop.close() }
+                continue
+            }
+            let what = text(v, "do")
+            let stop: Chan[()] = channel(0)
+            let _ = going.update(|m| {
+                let mut m = m
+                m[id] = (what, stop)
+                m
+            })
+            g.go(|| {
+                let done = group r until stop.recv() {
+                    r.go(|| answer(h, what, v, |x| tell([("id", json.Value.Int(id)), ("out", x)])))
+                }
+                let _ = take(going, id)
+                match done.get(0) {
+                    Some(Some(Ok(x))) => tell([("id", json.Value.Int(id)), ("ok", x)]),
+                    Some(Some(Err(why))) => tell([("id", json.Value.Int(id)), ("err", json.Value.Str(why))]),
+                    _ => tell([("id", json.Value.Int(id)), ("err", json.Value.Str("stopped"))]),
+                }
+            })
+        }
+        heard.set(false)
+        for (id, (what, _)) in going.get().entries() {
+            if !stays(what) && let Some((_, stop)) = take(going, id) { stop.close() }
+        }
+    }
+    Ok(())
+}
+
+// Takes one out. Only the loop that reads closes what it gets here, so none is
+// closed twice.
+fn take(going: Shared[Map[Int, (Str, Chan[()])]], id: Int) -> Option[(Str, Chan[()])] {
+    let found = going.get().get(id)
+    let _ = going.update(|m| {
+        let mut m = m
+        m.remove(id)
+        m
+    })
+    found
+}

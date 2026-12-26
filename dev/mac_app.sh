@@ -19,10 +19,8 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' limen.toml)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
-# All it may ever do: a window, the folder picked in the system's dialog, and
-# the clipboard. The Finder starts an app without arguments, so
-# these are built into the program, or before limen could do that given to it
-# by a small script.
+# All the window may ever do: show itself, read and write the folder picked in
+# the system's dialog, and use the clipboard. That is built into it.
 grants="--grant ui=window --grant ui=files --grant ui=clipboard"
 if [ -n "$AGENTS" ]; then
   for f in "claude=$HOME/.claude/projects" "claude_open=$HOME/.claude/sessions" \
@@ -31,13 +29,18 @@ if [ -n "$AGENTS" ]; then
     [ -d "${f#*=}" ] && grants="$grants --grant folder=$f:ro"
   done
 fi
-if "$limen" build --help 2>&1 | grep -q -e --grant; then
-  "$limen" build $grants limen_code.lmn -o "$app/Contents/MacOS/limen-code"
-else
-  "$limen" build limen_code.lmn -o "$app/Contents/MacOS/limen-code-program"
-  printf '#!/bin/sh\nexec "$(dirname "$0")/limen-code-program" %s\n' "$grants" > "$app/Contents/MacOS/limen-code"
-  chmod +x "$app/Contents/MacOS/limen-code"
-fi
+"$limen" build $grants limen_code.lmn -o "$app/Contents/MacOS/limen-code-window"
+
+# Beside it goes the program that starts others: git, the agents that are
+# replied to, and what shows a notification. It has its grants from the script
+# that starts it, as one that is built with them can't leave the sandbox.
+runner="$app/Contents/Resources/runner"
+mkdir -p "$runner"
+"$limen" build runner.lmn -o "$runner/limen-code-runner"
+codesign --force --sign - "$runner/limen-code-runner"
+cp dev/app/start dev/app/run dev/app/in dev/app/notify "$runner/"
+cp dev/app/limen-code "$app/Contents/MacOS/"
+chmod +x "$runner"/* "$app/Contents/MacOS/limen-code"
 
 icons=build/icon.iconset
 rm -rf "$icons" && mkdir -p "$icons"
