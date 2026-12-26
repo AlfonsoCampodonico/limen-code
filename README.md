@@ -51,6 +51,11 @@ Apple silicon comes first.
 - **Conflicts side by side**: ours at the left, theirs at the right, and over each
   one *Take ours*, *Take both* and *Take theirs*, which ⌘Z takes back. A file that one
   side deleted is kept or deleted as a whole.
+- **Pull requests** from GitHub, in Source Control: your branch's first, then those
+  that wait for your review, your own and the others, with their checks. A press
+  shows what one says as a page, and its files side by side against the commit
+  its branch started from, with what people said under the lines they mean. It
+  takes GitHub's [`gh`](https://cli.github.com), signed in.
 - **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
   Mac under the worktree they are in, first where one waits for you, and then
   those of today. A press shows what was said as a page that follows along, with
@@ -80,9 +85,11 @@ changes with git and with this app, and holds the results against each other.
 What takes another program is started by a second one beside the window,
 [runner.lmn](runner.lmn). It is not held by the sandbox, as what it starts needs
 your files, your settings and the network. What holds it is a short list. It can
-start `git`, `claude`, `codex`, `opencode` and what shows a notification, and
-nothing else, and the window can ask only for what [gitwork.lmn](gitwork.lmn)
-and [replies.lmn](replies.lmn) know, not for a command. An agent that you reply
+start `git`, `gh`, `claude`, `codex`, `opencode` and what shows a notification, and
+nothing else, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
+[hubwork.lmn](hubwork.lmn) and [replies.lmn](replies.lmn) know, not for a command.
+GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
+is asked only while the list or a pull request shows, and then once a minute. An agent that you reply
 to goes on as it does in a terminal, with the permissions you gave it there.
 
 Of an agent the window reads the files of its sessions, and nothing before you pick
@@ -201,6 +208,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |
 | `gitwork.lmn` | what git itself does for the app |
+| `hubwork.lmn`, `pulls.lmn` | what `gh` does for it, and pull requests as they are shown |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
 | `graph.lmn` | the tree of commits |

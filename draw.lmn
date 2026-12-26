@@ -129,6 +129,13 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
             out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Purple, 0.12)))
             for (x, text, _) in choices(f, sections[i], k) { out.push(ui.Words(x, middle, text, f.size - 1.0, ui.Beside, ui.Accent)) }
         },
+        Remark(_, _, old, named, text) => {
+            // under the side it is about, or under both where they are one
+            let (at, wide) = f.pane(old)
+            out.push(ui.Box(at - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Teal, if named { 0.16 } else { 0.08 })))
+            out.push(ui.Box(at - f.letter, y, 2.0, f.tall, ui.Teal))
+            out.push(ui.Within(at, y, wide - f.letter, f.tall, [ui.Words(at, middle, text, f.size - 0.5, ui.Beside, if named { ui.Teal } else { ui.Plain })]))
+        },
         Same(i, a, b) => {
             let s = sections[i]
             if f.split {

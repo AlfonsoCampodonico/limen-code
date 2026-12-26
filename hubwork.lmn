@@ -1,0 +1,241 @@
+// What GitHub does for the app, through the user's own `gh`: it is signed in
+// already, and nothing here ever sees with what. It is run beside the window,
+// in the program that may start others. The window says which folder and which
+// pull request, and never an address: the list below is all there is.
+use gitwork
+use hash
+use json
+
+// The repository a folder's pull requests are in.
+pub struct Home {
+    pub remote: Str,
+    pub host: Str,
+    // "OWNER/NAME"
+    pub name: Str,
+}
+
+fn text(ask: json.Value, key: Str) -> Str { ask.get(key).flat_map(|v| v.as_str()) ?? "" }
+
+fn number(ask: json.Value, key: Str) -> Int { ask.get(key).flat_map(|v| v.as_int()) ?? 0 }
+
+fn list(ask: json.Value, key: Str) -> List[json.Value] { ask.get(key).flat_map(|v| v.as_list()) ?? [] }
+
+// `scratch` is a folder to write in, and where it is.
+pub fn answer(exec: Exec, scratch: (Str, Fs), ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
+    let home = find(exec, text(ask, "at"))?
+    let n = number(ask, "id")
+    let s = |key: Str| json.field(key, json.Value.Str(text(ask, key)))
+    let send = |how: Str, path: Str, fields: List[json.Field]| {
+        let body = json.stringify(json.Value.Obj(fields))
+        let name = "request-{hash.sha256_hex((path + body).to_bytes()).slice(0, 16)}.json"
+        let (under, fs) = scratch
+        fs.write(name, body).map_error(|e| "it cannot be written down: {e.message()}")?
+        defer {
+            let _ = fs.remove(name)
+        }
+        gh(exec, home, path, ["--method", how, "--input", "{under}/{name}"])
+    }
+    match text(ask, "what") {
+        "list" => pulls(exec, home),
+        "read" => read(exec, home, n),
+        "create" => {
+            say("Creating a pull request…")
+            send("POST", "pulls", [s("title"), s("body"), s("head"), s("base"), json.field("draft", ask.get("draft") ?? json.Value.Bool(false))])
+        },
+        // all of a review at once, about the commit that was read
+        "review" => {
+            say("Sending your review…")
+            let some = list(ask, "comments").map(|c| {
+                let part = |key: Str| json.field(key, c.get(key) ?? json.Value.Null)
+                json.Value.Obj([part("path"), part("line"), part("side"), part("body")])
+            })
+            send("POST", "pulls/{n}/reviews", [s("event"), s("body"), json.field("commit_id", json.Value.Str(text(ask, "sha"))), json.field("comments", json.Value.Arr(some))])
+        },
+        "reply" => {
+            say("Sending your reply…")
+            let to = number(ask, "to")
+            send("POST", if to > 0 { "pulls/{n}/comments/{to}/replies" } else { "issues/{n}/comments" }, [s("body")])
+        },
+        // only if it is still what was read
+        "merge" => {
+            say("Merging…")
+            send("PUT", "pulls/{n}/merge", [json.field("merge_method", json.Value.Str(text(ask, "how"))), s("sha")])
+        },
+        what => Err("`{what}` is not known here"),
+    }
+}
+
+// ---------- where ----------
+
+// Of a repository's remotes the one that pull requests go to: what `gh repo
+// set-default` says, else what was forked, else where it was cloned from.
+fn find(exec: Exec, at: Str) -> Result[Home, Str] {
+    let all = gitwork.run(exec, at, ["remote", "-v"])?
+    if !all.good { return Err(all.said) }
+    let mut some: List[Home] = []
+    for line in all.out.lines() {
+        let Some(tab) = line.index_of("\t") else { continue }
+        let url = line.slice(tab + 1, line.len())
+        if !url.ends_with(" (push)") && let Some((host, name)) = place(url.split(" ")[0]) {
+            some.push(Home { remote: line.slice(0, tab), host: host, name: name })
+        }
+    }
+    for h in some {
+        let r = gitwork.run(exec, at, ["config", "--get", "remote.{h.remote}.gh-resolved"])?
+        let said = r.out.trim()
+        if said == "base" { return Ok(h) }
+        // another repository than the remote's own
+        if r.good && said.split("/").len() == 2 { return Ok({ h with name: said }) }
+    }
+    for name in ["upstream", "origin"] {
+        if let Some(h) = some.find(|h| h.remote == name) { return Ok(h) }
+    }
+    match some.first() {
+        Some(h) => Ok(h),
+        None => Err("No remote is on GitHub"),
+    }
+}
+
+// The host and the repository of an address, in all the ways git takes one.
+pub fn place(url: Str) -> Option[(Str, Str)] {
+    let rest = if let Some(i) = url.index_of("://") {
+        url.slice(i + 3, url.len())
+    } else {
+        // `git@github.com:owner/name`, but not a path
+        let colon = url.index_of(":")?
+        if url.slice(0, colon).contains("/") { return None }
+        "{url.slice(0, colon)}/{url.slice(colon + 1, url.len())}"
+    }
+    let parts = rest.split("/").filter(|p| p != "")
+    if parts.len() != 3 { return None }
+    let host = parts[0].slice((parts[0].last_index_of("@") ?? -1) + 1, parts[0].len()).to_lower()
+    let host = host.slice(0, host.index_of(":") ?? host.len())
+    // another name for it in ~/.ssh/config, for a second key, is often like this
+    let host = if host.starts_with("github.com-") || host == "ssh.github.com" || host == "www.github.com" { "github.com" } else { host }
+    if ["gitlab.com", "bitbucket.org", "codeberg.org"].contains(host) || !host.contains(".") { return None }
+    let name = if parts[2].ends_with(".git") { parts[2].slice(0, parts[2].len() - 4) } else { parts[2] }
+    Some((host, "{parts[1]}/{name}"))
+}
+
+// ---------- gh ----------
+
+fn run(exec: Exec, args: List[Str]) -> Result[Str, Str] {
+    let r = exec.run("gh", args).map_error(|e| if e.message().contains("No such file") { "gh is not installed\nbrew install gh" } else { "gh cannot be started: {e.message()}" })?
+    if r.code == 0 { return Ok(r.stdout) }
+    let why = gitwork.plain(r.stderr)
+    if r.code == 4 || why.contains("gh auth login") || why.contains("HTTP 401") {
+        let host = args.with_index().find(|a| a.1 == "--hostname").flat_map(|a| args.get(a.0 + 1)) ?? "github.com"
+        return Err("gh is not signed in\ngh auth login --hostname {host}")
+    }
+    Err(refusal(r.stdout, why))
+}
+
+// Why GitHub did not do it: what it says of each field is the better part.
+fn refusal(body: Str, said: Str) -> Str {
+    let short = if said.starts_with("gh: ") { said.slice(4, said.len()) } else { said }
+    let Ok(v) = json.parse(body) else { return short }
+    let more = list(v, "errors").map(|e| e.as_str() ?? text(e, "message")).filter(|m| m != "")
+    if more.is_empty() { short } else { more.join(". ") }
+}
+
+fn gh(exec: Exec, home: Home, path: Str, more: List[Str]) -> Result[json.Value, Str] {
+    let full = if path == "user" { path } else if path == "" { "repos/{home.name}" } else { "repos/{home.name}/{path}" }
+    let out = run(exec, ["api", "--hostname", home.host, full] + more)?
+    if out.trim() == "" { Ok(json.Value.Null) } else { json.parse(out).map_error(|e| "GitHub's answer is not understood: {e}") }
+}
+
+// Every page of a list, up to a thousand things.
+fn all(exec: Exec, home: Home, path: Str, pick: Str) -> Result[json.Value, Str] {
+    let mut out: List[json.Value] = []
+    for n in 1..<11 {
+        let some = (gh(exec, home, "{path}{if path.contains("?") { "&" } else { "?" }}per_page=100&page={n}", ["--jq", pick])?).as_list() ?? []
+        out = out + some
+        if some.len() < 100 { break }
+    }
+    Ok(json.Value.Arr(out))
+}
+
+// What only GitHub's other interface has. It is left out where it is refused.
+fn query(exec: Exec, home: Home, q: Str, pick: Str, more: List[Str]) -> json.Value {
+    let parts = home.name.split("/")
+    let Ok(out) = run(exec, ["api", "graphql", "--hostname", home.host, "-f", "query={q}", "-f", "owner={parts[0]}", "-f", "name={parts[1]}", "--jq", pick] + more) else { return json.Value.Arr([]) }
+    json.parse(out) ?? json.Value.Arr([])
+}
+
+fn about() -> Str { "number,title,draft,state,merged:(.merged_at!=null),author:.user.login,head:.head.ref,sha:.head.sha,from:.head.repo.full_name,base:.base.ref,base_sha:.base.sha,updated:.updated_at,made:.created_at,url:.html_url,reviewers:[.requested_reviewers[].login]" }
+
+fn named(home: Home) -> List[json.Field] {
+    let s = |key: Str, of: Str| json.field(key, json.Value.Str(of))
+    [s("remote", home.remote), s("host", home.host), s("repo", home.name)]
+}
+
+// Asks several things at once, and gives them by their names.
+fn together(asks: List[(Str, fn() -> Result[json.Value, Str])]) -> Result[List[json.Field], Str] {
+    let came = group g {
+        for a in asks { g.go(|| (a.0, (a.1)())) }
+    }
+    let mut out: List[json.Field] = []
+    for (key, r) in came { out.push(json.field(key, r?)) }
+    Ok(out)
+}
+
+fn pulls(exec: Exec, home: Home) -> Result[json.Value, Str] {
+    let q = "query($owner:String!,$name:String!)\{repository(owner:$owner,name:$name)\{pullRequests(states:OPEN,first:100,orderBy:\{field:UPDATED_AT,direction:DESC\})\{nodes\{number reviewDecision commits(last:1)\{nodes\{commit\{statusCheckRollup\{state\}\}\}\}\}\}\}\}"
+    let some = together([
+        ("me", || gh(exec, home, "user", ["--jq", "\{login\}"])),
+        ("pulls", || all(exec, home, "pulls?state=open&sort=updated&direction=desc", "[.[]|\{{about()}\}]")),
+        ("states", || Ok(query(exec, home, q, "[.data.repository.pullRequests.nodes[]|\{number,review:.reviewDecision,checks:.commits.nodes[0].commit.statusCheckRollup.state\}]", []))),
+    ])?
+    Ok(json.Value.Obj(named(home) + some))
+}
+
+fn read(exec: Exec, home: Home, n: Int) -> Result[json.Value, Str] {
+    if n <= 0 { return Err("`{n}` is no pull request") }
+    let pull = gh(exec, home, "pulls/{n}", ["--jq", "\{{about()},body,commits,additions,deletions,mergeable,mergeable_state\}"])?
+    let (sha, base) = (text(pull, "sha"), text(pull, "base"))
+    let q = "query($owner:String!,$name:String!,$n:Int!)\{repository(owner:$owner,name:$name)\{pullRequest(number:$n)\{reviewThreads(first:100)\{nodes\{isResolved comments(first:1)\{nodes\{databaseId\}\}\}\}\}\}\}"
+    let some = together([
+        ("me", || gh(exec, home, "user", ["--jq", "\{login\}"])),
+        // where its base is by now, and the ways to merge there
+        ("tip", || if text(pull, "state") == "open" { gh(exec, home, "branches/{escaped(base)}", ["--jq", "\{sha:.commit.sha\}"]) } else { Ok(json.Value.Null) }),
+        ("ways", || gh(exec, home, "", ["--jq", "\{merge:.allow_merge_commit,squash:.allow_squash_merge,rebase:.allow_rebase_merge,push:.permissions.push\}"])),
+        ("talk", || all(exec, home, "issues/{n}/comments", "[.[]|\{id,author:.user.login,at:.created_at,body\}]")),
+        ("reviews", || all(exec, home, "pulls/{n}/reviews", "[.[]|\{id,author:.user.login,at:.submitted_at,state,body\}]")),
+        ("remarks", || all(exec, home, "pulls/{n}/comments", "[.[]|\{id,to:.in_reply_to_id,path,line,was:.original_line,side,author:.user.login,at:.created_at,body,hunk:.diff_hunk\}]")),
+        ("runs", || gh(exec, home, "commits/{sha}/check-runs?per_page=100", ["--jq", "[.check_runs[]|\{name,state:(.conclusion//.status)\}]"])),
+        ("states", || gh(exec, home, "commits/{sha}/status?per_page=100", ["--jq", "[.statuses[]|\{name:.context,state\}]"])),
+        ("settled", || Ok(query(exec, home, q, "[.data.repository.pullRequest.reviewThreads.nodes[]|select(.isResolved)|.comments.nodes[0].databaseId]", ["-F", "n={n}"]))),
+    ])?
+    Ok(json.Value.Obj(named(home) + [json.field("pull", pull)] + some))
+}
+
+// A branch's name in an address.
+fn escaped(s: Str) -> Str {
+    s.chars().map(|c| match c {
+        "%" => "%25",
+        "#" => "%23",
+        "?" => "%3F",
+        " " => "%20",
+        "&" => "%26",
+        "+" => "%2B",
+        _ => c,
+    }).join("")
+}
+
+test "a remote's address" for (url, want) in [
+    ("https://github.com/a/b.git", Some(("github.com", "a/b"))),
+    ("git@github.com:a/b.git", Some(("github.com", "a/b"))),
+    ("git@github.com-work:a/b", Some(("github.com", "a/b"))),
+    ("ssh://git@git.corp.com:2222/a/b.c.git", Some(("git.corp.com", "a/b.c"))),
+    ("https://me:secret@GitHub.com/a/b/", Some(("github.com", "a/b"))),
+    ("/srv/a/b.git", None),
+    ("../b", None),
+    ("git@gitlab.com:a/b.git", None),
+] {
+    assert_eq(place(url), want)
+}
+
+test "why it was refused" {
+    assert_eq(refusal("\{\"message\":\"Validation Failed\",\"errors\":[\{\"message\":\"No commits between main and x\"\}]\}", "gh: Validation Failed (HTTP 422)"), "No commits between main and x")
+    assert_eq(refusal("", "gh: Not Found (HTTP 404)"), "Not Found (HTTP 404)")
+}

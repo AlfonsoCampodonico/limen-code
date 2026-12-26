@@ -11,7 +11,9 @@ use git
 use graph
 use page/fonts
 use page/layout
+use json
 use paint
+use pulls
 use sheet
 use time
 use torn
@@ -123,6 +125,11 @@ pub struct App {
     watched: (Bool, List[(agents.Kind, Str)]),
     // how a conversation is shown
     talked: Paged,
+    // the open pull requests once they are known, or why they are not, those
+    // that were read and when, and what is followed of them
+    pulls: Option[Result[pulls.List_, Str]],
+    reads: Map[Int, (pulls.Whole, Int)],
+    followed: (Bool, Int),
     // what changed is to be shown: a folder was asked for to do that, and it
     // is there
     seeking: Bool,
@@ -229,6 +236,9 @@ pub enum Target {
     Tree,
     // what an agent and its user said, by the session's name
     Talk(agents.Kind, Str),
+    // what a pull request says. Its files are those of `Made` and `PartOf`,
+    // with its number after a "#" for the commit
+    Pull(Int),
 }
 
 struct Tab {
@@ -333,6 +343,11 @@ pub enum Ask {
     Notify(Str, Str),
     // the repository that this folder is in
     EnterTop(Str),
+    // whether the list of pull requests shows, which one does, or 0, and
+    // whether to ask for them even if they were just asked for
+    Follow(Bool, Int, Bool),
+    // something to do on GitHub, about a pull request, and what goes with it
+    Hub(Str, Int, List[(Str, json.Value)]),
 }
 
 pub enum Msg {
@@ -439,6 +454,12 @@ pub enum Msg {
     Notifies,
     // to the conversation of the next that waits
     NextWaiting,
+    // GitHub's answers: the open pull requests, or why not, one of them and
+    // when it was read, or why not, and that something was done
+    Pulls(Result[pulls.List_, Str]),
+    PullRead(pulls.Whole, Int),
+    Unread(Int, Str),
+    Asked(Str, Int),
     Opened(Str, Bool),
     Away(Str),
     Found(git.Status),
@@ -544,6 +565,9 @@ pub fn first() -> App {
         awaited: "",
         watched: (false, []),
         talked: Page,
+        pulls: None,
+        reads: map(),
+        followed: (false, 0),
         seeking: false,
         reveal: false,
         asks: [],
@@ -574,6 +598,8 @@ enum Act {
     Does(Msg),
     // asks for an agent's folder
     Meeting(agents.Kind),
+    // shows a pull request, and folds or unfolds its files
+    Request(Int),
 }
 
 pub fn base(path: Str) -> Str {
@@ -653,6 +679,7 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         Source => {
             let mut out = changes(a)
             nearby(a, mut out)
+            requests(a, mut out)
             history(a, mut out)
             out
         },
@@ -722,6 +749,62 @@ fn is_at(n: git.Near) -> Str {
 fn is_module(a: App, path: Str) -> Option[git.Near] {
     let top = a.near.find(|n| n.here)?
     a.near.find(|n| n.how == git.Relation.Module && n.path == "{top.path}/{path}")
+}
+
+// The pull requests that are open on GitHub. It is asked once this is unfolded.
+fn requests(a: App, mut out: List[(ui.Place, Act)]) {
+    if !a.helped || !a.is_repo || a.remotes.is_empty() { return }
+    let q = a.query.to_lower()
+    let open = a.open.contains(requests_key())
+    let count = if let Some(Ok(l)) = a.pulls { " ({l.all.len()})" } else { "" }
+    out.push((ui.Fold(open, ui.Section("Pull Requests{count}")), Fold(requests_key())))
+    if !open { return }
+    match a.pulls {
+        None => out.push((ui.Section("Asking GitHub…"), Stay)),
+        Some(Err(why)) => {
+            for (i, s) in why.lines().with_index() {
+                // what to type in a terminal comes second
+                out.push(if i == 0 { (ui.Section(s), Stay) } else { (ui.Place(ui.Terminal, s), Does(Put(s))) })
+            }
+        },
+        Some(Ok(l)) => {
+            let some = pulls.in_order(l, a.head.branch).filter(|p| q == "" || has("#{p.0.number} {p.0.title}", q) || has(p.0.author, q) || has(p.0.head, q))
+            if some.is_empty() {
+                out.push((ui.Section(if q == "" { "None are open" } else { "No such pull request" }), Stay))
+            }
+            for (p, why) in some { request(a, p, why, mut out) }
+            // one that is closed by now, or was
+            for (w, _) in a.reads.values() {
+                if !l.all.any(|p| p.number == w.pull.number) && a.tabs.any(|t| pull_of(t.of) == w.pull.number) { request(a, w.pull, w.pull.author, mut out) }
+            }
+        },
+    }
+}
+
+fn requests_key() -> Str { "Pull Requests" }
+
+fn request(a: App, p: pulls.Pull, why: Str, mut out: List[(ui.Place, Act)]) {
+    let key = "#{p.number}"
+    let unfolded = a.open.contains(key)
+    let how = pulls.how(p)
+    out.push((ui.WithMenu(ui.Fold(unfolded, ui.Noted("{key} {p.title}", "{why}{if how == "" { "" } else { ", {how}" }}"))), Request(p.number)))
+    if !unfolded { return }
+    match a.touched.get(key) {
+        Some(files) => {
+            if files.len() > 1 { out.push((ui.Under(1, ui.Place(ui.Copies, "Open All")), To(Made(key)))) }
+            by_folder(a, files, 1, key, |f| PartOf(key, f.path), mut out)
+        },
+        None => if a.reads.contains(p.number) { out.push((ui.Under(1, ui.Place(ui.Clock, "Fetching its files…")), Stay)) },
+    }
+}
+
+// Which pull request a tab is of, or 0.
+fn pull_of(of: Target) -> Int {
+    match of {
+        Pull(n) => n,
+        Made(id) | PartOf(id, _) => if id.starts_with("#") { id.slice(1, id.len()).parse_int() ?? 0 } else { 0 },
+        _ => 0,
+    }
 }
 
 fn history(a: App, mut out: List[(ui.Place, Act)]) {
@@ -934,7 +1017,8 @@ fn title(a: App, t: Target) -> Str {
     match t {
         Work(path, staged) => "{base(path)} ({if staged { "Index" } else { "Working Tree" }})",
         AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
-        Made(id) => id.slice(0, 7),
+        Made(id) => if id.starts_with("#") { "{id} (Files)" } else { id.slice(0, 7) },
+        Pull(n) => "#{n}{a.reads.get(n).map(|r| " {r.0.pull.title}") ?? ""}",
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
         Torn(path) => "{base(path)} (Conflicts)",
         Plain(path) => base(path),
@@ -948,6 +1032,7 @@ fn icon(t: Target) -> ui.Icon {
         Made(_) => ui.Clock,
         Tree => ui.Link,
         Talk(..) => ui.Terminal,
+        Pull(_) => ui.Web,
         AllWork(_) => ui.Copies,
         _ => ui.Document,
     }
@@ -959,6 +1044,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         Some(t) => a.list.with_index().find(|p| match p.1.1 {
             To(x) => x == t.of,
             Commit(c) => Made(c.id) == t.of,
+            Request(n) => Pull(n) == t.of,
             _ => false,
         }).map(|p| p.0) ?? -1,
         None => -1,
@@ -1017,6 +1103,7 @@ fn changes_or_file(a: App) -> ui.Tool[Msg] {
     let path = this_file(a)
     match a.tabs.get(a.at).map(|t| t.of) {
         Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
+        Some(Pull(n)) => ui.Action(ui.Copies, "Open Changes", Reveal(Made("#{n}"))),
         Some(Plain(_)) | Some(Tree) | Some(Talk(..)) | None => ui.NoAction(ui.Copies, "Open Changes"),
         _ => ui.Action(ui.Document, "Open File", OpenFile),
     }
@@ -1071,6 +1158,8 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         ] + of_file(path),
         To(Work(path, staged)) => index_menu(if staged { a.staged } else { a.changed }.filter(|c| c.path == path), staged) + [ui.Line] + of_file(path),
         To(Plain(path)) => of_file(path),
+        To(PartOf(id, path)) if id.starts_with("#") => [ui.Item("Open Pull Request", "", Reveal(Pull(pull_of(Made(id)))))] + of_file(path),
+        Request(n) => pull_menu(a, n),
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
@@ -1097,6 +1186,18 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         Near(n) => [usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))), ui.Item("Copy Path", "", Put(n.path))],
         _ => [],
     }
+}
+
+fn pull_menu(a: App, n: Int) -> List[ui.Entry[Msg]] {
+    let known = if let Some(Ok(l)) = a.pulls { l.all.find(|p| p.number == n) } else { None }
+    let Some(p) = if known.is_some() { known } else { a.reads.get(n).map(|r| r.0.pull) } else { return [] }
+    [
+        ui.Item("Open Conversation", "", Reveal(Pull(n))),
+        ui.Item("Open Changes", "", Reveal(Made("#{n}"))),
+        ui.Line,
+        ui.Item("Copy Link", "", Put(p.url)),
+        ui.Item("Copy Branch Name", "", Put(p.head)),
+    ]
 }
 
 // The changes of a line of the list: all of them, or a folder's.
@@ -1157,6 +1258,7 @@ fn status(a: App) -> Str {
     if let Talk(kind, _) = t.of {
         return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
     }
+    if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
     let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if s.mark == "" {
@@ -1356,7 +1458,7 @@ fn this_file(a: App) -> Str {
     let Some(t) = a.tabs.get(a.at) else { return "" }
     match t.of {
         Work(path, _) | PartOf(_, path) | Plain(path) | Torn(path) => path,
-        Talk(..) => "",
+        Talk(..) | Pull(_) => "",
         _ => if t.sections.is_empty() { "" } else { t.sections[t.rows.section_at(top_row(a, t))].path },
     }
 }
@@ -1366,7 +1468,7 @@ fn this_file(a: App) -> Str {
 // Whether a tab is of one text, with no older one beside it.
 fn is_single(of: Target) -> Bool {
     match of {
-        Plain(_) | Talk(..) => true,
+        Plain(_) | Talk(..) | Pull(_) => true,
         _ => false,
     }
 }
@@ -1377,7 +1479,7 @@ fn is_split(a: App, t: Tab) -> Bool { !is_single(t.of) && a.split }
 fn is_read(t: Tab) -> Bool {
     let has = match t.of {
         Plain(path) => sheet.is_markdown(path),
-        Talk(..) => true,
+        Talk(..) | Pull(_) => true,
         _ => false,
     }
     has && t.loaded && t.sections.len() == 1 && t.sections[0].note == ""
@@ -1388,11 +1490,18 @@ fn reads(a: App) -> Bool { a.tabs.get(a.at).map(|t| is_read(t)) ?? false }
 // What an agent and its user said has a page too, which it opens on: whether
 // that is shown alone is not for Markdown files as well.
 fn paged(a: App) -> Paged {
-    if let Some(Talk(..)) = a.tabs.get(a.at).map(|t| t.of) { a.talked } else { a.paged }
+    if is_told(a) { a.talked } else { a.paged }
+}
+
+fn is_told(a: App) -> Bool {
+    match a.tabs.get(a.at).map(|t| t.of) {
+        Some(Talk(..)) | Some(Pull(_)) => true,
+        _ => false,
+    }
 }
 
 fn set_paged(mut a: App, to: Paged) {
-    if let Some(Talk(..)) = a.tabs.get(a.at).map(|t| t.of) { a.talked = to } else { a.paged = to }
+    if is_told(a) { a.talked = to } else { a.paged = to }
 }
 
 // Whether there is only the page.
@@ -1451,6 +1560,7 @@ fn prepare_sheet(mut a: App) {
     let path = match t.of {
         Plain(path) => path,
         Talk(kind, id) => "{kind}:{id}",
+        Pull(n) => "#{n}",
         _ => { return },
     }
     if paged(a) == Text && a.aim == "" || !is_read(t) { return }
@@ -2640,6 +2750,8 @@ fn prepare(mut a: App) {
         return
     }
     prepare_sheet(mut a)
+    // what people said is folded to the room there is
+    if a.tabs[a.at].sections.any(|s| s.talks.len() > 0) && a.tabs[a.at].look.room != frame(a, a.tabs[a.at]).columns(false) { again(mut a, a.at) }
     let t = a.tabs[a.at]
     let f = frame(a, t)
     a.tabs[a.at].top = within(t.top, most(f, t))
@@ -2684,8 +2796,8 @@ fn again(mut a: App, i: Int) { refit(mut a, i, a.tabs[i]) }
 
 // Makes a tab's rows again, at the place it had as `t`.
 fn refit(mut a: App, i: Int, t: Tab) {
-    let look = { t.look with split: is_split(a, t), whole: a.whole }
     let f = frame(a, t)
+    let look = { t.look with split: is_split(a, t), whole: a.whole, room: f.columns(false) }
     let row = (t.top / f.tall).to_int()
     let was = place(t, row)
     a.tabs[i].look = look
@@ -2710,7 +2822,7 @@ fn refit(mut a: App, i: Int, t: Tab) {
 // line of the new text or of the old.
 fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
     match t.rows.rows.get(row)? {
-        Blank => None,
+        Blank | Remark(..) => None,
         Head(i) | Say(i) => Some((i, -1)),
         Gap(i, k, _) => Some((i, t.sections[i].runs[k].b + 3)),
         Choose(i, k) => Some((i, if k < 0 { -1 } else { t.sections[i].runs[k].b })),
@@ -2729,7 +2841,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
         return
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
-    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map() }
+    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
     let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0 }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
@@ -2768,10 +2880,27 @@ fn go_to(mut a: App, of: Target) {
             Graph(tree_page())
         },
         Talk(kind, id) => Listen(kind, id),
+        // these come by themselves once they are followed
+        Pull(n) => Follow(a.followed.0, n, false),
+        Made(id) if a.touched.contains(id) => Load(of, a.touched[id]),
+        Made(_) => Follow(a.followed.0, pull_of(of), false),
         PartOf(id, path) => Load(of, (a.touched.get(id) ?? []).filter(|c| c.path == path)),
         _ => Load(of, current(a, of)),
     }
     open(mut a, of, ask)
+    if let Pull(n) = of { show_pull(mut a, n) }
+}
+
+// What is known of a pull request, in its tab.
+fn show_pull(mut a: App, n: Int) {
+    let Some((w, now)) = a.reads.get(n) else { return }
+    if a.tabs.any(|t| t.of == Pull(n)) { loaded(mut a, Pull(n), [], [doc.whole("#{n}.md", pulls.page(w, now).to_bytes())]) }
+}
+
+// The sections of a pull request's files with what was said about their lines.
+fn with_talks(a: App, n: Int, some: List[doc.Section]) -> List[doc.Section] {
+    let Some((w, now)) = a.reads.get(n) else { return some }
+    some.map(|s| { s with talks: pulls.beside(s.path, s.was, w.threads, [], now) })
 }
 
 fn open_commit(mut a: App, c: git.Commit) {
@@ -2791,6 +2920,11 @@ fn act(mut a: App, what: Act) {
         ToCommit => act_on(mut a, Write(false)),
         Does(m) => act_on(mut a, m),
         Meeting(kind) => act_on(mut a, Introduce(kind)),
+        Request(n) => {
+            let shown = a.tabs.get(a.at).map(|t| t.of) == Some(Pull(n))
+            if shown || !a.open.contains("#{n}") { turn(mut a, "#{n}") }
+            if !shown { go_to(mut a, Pull(n)) }
+        },
         More => a.asks.push(Log(a.log.len() + page())),
         Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
         Line(path, l) => visit(mut a, path, Some((l.line, l.from, l.to))),
@@ -2847,6 +2981,7 @@ fn next_file(mut a: App, by: Int) {
     let shows = |x: Act| match x {
         To(of) => Some(of),
         Commit(c) => Some(Made(c.id)),
+        Request(n) => Some(Pull(n)),
         _ => None,
     }
     let mut i = list.with_index().find(|p| now.is_some() && shows(p.1.1) == now).map(|p| p.0) ?? if by > 0 { -1 } else { list.len() }
@@ -2945,6 +3080,11 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
             if let Some((_, _, what)) = draw.choices(f, t.sections[s], k).find(|c| x >= c.0 - 4.0 && x <= c.0 + c.1.chars().len().to_float() * f.letter) {
                 settle(mut a, t.sections[s], what)
             }
+        },
+        Some(Remark(s, k, _, true, _)) => {
+            let id = t.sections[s].talks[k].id
+            if t.look.turned.contains(id) { a.tabs[a.at].look.turned.remove(id) } else { a.tabs[a.at].look.turned[id] = true }
+            again(mut a, a.at)
         },
         Some(Head(s)) if t.sections.len() > 1 => {
             if t.look.shut.contains(s) { a.tabs[a.at].look.shut.remove(s) } else { a.tabs[a.at].look.shut[s] = true }
@@ -3362,6 +3502,7 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     a.tabs[i].sections = sections.map(|s| {
         if s.free && let Some(d) = a.drafts.get(s.path) && d.is_dirty() { s.with_lines(d.lines) } else { s }
     })
+    if pull_of(of) > 0 { a.tabs[i].sections = with_talks(a, pull_of(of), a.tabs[i].sections) }
     for s in sections {
         if s.free && let Some(d) = a.drafts.get(s.path) && !d.is_dirty() && d.lines != s.new.lines { a.drafts.remove(s.path) }
     }
@@ -3409,9 +3550,19 @@ fn watch(mut a: App) {
         if let Talk(kind, id) = t.of { talks.push((kind, id)) }
     }
     let now = (a.side == Side.Agents && !a.hidden || talks.len() > 0 || a.helped && a.notifies, talks)
-    if now == a.watched { return }
-    a.watched = now
-    a.asks.push(Watch(now.0, now.1))
+    if now != a.watched {
+        a.watched = now
+        a.asks.push(Watch(now.0, now.1))
+    }
+    // and pull requests while they are in sight
+    let one = a.tabs.get(a.at).map(|t| pull_of(t.of)) ?? 0
+    let sight = (a.helped && a.side == Source && !a.hidden && a.open.contains(requests_key()), if a.helped { one } else { 0 })
+    if sight != a.followed {
+        a.followed = sight
+        // what went wrong can be right by now
+        let anew = if let Some(Err(_)) = a.pulls { true } else { false }
+        a.asks.push(Follow(sight.0, sight.1, anew))
+    }
 }
 
 fn act_on(mut a: App, m: Msg) {
@@ -3451,6 +3602,7 @@ fn act_on(mut a: App, m: Msg) {
         ToLine(n) => if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
+            Made(id) if id.starts_with("#") => go_to(mut a, of),
             Made(id) => if let Some(c) = commit_of(a, id) { open_commit(mut a, c) },
             _ => go_to(mut a, of),
         },
@@ -3648,6 +3800,7 @@ fn act_on(mut a: App, m: Msg) {
         Permit(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Choose the folder", Permit(path)) } else { enter(mut a, Allow(path)) },
         Refresh => {
             a.asks.push(Look)
+            a.asks.push(Follow(a.followed.0, a.followed.1, true))
             // pictures may be others by now
             a.asks.push(Forget(a.photos.values().flat_map(|p| match p {
                 Some(photo) => [photo],
@@ -3805,8 +3958,37 @@ fn act_on(mut a: App, m: Msg) {
         },
         Touched(id, files) => {
             a.touched[id] = files
-            if a.tabs.any(|t| t.of == Made(id)) { a.asks.push(Load(Made(id), files)) }
+            for t in a.tabs {
+                match t.of {
+                    Made(x) if x == id => a.asks.push(Load(t.of, files)),
+                    // a pull request can have other files by now
+                    PartOf(x, path) if x == id && t.loaded => a.asks.push(Load(t.of, files.filter(|c| c.path == path))),
+                    _ => {},
+                }
+            }
         },
+        Pulls(came) => {
+            // a list that was there stays when GitHub can't be reached for a while
+            if let Some(Ok(_)) = a.pulls && let Err(why) = came { a.said = why.lines().first() ?? "" } else { a.pulls = Some(came) }
+        },
+        PullRead(w, now) => {
+            let n = w.pull.number
+            a.reads[n] = (w, now)
+            show_pull(mut a, n)
+            for (i, t) in a.tabs.with_index() {
+                if !t.loaded || pull_of(t.of) != n || t.of == Pull(n) { continue }
+                let some = with_talks(a, n, t.sections)
+                if some.map(|s| s.talks) != t.sections.map(|s| s.talks) {
+                    a.tabs[i].sections = some
+                    refit(mut a, i, t)
+                }
+            }
+        },
+        Unread(n, why) => {
+            let (why, more) = (why.lines().first() ?? "", why.lines().get(1).map(|s| ": {s}") ?? "")
+            if a.reads.contains(n) { a.said = why } else { loaded(mut a, Pull(n), [], [doc.said("#{n}", "#{n}", "", "{why}{more}")]) }
+        },
+        Asked(..) => {},
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
         Trouble(s) => {
             // a folder that was asked for did not open
@@ -4614,4 +4796,41 @@ test "a word to an agent, and a notification when one waits" {
         Notify(..) => true,
         _ => false,
     }))
+}
+
+test "pull requests: the list, one of them, and its files" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "topic", commit: "c" }, remotes: ["origin"] }))
+    t.tell(Show(Source))
+    assert(!places(t.state).any(|p| p.0 == ui.Section("Asking GitHub…")))
+    assert(t.choose("Pull Requests"))
+    assert(places(t.state).any(|p| p.0 == ui.Section("Asking GitHub…")))
+    assert_eq(t.state.asks.last(), Some(Follow(true, 0, false)))
+    t.tell(Pulls(Err("gh is not signed in\ngh auth login")))
+    assert(t.choose("gh auth login"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("gh auth login")))
+    let one = pulls.made_up(7, "Faster", "ana", "topic")
+    let two = pulls.made_up(8, "Slower", "bob", "other")
+    t.tell(Pulls(Ok(pulls.List_ { me: "ana", repo: "a/b", all: [two, one] })))
+    assert_eq(lines(t.state).filter(|l| l.contains("Noted(\"#")).map(|l| l.contains("#7 Faster") && l.contains("this branch")), [true, false])
+    assert(t.choose("#7 Faster"))
+    assert_eq((t.state.tabs.last().map(|x| x.of), t.state.followed), (Some(Pull(7)), (true, 7)))
+    let word = |id: Int, body: Str| pulls.Word { id: id, author: "bob", at: "", body: body }
+    let whole = pulls.Whole { pull: one, me: "ana", repo: "a/b", remote: "origin", body: "Why it is", commits: 1, came: 1, gone: 1, state: "clean", tip: "", ways: ["squash"], talk: [], reviews: [], threads: [pulls.Thread { path: "x.go", old: false, line: 1, was: 1, settled: false, hunk: "", words: [word(5, "really?")] }], runs: [] }
+    t.tell(PullRead(whole, 0))
+    assert(t.state.tabs.last().map(|x| x.sections[0].new.lines.contains("Why it is")) ?? false)
+    assert(places(t.state).any(|p| p.0 == ui.Under(1, ui.Place(ui.Clock, "Fetching its files…"))))
+    t.tell(Touched("#7", [changed("x.go", Modified), changed("y.go", Modified)]))
+    assert(t.choose("Open All"))
+    let x = doc.section("x.go", "x.go", "M", "a\n".to_bytes(), "b\n".to_bytes())
+    give(mut t, [x, doc.section("y.go", "y.go", "M", "a\n".to_bytes(), "b\n".to_bytes())])
+    assert("{board(t.state)}".contains("really?"))
+    // said since, with the place kept
+    t.tell(PullRead({ whole with threads: [{ whole.threads[0] with words: [word(5, "really?"), word(6, "yes, really")] }] }, 0))
+    assert("{board(t.state)}".contains("yes, really"))
+    assert_eq(title(t.state, Made("#7")), "#7 (Files)")
+    // another branch has another one first
+    t.tell(Unread(7, "no network"))
+    assert_eq(status(t.state), "no network")
 }

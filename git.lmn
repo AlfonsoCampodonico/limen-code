@@ -833,8 +833,19 @@ pub fn changes(mut self: Repo, c: Commit) -> Result[List[Change], Str] {
         Some(p) => self.commit(p).map(|x| x.tree) ?? "",
         None => "",
     }
+    self.from_tree(before, c.tree)
+}
+
+// What changed from one commit to another.
+pub fn changes_from(mut self: Repo, old: Str, new: Str) -> Result[List[Change], Str] {
+    let was = (self.commit(old)?).tree
+    let now = (self.commit(new)?).tree
+    self.from_tree(was, now)
+}
+
+fn from_tree(mut self: Repo, old: Str, new: Str) -> Result[List[Change], Str] {
     let mut out: List[Change] = []
-    self.between(before, c.tree, "", mut out)?
+    self.between(old, new, "", mut out)?
     let found = self.moved(out)
     Ok(found.sort_by(|x| x.path))
 }

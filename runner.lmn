@@ -4,7 +4,7 @@
 // system's sandbox: what holds it is that it may start only the programs it was
 // granted, and does only what is listed in `answer`.
 //
-//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant exec=./notify --grant exec=git -- SCRATCH
+//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant exec=./notify --grant exec=git --grant exec=gh -- SCRATCH
 //
 // It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
 // program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
@@ -12,6 +12,7 @@
 // reads from a file.
 use errands
 use gitwork
+use hubwork
 use json
 use replies
 
@@ -31,14 +32,15 @@ fn answer(h: Hands, what: Str, ask: json.Value, say: fn(json.Value)) -> Result[j
             if r.code == 0 { Ok(json.Value.Null) } else { Err(r.stderr.trim()) }
         },
         "git" => gitwork.answer(h.exec, h.disk, h.scratch, ask, |s| say(json.Value.Str(s))),
+        "hub" => hubwork.answer(h.exec, h.scratch, ask, |s| say(json.Value.Str(s))),
         "agent" => replies.reply(h.exec, ask),
         _ => Err("it does not know how to {what}"),
     }
 }
 
 // Whether it goes on once the window is closed. Git is not to be stopped half
-// way through a commit or a rebase.
-fn stays(what: Str) -> Bool { what == "agent" || what == "git" }
+// way through a commit or a rebase, nor a review as it is sent.
+fn stays(what: Str) -> Bool { what == "agent" || what == "git" || what == "hub" }
 
 fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
 

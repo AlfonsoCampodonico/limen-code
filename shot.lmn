@@ -6,12 +6,13 @@
 // A step is a command's title ("Side by Side"), a line of the sidebar by its
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
-// With "helped" git itself does its part, given --grant exec=git too.
+// With "helped" git itself does its part, given --grant exec=git too, and gh with exec=gh.
 // Folders of agents are given as to the app: --grant folder=codex=DIR:ro
 use agents
 use app
 use gitwork
 use ground
+use hubwork
 use json
 use ui
 use work
@@ -32,7 +33,9 @@ fn main(root: Root) -> Result[(), Str] {
     let mut e = work.ears(agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode")))
     e.held = held
     let now = root.clock.now_ms().value()
-    let tell: Option[fn(json.Value) -> Result[json.Value, Str]] = if args.contains("helped") { Some(|ask: json.Value| gitwork.answer(root.exec, root.fs, (top, root.fs), ask, |_| ())) } else { None }
+    let tell: Option[fn(Str, json.Value) -> Result[json.Value, Str]] = if args.contains("helped") {
+        Some(|by: Str, ask: json.Value| if by == "hub" { hubwork.answer(root.exec, (top, root.fs), ask, |_| ()) } else { gitwork.answer(root.exec, root.fs, (top, root.fs), ask, |_| ()) })
+    } else { None }
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
     if tell.is_some() { app.step(mut a, app.Msg.Helped(true)) }
@@ -67,7 +70,7 @@ fn main(root: Root) -> Result[(), Str] {
 }
 
 // Answers what is asked, until nothing is.
-fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Option[fn(json.Value) -> Result[json.Value, Str]], inbox: Chan[app.Msg]) {
+fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Option[fn(Str, json.Value) -> Result[json.Value, Str]], inbox: Chan[app.Msg]) {
     let mut more = true
     while more {
         for ask in a.asks {

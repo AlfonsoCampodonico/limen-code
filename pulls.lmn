@@ -1,0 +1,369 @@
+// Pull requests: what is known of them, read from what the runner brings
+// (hubwork.lmn), and one as a page of Markdown.
+use agents
+use doc
+use json
+use time
+
+pub struct Pull {
+    pub number: Int,
+    pub title: Str,
+    pub author: Str,
+    pub draft: Bool,
+    pub open: Bool,
+    pub merged: Bool,
+    // its branch, in which repository that is, and its last commit
+    pub head: Str,
+    pub from: Str,
+    pub sha: Str,
+    // the branch it is for, and where that was
+    pub base: Str,
+    pub base_sha: Str,
+    pub reviewers: List[Str],
+    pub url: Str,
+    // when it last changed
+    pub updated: Str,
+    pub checks: Checks,
+    // "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED" or ""
+    pub review: Str,
+}
+
+pub enum Checks {
+    // none, or not known
+    Unknown,
+    Passed,
+    Failed,
+    Running,
+}
+
+// The open ones, and who looks at them.
+pub struct List_ {
+    pub me: Str,
+    pub repo: Str,
+    pub all: List[Pull],
+}
+
+// Something that was said, and when.
+pub struct Word {
+    pub id: Int,
+    pub author: Str,
+    pub at: Str,
+    pub body: Str,
+}
+
+// A conversation about a line.
+pub struct Thread {
+    pub path: Str,
+    // about the text before, or the new one
+    pub old: Bool,
+    // from 1, or 0 where the line is not in the files any more; then where it was
+    pub line: Int,
+    pub was: Int,
+    pub settled: Bool,
+    pub hunk: Str,
+    pub words: List[Word],
+}
+
+pub struct Whole {
+    pub pull: Pull,
+    pub me: Str,
+    pub repo: Str,
+    pub remote: Str,
+    pub body: Str,
+    pub commits: Int,
+    pub came: Int,
+    pub gone: Int,
+    // "clean", "dirty", "blocked", "behind", "unstable" or "unknown"
+    pub state: Str,
+    // where the base is now
+    pub tip: Str,
+    // "squash", "merge", "rebase", as far as they are allowed there
+    pub ways: List[Str],
+    pub talk: List[Word],
+    // with "APPROVED", "CHANGES_REQUESTED", "COMMENTED" or "DISMISSED"
+    pub reviews: List[(Str, Word)],
+    pub threads: List[Thread],
+    pub runs: List[(Str, Checks)],
+}
+
+// A comment on a line that is not sent yet.
+pub struct Note {
+    pub path: Str,
+    pub old: Bool,
+    // from 1
+    pub line: Int,
+    pub body: Str,
+}
+
+// ---------- reading ----------
+
+fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+fn number(v: json.Value, key: Str) -> Int { v.get(key).flat_map(|x| x.as_int()) ?? 0 }
+
+fn yes(v: json.Value, key: Str) -> Bool { v.get(key).flat_map(|x| x.as_bool()) ?? false }
+
+fn many(v: json.Value, key: Str) -> List[json.Value] { v.get(key).flat_map(|x| x.as_list()) ?? [] }
+
+// How a check went, in all the words GitHub has for it.
+fn check(s: Str) -> Checks {
+    match s.to_lower() {
+        "success" | "neutral" | "skipped" => Passed,
+        "failure" | "error" | "timed_out" | "cancelled" | "action_required" | "startup_failure" | "stale" => Failed,
+        "" => Unknown,
+        _ => Running,
+    }
+}
+
+// All checks as one.
+pub fn sum(all: List[Checks]) -> Checks {
+    if all.contains(Checks.Failed) { Failed } else if all.contains(Checks.Running) { Running } else if all.contains(Checks.Passed) { Passed } else { Unknown }
+}
+
+fn pull(v: json.Value) -> Pull {
+    Pull {
+        number: number(v, "number"),
+        title: text(v, "title").trim(),
+        // the author is null once the account is gone
+        author: if text(v, "author") == "" { "ghost" } else { text(v, "author") },
+        draft: yes(v, "draft"),
+        open: text(v, "state") == "open",
+        merged: yes(v, "merged"),
+        head: text(v, "head"),
+        from: text(v, "from"),
+        sha: text(v, "sha"),
+        base: text(v, "base"),
+        base_sha: text(v, "base_sha"),
+        reviewers: many(v, "reviewers").map(|x| x.as_str() ?? ""),
+        url: text(v, "url"),
+        updated: text(v, "updated"),
+        checks: Unknown,
+        review: "",
+    }
+}
+
+pub fn list(v: json.Value) -> List_ {
+    let states = map(many(v, "states").map(|s| (number(s, "number"), s)))
+    List_ {
+        me: v.get("me").map(|m| text(m, "login")) ?? "",
+        repo: text(v, "repo"),
+        all: many(v, "pulls").map(|p| {
+            let p = pull(p)
+            match states.get(p.number) {
+                Some(s) => { p with checks: check(text(s, "checks")), review: text(s, "review") },
+                None => p,
+            }
+        }),
+    }
+}
+
+fn word(v: json.Value) -> Word {
+    Word { id: number(v, "id"), author: if text(v, "author") == "" { "ghost" } else { text(v, "author") }, at: text(v, "at"), body: text(v, "body").replace("\r\n", "\n").trim() }
+}
+
+pub fn whole(v: json.Value) -> Whole {
+    let p = v.get("pull") ?? json.Value.Null
+    let settled = many(v, "settled").map(|x| x.as_int() ?? 0)
+    let mut threads: List[Thread] = []
+    let mut of: Map[Int, Int] = map()
+    for r in many(v, "remarks").sort_by(|r| number(r, "id")) {
+        let w = word(r)
+        if let Some(i) = of.get(number(r, "to")) {
+            threads[i].words.push(w)
+            of[w.id] = i
+            continue
+        }
+        of[w.id] = threads.len()
+        threads.push(Thread { path: text(r, "path"), old: text(r, "side") == "LEFT", line: number(r, "line"), was: number(r, "was"), settled: settled.contains(w.id), hunk: text(r, "hunk"), words: [w] })
+    }
+    let runs = many(v, "runs").map(|r| (if text(r, "state") == "cancelled" { "{text(r, "name")} (cancelled)" } else { text(r, "name") }, check(text(r, "state")))) + many(v, "states").map(|r| (text(r, "name"), check(text(r, "state"))))
+    let ways = v.get("ways") ?? json.Value.Null
+    let about = pull(p)
+    Whole {
+        pull: { about with checks: sum(runs.map(|r| r.1)) },
+        me: v.get("me").map(|m| text(m, "login")) ?? "",
+        repo: text(v, "repo"),
+        remote: text(v, "remote"),
+        body: text(p, "body").replace("\r\n", "\n").trim(),
+        commits: number(p, "commits"),
+        came: number(p, "additions"),
+        gone: number(p, "deletions"),
+        state: text(p, "mergeable_state"),
+        tip: match v.get("tip").map(|t| text(t, "sha")) {
+            Some(s) if s != "" => s,
+            _ => about.base_sha,
+        },
+        ways: if yes(ways, "push") { ["squash", "merge", "rebase"].filter(|w| yes(ways, w)) } else { [] },
+        talk: many(v, "talk").map(|x| word(x)),
+        reviews: many(v, "reviews").filter(|r| text(r, "state") != "PENDING").map(|r| (text(r, "state"), word(r))),
+        threads: threads,
+        runs: runs.sort_by(|r| r.0),
+    }
+}
+
+// ---------- order ----------
+
+// Your branch's first, then those that wait for your review, then your own,
+// and why each is where it is.
+pub fn in_order(l: List_, branch: Str) -> List[(Pull, Str)] {
+    let place = |p: Pull| if p.head == branch && p.from == l.repo { 0 } else if p.reviewers.contains(l.me) { 1 } else if p.author == l.me { 2 } else { 3 }
+    // the sort leaves those of a kind as they were, the latest first
+    l.all.sort_by(|p| place(p)).map(|p| (p, match place(p) {
+        0 => "this branch",
+        1 => "waits for your review",
+        _ => p.author,
+    }))
+}
+
+// Its checks and reviews in a word or two.
+pub fn how(p: Pull) -> Str {
+    let mut out: List[Str] = []
+    if p.merged { out.push("merged") } else if !p.open { out.push("closed") } else if p.draft { out.push("draft") }
+    match p.review {
+        "APPROVED" => out.push("approved"),
+        "CHANGES_REQUESTED" => out.push("changes requested"),
+        _ => {},
+    }
+    match p.checks {
+        Passed => out.push("checks passed"),
+        Failed => out.push("checks failed"),
+        Running => out.push("checks running"),
+        Unknown => {},
+    }
+    out.join(", ")
+}
+
+// ---------- as a page ----------
+
+pub fn ago(now: Int, at: Str) -> Str {
+    let Ok(t) = time.parse_iso(at) else { return "" }
+    let gone = now - t.value()
+    if gone > 30 * 24 * 3600 * 1000 { return time.format(t, "%d %b %Y") }
+    let s = agents.ago(gone)
+    if s == "now" { "just now" } else { "{s} ago" }
+}
+
+fn plural(n: Int, what: Str) -> Str {
+    if n == 1 { "1 {what}" } else { "{n} {what}s" }
+}
+
+pub fn page(w: Whole, now: Int) -> Str {
+    let p = w.pull
+    let mut out = ["# {p.title} #{p.number}"]
+    let state = if p.merged { "Merged. " } else if !p.open { "Closed. " } else if p.draft { "Draft. " } else { "" }
+    let head = if p.from != "" && p.from != w.repo { "{p.from}:{p.head}" } else { p.head }
+    out.push("{state}**{p.author}** {if p.merged { "brought" } else { "wants to bring" }} {plural(w.commits, "commit")} from `{head}` into `{p.base}`: {w.came} lines added and {w.gone} removed.")
+    if p.open && w.state == "dirty" { out.push("**It has conflicts with `{p.base}`.**") }
+    if p.open && w.state == "behind" { out.push("It is behind `{p.base}`, and has to be brought up to it before it is merged.") }
+    if w.runs.len() > 0 {
+        let of = |c: Checks| w.runs.filter(|r| r.1 == c).map(|r| r.0)
+        let parts = [("failed", of(Failed)), ("running", of(Running)), ("passed", of(Passed))].filter(|x| x.1.len() > 0)
+        out.push("**Checks:** {parts.map(|x| "{x.1.len()} {x.0}").join(", ")}")
+        let named = parts.filter(|x| x.0 != "passed").flat_map(|x| x.1.map(|n| "- {if x.0 == "failed" { "✗" } else { "…" }} {n}"))
+        if named.len() > 0 { out.push(named.join("\n")) }
+    }
+    // what each one said last counts
+    let mut last: Map[Str, Str] = map()
+    for (what, by) in w.reviews {
+        if what != "COMMENTED" { last[by.author] = what }
+    }
+    let said = last.entries().filter(|e| e.1 != "DISMISSED").map(|e| "**{e.0}** {verdict(e.1)}")
+    let wait = p.reviewers.filter(|r| r != "").map(|r| "**{r}** is asked to review")
+    if said.len() + wait.len() > 0 { out.push((said + wait).join(", ")) }
+    out.push("---")
+    out.push(if w.body == "" { "*No description.*" } else { uncommented(w.body) })
+    // in the order it was said
+    let mut all: List[(Str, Str)] = w.talk.map(|x| (x.at, "**{x.author}**, {ago(now, x.at)}\n\n{uncommented(x.body)}"))
+    for (what, x) in w.reviews {
+        if x.body == "" && what == "COMMENTED" { continue }
+        all.push((x.at, "**{x.author}** {verdict(what)}, {ago(now, x.at)}{if x.body == "" { "" } else { "\n\n{uncommented(x.body)}" }}"))
+    }
+    for t in w.threads {
+        let at = if t.line > 0 { " line {t.line}" } else if t.was > 0 { " line {t.was}, which is another by now" } else { "" }
+        let code = t.hunk.split("\n").filter(|l| !l.starts_with("@@"))
+        let shown = if code.is_empty() { "" } else { "```diff\n{code.skip((code.len() - 3).max(0)).join("\n")}\n```\n\n" }
+        let words = t.words.map(|x| "**{x.author}**, {ago(now, x.at)}\n\n{uncommented(x.body)}").join("\n\n")
+        all.push((t.words[0].at, "`{t.path}`{at}{if t.settled { ", resolved" } else { "" }}\n\n{shown}{words}"))
+    }
+    for (_, s) in all.sort_by(|x| x.0) {
+        out.push("---")
+        out.push(s)
+    }
+    out.join("\n\n") + "\n"
+}
+
+fn verdict(s: Str) -> Str {
+    match s {
+        "APPROVED" => "approved",
+        "CHANGES_REQUESTED" => "asks for changes",
+        "DISMISSED" => "had a review that was dismissed",
+        _ => "commented",
+    }
+}
+
+// Without what GitHub does not show either.
+fn uncommented(s: Str) -> Str {
+    let mut out = ""
+    let mut rest = s
+    while let Some(i) = rest.index_of("<!--") {
+        out = out + rest.slice(0, i)
+        let after = rest.slice(i, rest.len())
+        rest = match after.index_of("-->") {
+            Some(e) => after.slice(e + 3, after.len()),
+            None => "",
+        }
+    }
+    (out + rest).trim()
+}
+
+// ---------- beside the lines ----------
+
+// What was said about the lines of a file, and what is still to be sent. The
+// numbers of what is to be sent are below 0.
+pub fn beside(path: Str, was: Str, threads: List[Thread], notes: List[Note], now: Int) -> List[doc.Talk] {
+    let mut out: List[doc.Talk] = []
+    for t in threads {
+        if t.line == 0 || t.path != path && t.path != was { continue }
+        let words = t.words.map(|x| ("{x.author}, {ago(now, x.at)}", unfenced(x.body)))
+        out.push(doc.Talk { id: t.words[0].id, old: t.old, line: t.line - 1, shut: t.settled, words: words })
+    }
+    for (i, n) in notes.with_index() {
+        if n.path == path { out.push(doc.Talk { id: -1 - i, old: n.old, line: n.line - 1, shut: false, words: [("Not sent yet", n.body)] }) }
+    }
+    out
+}
+
+// Beside the lines all text is plain, and the marks around code only take room.
+fn unfenced(s: Str) -> Str {
+    s.split("\n").filter(|l| !l.trim().starts_with("```") || l.trim() == "```suggestion").map(|l| if l.trim() == "```suggestion" { "Suggested change:" } else { l }).join("\n")
+}
+
+// ---------- tests ----------
+
+pub fn made_up(n: Int, title: Str, author: Str, head: Str) -> Pull {
+    Pull { number: n, title: title, author: author, draft: false, open: true, merged: false, head: head, from: "a/b", sha: (0..<40).map(|_| "{n % 10}").join(""), base: "main", base_sha: "", reviewers: [], url: "", updated: "", checks: Unknown, review: "" }
+}
+
+fn known(s: Str) -> json.Value { json.parse(s) ?? json.Value.Null }
+
+test "the list and its order" {
+    let l = list(known("\{\"me\":\{\"login\":\"ana\"\},\"repo\":\"a/b\",\"pulls\":[\{\"number\":1,\"title\":\"One\",\"author\":null,\"state\":\"open\",\"reviewers\":[]\},\{\"number\":2,\"author\":\"ana\",\"state\":\"open\",\"head\":\"x\",\"from\":\"a/b\"\},\{\"number\":3,\"author\":\"bob\",\"state\":\"open\",\"reviewers\":[\"ana\"],\"head\":\"y\",\"from\":\"bob/b\"\},\{\"number\":4,\"author\":\"ana\",\"state\":\"open\",\"head\":\"y\",\"from\":\"a/b\",\"draft\":true\}],\"states\":[\{\"number\":2,\"review\":\"APPROVED\",\"checks\":\"SUCCESS\"\},\{\"number\":4,\"checks\":\"PENDING\",\"review\":null\}]\}"))
+    assert_eq(in_order(l, "y").map(|p| (p.0.number, p.1)), [(4, "this branch"), (3, "waits for your review"), (2, "ana"), (1, "ghost")])
+    assert_eq(l.all.map(|p| how(p)), ["", "approved, checks passed", "", "draft, checks running"])
+}
+
+test "one, with what was said about its lines" {
+    let w = whole(known("\{\"me\":\{\"login\":\"ana\"\},\"repo\":\"a/b\",\"pull\":\{\"number\":7,\"title\":\"T\",\"author\":\"ana\",\"state\":\"open\",\"head\":\"x\",\"from\":\"c/b\",\"base\":\"main\",\"base_sha\":\"aa\",\"commits\":1,\"body\":\"a<!-- b -->\\r\\nc\"\},\"tip\":\{\"sha\":\"bb\"\},\"ways\":\{\"squash\":true,\"merge\":false,\"rebase\":true,\"push\":true\},\"talk\":[],\"reviews\":[\{\"author\":\"bob\",\"state\":\"CHANGES_REQUESTED\",\"at\":\"2026-01-02T00:00:00Z\",\"body\":\"\"\},\{\"author\":\"bob\",\"state\":\"APPROVED\",\"at\":\"2026-01-03T00:00:00Z\",\"body\":\"fine\"\}],\"remarks\":[\{\"id\":5,\"path\":\"f\",\"line\":3,\"was\":3,\"side\":\"RIGHT\",\"author\":\"bob\",\"at\":\"2026-01-02T00:00:00Z\",\"body\":\"why\\n```c\\nx\\n```\",\"hunk\":\"@@ -1 +1 @@\\n+x\"\},\{\"id\":6,\"to\":5,\"path\":\"f\",\"line\":3,\"side\":\"RIGHT\",\"author\":\"ana\",\"at\":\"2026-01-02T01:00:00Z\",\"body\":\"so\"\},\{\"id\":8,\"path\":\"f\",\"line\":null,\"was\":9,\"side\":\"LEFT\",\"author\":\"bob\",\"body\":\"gone\"\}],\"runs\":[\{\"name\":\"t\",\"state\":\"success\"\},\{\"name\":\"u\",\"state\":\"in_progress\"\}],\"states\":[\{\"name\":\"v\",\"state\":\"failure\"\}],\"settled\":[8]\}"))
+    assert_eq((w.tip, w.ways, w.pull.checks), ("bb", ["squash", "rebase"], Checks.Failed))
+    assert_eq(w.threads.map(|t| (t.line, t.settled, t.words.len())), [(3, false, 2), (0, true, 1)])
+    let now = time.date(2026, 1, 2).value() + 7200000
+    assert_eq(beside("f", "f", w.threads, [Note { path: "f", old: true, line: 1, body: "n" }], now), [
+        doc.Talk { id: 5, old: false, line: 2, shut: false, words: [("bob, 2 h ago", "why\nx"), ("ana, 1 h ago", "so")] },
+        doc.Talk { id: -1, old: true, line: 0, shut: false, words: [("Not sent yet", "n")] },
+    ])
+    let s = page(w, now)
+    for part in ["# T #7", "`c/b:x` into `main`", "1 failed, 1 running, 1 passed", "- ✗ v\n- … u", "**bob** approved", "\na\nc\n", "`f` line 9, which is another by now, resolved", "```diff\n+x\n```"] {
+        assert(s.contains(part))
+    }
+    assert(!s.contains("<!--"))
+}

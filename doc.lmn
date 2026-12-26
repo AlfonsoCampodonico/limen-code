@@ -26,6 +26,19 @@ pub struct Section {
     pub free: Bool,
     // a file with conflicts: our side of them is the old text, theirs the new
     pub torn: Option[torn.Torn],
+    // what people said about its lines
+    pub talks: List[Talk],
+}
+
+// A conversation about a line, which stands under it.
+pub struct Talk {
+    pub id: Int,
+    pub old: Bool,
+    pub line: Int,
+    // only its beginning shows, until it is pressed
+    pub shut: Bool,
+    // who said it and when, and what
+    pub words: List[(Str, Str)],
 }
 
 fn longest() -> Int { 20 * 1024 * 1024 }
@@ -58,6 +71,7 @@ pub fn section(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Sectio
         note: note,
         free: false,
         torn: None,
+        talks: [],
     }
 }
 
@@ -70,7 +84,7 @@ pub fn live(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Section {
         return if mark == "" { whole(path, new) } else { section(path, was, mark, old, new) }
     }
     let a = diff.Text { lines: old.to_str().split("\n"), open: false }
-    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true, torn: None }
+    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true, torn: None, talks: [] }
     let out = s.with_lines(if old == new { a.lines } else { new.to_str().split("\n") })
     if mark == "" || out.came + out.gone > 0 { return out }
     { out with note: if was != path { "Moved from {was}, with the same content" } else if new.is_empty() { "Empty file" } else { "Only the file's mode changed" } }
@@ -112,6 +126,7 @@ pub fn conflicts(path: Str, data: Bytes, ours: Bytes, theirs: Bytes) -> Section 
         note: "",
         free: false,
         torn: Some(t),
+        talks: [],
     }
 }
 
@@ -146,13 +161,14 @@ pub fn whole(path: Str, data: Bytes) -> Section {
         note: if n == 0 { "Empty file" } else { "" },
         free: false,
         torn: None,
+        talks: [],
     }
 }
 
 // A file with only words to say about it.
 pub fn said(path: Str, was: Str, mark: Str, note: Str) -> Section {
     let none = diff.text("")
-    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false, torn: None }
+    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false, torn: None, talks: [] }
 }
 
 fn is_binary(b: Bytes) -> Bool {
@@ -189,6 +205,9 @@ pub enum Row {
     // over a conflict, what can be done about it: its section and run, or -1
     // for the file as a whole
     Choose(Int, Int),
+    // a line of a conversation: its section, which of the section's it is, on
+    // which side, and the text, which is a name where it begins
+    Remark(Int, Int, Bool, Bool, Str),
 }
 
 pub struct Layout {
@@ -221,6 +240,10 @@ pub struct Look {
     pub open: Map[(Int, Int), Bool],
     // sections of which only the name shows
     pub shut: Map[Int, Bool],
+    // conversations that were pressed, by their numbers, to be shown the other way
+    pub turned: Map[Int, Bool],
+    // how many letters have room beside each other in one
+    pub room: Int,
 }
 
 // Lines shown around a change.
@@ -238,16 +261,32 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
         if s.torn.map(|t| t.count()) == Some(0) { out.rows.push(Choose(i, -1)) }
         if s.note != "" { out.rows.push(Say(i)) }
         let last = s.runs.len() - 1
+        // under each line that shows, on its side
+        let remarks = |old: Int, new: Int, mut rows: List[Row]| {
+            for (t, x) in s.talks.with_index() {
+                if x.line == (if x.old { old } else { new }) { say(i, t, x, look, mut rows) }
+            }
+        }
         for (k, r) in s.runs.with_index() {
             if r.same {
                 let top = if k == 0 { 0 } else { around() }
                 let end = if k == last { 0 } else { around() }
                 let hidden = r.n - top - end
-                let all = look.whole || s.mark == "" || hidden < 2 || look.open.contains((i, k))
-                for j in 0..<if all { r.n } else { top } { out.rows.push(Same(i, r.a + j, r.b + j)) }
+                let within = |x: Talk| {
+                    let at = x.line - if x.old { r.a } else { r.b }
+                    at >= top && at < r.n - end
+                }
+                let all = look.whole || s.mark == "" || hidden < 2 || look.open.contains((i, k)) || s.talks.any(|x| within(x))
+                for j in 0..<if all { r.n } else { top } {
+                    out.rows.push(Same(i, r.a + j, r.b + j))
+                    if s.talks.len() > 0 { remarks(r.a + j, r.b + j, mut out.rows) }
+                }
                 if !all {
                     out.rows.push(Gap(i, k, hidden))
-                    for j in r.n - end..<r.n { out.rows.push(Same(i, r.a + j, r.b + j)) }
+                    for j in r.n - end..<r.n {
+                        out.rows.push(Same(i, r.a + j, r.b + j))
+                        if s.talks.len() > 0 { remarks(r.a + j, r.b + j, mut out.rows) }
+                    }
                 }
             } else {
                 if s.torn.map(|t| t.count() > 0) == Some(true) { out.rows.push(Choose(i, k)) }
@@ -258,18 +297,70 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
                         if p.b >= 0 { out.rows.push(Changed(i, k, j, false, true)) }
                     }
                 } else if look.split {
-                    for j in 0..<pairs.len() { out.rows.push(Changed(i, k, j, true, true)) }
+                    for (j, p) in pairs.with_index() {
+                        out.rows.push(Changed(i, k, j, true, true))
+                        if s.talks.len() > 0 { remarks(p.a, p.b, mut out.rows) }
+                    }
                 } else {
                     for (j, p) in pairs.with_index() {
-                        if p.a >= 0 { out.rows.push(Changed(i, k, j, true, false)) }
+                        if p.a >= 0 {
+                            out.rows.push(Changed(i, k, j, true, false))
+                            if s.talks.len() > 0 { remarks(p.a, -2, mut out.rows) }
+                        }
                     }
                     for (j, p) in pairs.with_index() {
-                        if p.b >= 0 { out.rows.push(Changed(i, k, j, false, true)) }
+                        if p.b >= 0 {
+                            out.rows.push(Changed(i, k, j, false, true))
+                            if s.talks.len() > 0 { remarks(-2, p.b, mut out.rows) }
+                        }
                     }
                 }
                 out.blocks.push(Block { from: from, to: out.rows.len(), gone: r.n > 0, came: r.m > 0 })
             }
         }
+    }
+    out
+}
+
+// The rows of a conversation.
+fn say(i: Int, t: Int, x: Talk, look: Look, mut rows: List[Row]) {
+    let add = |named: Bool, text: Str, mut rows: List[Row]| rows.push(Remark(i, t, x.old, named, text))
+    if x.shut != look.turned.contains(x.id) {
+        let (who, text) = x.words[0]
+        add(true, "▸ {who}: {fold(text, look.room).first() ?? ""}{if x.words.len() > 1 { " (and {x.words.len() - 1} more)" } else { "" }}", mut rows)
+        return
+    }
+    for (who, text) in x.words {
+        add(true, who, mut rows)
+        for line in fold(text, look.room) { add(false, line, mut rows) }
+    }
+}
+
+// A text in lines of so many letters, broken between words where it can be.
+pub fn fold(s: Str, room: Int) -> List[Str] {
+    let room = room.max(16)
+    let mut out: List[Str] = []
+    for line in s.split("\n") {
+        let mut at = ""
+        // how many letters are in it, or -1 before its first word
+        let mut n = -1
+        for word in line.split(" ") {
+            let mut rest = word
+            let mut m = rest.chars().len()
+            if n >= 0 && n + 1 + m > room {
+                out.push(at)
+                n = -1
+            }
+            while m > room {
+                let c = rest.chars()
+                out.push(c.take(room).join(""))
+                rest = c.skip(room).join("")
+                m = m - room
+            }
+            at = if n >= 0 { "{at} {rest}" } else { rest }
+            n = n + 1 + m
+        }
+        out.push(if at.trim() == "" { "" } else { at })
     }
     out
 }
@@ -359,7 +450,7 @@ pub fn byte_at(s: Str, column: Int) -> Int {
 // ---------- tests ----------
 
 fn plain(split: Bool) -> Look {
-    Look { split: split, whole: false, only: false, open: map(), shut: map() }
+    Look { split: split, whole: false, only: false, open: map(), shut: map(), turned: map(), room: 40 }
 }
 
 fn some_lines(n: Int, but: Int) -> Bytes {
@@ -405,4 +496,34 @@ test "a file that is written in" {
     assert_eq(s.with_lines(["a", "b", ""]).runs.len(), 1)
     // an empty one has a line to write in
     assert_eq(layout([live("a", "a", "", bytes([]), bytes([]))], only).rows, [Head(0), Same(0, 0, 0)])
+}
+
+test "what is said about lines" {
+    let talk = |id: Int, old: Bool, line: Int, shut: Bool| Talk { id: id, old: old, line: line, shut: shut, words: [("ana", "one two"), ("bob", "x\ny")] }
+    let s = section("a.txt", "a.txt", "M", some_lines(20, -1), some_lines(20, 10))
+    let l = layout([{ s with talks: [talk(1, true, 10, false), talk(2, false, 9, true)] }], plain(true))
+    // the head, a gap, three lines, the shut one, the change, the open one
+    assert_eq(l.rows[4], Same(0, 9, 9))
+    assert_eq(l.rows[5], Remark(0, 1, false, true, "▸ ana: one two (and 1 more)"))
+    assert_eq(l.rows.skip(7).take(5), [Remark(0, 0, true, true, "ana"), Remark(0, 0, true, false, "one two"), Remark(0, 0, true, true, "bob"), Remark(0, 0, true, false, "x"), Remark(0, 0, true, false, "y")])
+    // one that is far from the changes has its lines shown
+    let far = layout([{ s with talks: [talk(1, false, 2, false)] }], plain(true))
+    assert(!far.rows.take(10).any(|r| match r {
+        Gap(..) => true,
+        _ => false,
+    }))
+    let turned = { plain(false) with turned: map([(1, true)]) }
+    assert_eq(layout([{ s with talks: [talk(1, true, 10, false)] }], turned).rows.count(|r| match r {
+        Remark(..) => true,
+        _ => false,
+    }), 1)
+}
+
+test "a text in lines" for (s, want) in [
+    ("a short one", ["a short one"]),
+    ("one two three four five", ["one two three", "four five"]),
+    ("aaaaaaaaaaaaaaaaaaaaaaaa b", ["aaaaaaaaaaaaaaaa", "aaaaaaaa b"]),
+    ("a\n\n  b", ["a", "", "  b"]),
+] {
+    assert_eq(fold(s, 16), want)
 }

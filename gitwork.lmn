@@ -6,14 +6,14 @@ use hash
 use json
 
 // How a program that was started did.
-struct Ran {
-    good: Bool,
-    out: Str,
+pub struct Ran {
+    pub good: Bool,
+    pub out: Str,
     // what it said, for a person to read
-    said: Str,
+    pub said: Str,
 }
 
-fn run(exec: Exec, at: Str, args: List[Str]) -> Result[Ran, Str] {
+pub fn run(exec: Exec, at: Str, args: List[Str]) -> Result[Ran, Str] {
     if !at.starts_with("/") { return Err("`{at}` is no folder") }
     let r = exec.run("git", ["-C", at] + args).map_error(|e| "git cannot be started: {e.message()}")?
     Ok(Ran { good: r.code == 0, out: r.stdout, said: plain(if r.stderr.trim() == "" { r.stdout } else { r.stderr }) })
@@ -33,6 +33,8 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
             say("Fetching…")
             done(run(exec, at, ["fetch", "--all"])?)
         },
+        // a pull request's commits, and where its branch left its base
+        "bring" => bring(exec, at, ask, say),
         "pull" => {
             say("Pulling…")
             // how, when both sides have commits of their own and git is not
@@ -66,6 +68,25 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
 
 fn done(r: Ran) -> Result[json.Value, Str] {
     if r.good { Ok(json.Value.Str(r.said)) } else { Err(r.said) }
+}
+
+// The commits of a pull request are kept without a name, as they are only looked at.
+fn bring(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
+    let (remote, base, head, tip) = (text(ask, "remote"), text(ask, "base"), text(ask, "head"), text(ask, "tip"))
+    let n = ask.get("id").flat_map(|v| v.as_int()) ?? 0
+    if remote == "" || remote.starts_with("-") || n <= 0 { return Err("`{remote}` has no pull request {n}") }
+    if ![head, tip].all(|id| id.len() >= 40 && id.to_bytes().to_list().all(|c| c >= 48 && c <= 57 || c >= 97 && c <= 102)) { return Err("`{head}` is no commit") }
+    let has = |id: Str| run(exec, at, ["cat-file", "-e", "{id}^\{commit\}"]).map(|r| r.good) ?? false
+    if !has(head) || !has(tip) {
+        say("Fetching pull request {n}…")
+        let r = run(exec, at, ["fetch", "--quiet", "--no-tags", remote, "refs/pull/{n}/head", "refs/heads/{base}"])?
+        // the base's branch can be gone once it is merged
+        if !r.good && !(run(exec, at, ["fetch", "--quiet", "--no-tags", remote, "refs/pull/{n}/head"])?).good { return Err(r.said) }
+    }
+    let r = run(exec, at, ["merge-base", tip, head])?
+    if r.good { Ok(json.Value.Str(r.out.trim())) } else {
+        Err(if r.said == "" { "Its branch and {base} have no commit in common here" } else { r.said })
+    }
 }
 
 // ---------- settings ----------
