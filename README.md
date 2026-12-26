@@ -21,7 +21,8 @@ Apple silicon comes first.
   unfolds its message and files.
 - **Explorer**, which a folder opens on, with every file in git's colours. A
   file shows marks beside the lines that changed, and a press on one opens the
-  diff. **Source Control** (⌥⌘G) lists what changed, by folder.
+  diff. **Source Control** (⌥⌘G) lists what changed, by folder, and a
+  second press goes back to the files.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.

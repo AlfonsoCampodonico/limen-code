@@ -626,7 +626,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
     let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(t.of) } else { "● {title(t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
     ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar([
-        ui.Mode(ui.Copies, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
+        ui.Mode(ui.Folder, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
         ui.Mode(ui.Lens, "Search", a.side == Side.Search && !a.hidden, Show(Side.Search)),
         ui.Mode(ui.Web, "Source Control", a.side == Source && !a.hidden, Show(Source)),
         if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") },
@@ -2366,6 +2366,8 @@ fn act_on(mut a: App, m: Msg) {
         In(what) => hear(mut a, what),
         Go(i) => if let Some(p) = a.list.get(i) { act(mut a, p.1) },
         Show(side) => {
+            // a second press goes back to the files
+            let side = if side == Source && a.side == Source && !a.hidden { Explorer } else { side }
             // a second time, it goes to what is typed over it
             if a.side == side && !a.hidden { a.seeks = a.seeks + 1 }
             if a.side != side { a.query = "" }
@@ -2616,6 +2618,8 @@ test "a folder opens on its files, and shows what changed when asked" {
     assert(lists(t.state, "a.go"))
     assert(t.choose("src"))
     assert(!lists(t.state, "a.go"))
+    assert(t.menu("Source Control"))
+    assert(lists(t.state, "src") && !lists(t.state, "Open All"))
 }
 
 test "a press shows a change, and another file takes its tab" {
@@ -2707,7 +2711,6 @@ test "history opens a commit and its files" {
     let mut t = began()
     let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, made: 0, zone: 60, title: "Add it", message: "Add it" }
     t.tell(Logged([c], true))
-    assert(t.click("Source Control"))
     assert(lists(t.state, "Ann, 01 Jan 2026, 0123456"))
     assert(t.choose("Add it"))
     assert_eq(t.state.asks.last(), Some(ListFiles(c)))
