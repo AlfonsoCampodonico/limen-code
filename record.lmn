@@ -1,0 +1,524 @@
+// Stages, throws away and commits, as git does, through write.lmn. Nothing is
+// run, so what git would run at these (hooks, filters, a program that signs)
+// is looked for, and it stops there or says so.
+//
+// Of the settings only the repository's own are seen, not those for all of a
+// user's repositories.
+use git
+use ground
+use hash
+use ignore
+use time
+use write
+
+// What it works on.
+pub struct Place {
+    // the folder, to write to
+    pub work: Fs,
+    pub held: ground.Ground,
+    pub clock: Clock,
+}
+
+fn where(p: Place, r: git.Repo) -> Result[write.Where, Str] { r.place(p.held, "{p.clock.now_ms().value()}") }
+
+// ---------- staging ----------
+
+// Puts files in the index as they are on the disk. Gives what is to be said
+// about it, or "".
+pub fn stage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[Str, Str] {
+    let w = where(p, r)?
+    let locked = write.open(w)?
+    match put(mut r, p, w, locked, some) {
+        Ok((s, said)) => {
+            s.save()?
+            Ok(said)
+        },
+        Err(e) => {
+            locked.abandon()
+            Err(e)
+        },
+    }
+}
+
+fn put(mut r: git.Repo, p: Place, w: write.Where, s: write.Stage, some: List[git.Change]) -> Result[(write.Stage, Str), Str] {
+    if some.count(|c| c.how == Untracked) >= git.enough() { return Err("there are too many new files to be staged here: is something to be ignored?") }
+    let mut s = s
+    let mut puts: List[write.Put] = []
+    let mut drops: List[Str] = []
+    let mut scripts: List[Str] = []
+    let mut marks = marks_of(r)
+    for c in some {
+        let path = c.path
+        if let Some(at) = link_above(r.work, path) {
+            if c.how == Untracked { return Err("{path} is behind the link {at}") }
+            drops.push(path)
+            continue
+        }
+        let (old, new) = git.modes(c)
+        if let Ok(to) = r.work.read_link(path) {
+            puts.push(write.Put { path: path, mode: write.link_mode(), id: write.object(w, "blob", to.to_bytes())?, seen: write.unseen() })
+        } else if r.work.is_dir(path) {
+            if old != write.module_mode() {
+                // the files in it are changes of their own
+                drops.push(path)
+                continue
+            }
+            // what is not committed in a submodule stays there
+            let id = c.new.replace("-dirty", "")
+            if id != "" && id != c.old {
+                puts.push(write.Put { path: path, mode: old, id: r.id_of(id)?, seen: write.unseen() })
+            } else if some.len() == 1 {
+                return Err("the changes in {path} are to be committed there first")
+            }
+        } else if r.work.exists(path) {
+            let (data, seen) = take(r.work, path, p.clock)?
+            if c.how == Conflicted && has_marks(data) { return Err("{path} still has the marks of a conflict in it") }
+            let mode = if new == write.file_mode(true) || old == write.file_mode(true) { write.file_mode(true) } else { write.file_mode(false) }
+            if c.how == Untracked && data.slice(0, 2).to_str() == "#!" { scripts.push(path) }
+            let was = if c.old != "" && c.how != Conflicted { r.read(c.old).map(|o| o.data) ?? bytes([]) } else { bytes([]) }
+            let data = marks.cleaned(path, data, was).map_error(|e| "{path} {e}")?
+            puts.push(write.Put { path: path, mode: mode, id: write.object(w, "blob", data)?, seen: seen })
+        } else {
+            drops.push(path)
+        }
+    }
+    s.change(puts, drops)?
+    let said = if scripts.is_empty() {
+        ""
+    } else {
+        "{scripts[0]}{if scripts.len() > 1 { " and {scripts.len() - 1} more" } else { "" }} may be made to be run, which this app cannot see: `git update-index --chmod=+x` says so to git"
+    }
+    Ok((s, said))
+}
+
+// A file, and how it was on the disk when it was read.
+fn take(work: Fs, path: Str, clock: Clock) -> Result[(Bytes, write.Seen), Str] {
+    let bad = |e: IoError| "{path}: {e.message()}"
+    let before = work.info(path).map_error(bad)?
+    let text = work.read(path).map_error(bad)?
+    let after = work.info(path).map_error(bad)?
+    // one written to again in the same moment would look the same
+    let still = before.modified_ms == after.modified_ms && before.size == after.size && after.size == text.len() && clock.now_ms() - after.modified_ms > 2000ms
+    Ok((text.to_bytes(), write.Seen { size: after.size, modified_ms: after.modified_ms.value(), fresh: !still }))
+}
+
+// The folder a path is in that is a link, if one is.
+fn link_above(work: Fs, path: Str) -> Option[Str] {
+    let parts = path.split("/")
+    for n in 1..<parts.len() {
+        let at = parts.take(n).join("/")
+        if work.read_link(at).is_ok() { return Some(at) }
+    }
+    None
+}
+
+fn has_marks(data: Bytes) -> Bool {
+    let text = "\n{data.to_str()}"
+    text.contains("\n<<<<<<< ") && text.contains("\n>>>>>>> ")
+}
+
+// Has files in the index as the last commit has them.
+pub fn unstage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), Str] {
+    let w = where(p, r)?
+    let s = write.open(w)?
+    match put_back(mut r, s, some) {
+        Ok(s) => s.save(),
+        Err(e) => {
+            s.abandon()
+            Err(e)
+        },
+    }
+}
+
+fn put_back(mut r: git.Repo, s: write.Stage, some: List[git.Change]) -> Result[write.Stage, Str] {
+    let mut s = s
+    // the commit can be another by now than the one it was seen against
+    let paths = map(some.map(|c| (c.path, true)))
+    let mut puts: List[write.Put] = []
+    let mut drops: List[Str] = []
+    for c in (r.status()?).staged {
+        if !paths.contains(c.path) { continue }
+        let (mode, _) = git.modes(c)
+        if c.old == "" || c.was != c.path { drops.push(c.path) }
+        if c.old != "" { puts.push(write.Put { path: c.was, mode: mode, id: r.id_of(c.old)?, seen: write.unseen() }) }
+    }
+    s.change(puts, drops)?
+    Ok(s)
+}
+
+// ---------- throwing away ----------
+
+// Has files on the disk as the index has them, and removes new ones. What
+// cannot be is left as it is, and told of.
+pub fn restore(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), Str] {
+    let w = where(p, r)?
+    let mut s = write.open(w)?
+    let mut left: List[Str] = []
+    match r.status() {
+        Ok(now) => {
+            let there = map(now.changed.map(|c| (c.path, c)))
+            let mut marks = marks_of(r)
+            let mut puts: List[write.Put] = []
+            for c in some {
+                // what was seen when it was asked for must be what is there
+                let done = if there.get(c.path) == Some(c) { restore_one(mut r, p, mut marks, c) } else { Err("has changed since") }
+                if let Err(e) = done { left.push("{c.path} {e}") }
+                if done.is_ok() && c.how != Untracked && let Ok((_, seen)) = take(r.work, c.path, p.clock) {
+                    puts.push(write.Put { path: c.path, mode: git.modes(c).0, id: r.id_of(c.old) ?? bytes([]), seen: seen })
+                }
+            }
+            // git goes by the size that is written down of a file
+            if puts.is_empty() {
+                s.abandon()
+            } else {
+                match s.change(puts, []) {
+                    Ok(_) => s.save()?,
+                    Err(e) => {
+                        s.abandon()
+                        return Err(e)
+                    },
+                }
+            }
+        },
+        Err(e) => {
+            s.abandon()
+            return Err(e)
+        },
+    }
+    if left.is_empty() { Ok(()) } else { Err("Left as it is: {left[0]}{if left.len() > 1 { ", and {left.len() - 1} more" } else { "" }}") }
+}
+
+fn restore_one(mut r: git.Repo, p: Place, mut marks: Marks, c: git.Change) -> Result[(), Str] {
+    let bad = |e: IoError| "cannot be written: {e.message()}"
+    let path = c.path
+    let (mode, _) = git.modes(c)
+    let link = r.work.read_link(path).is_ok()
+    if link_above(r.work, path).is_some() { return Err("is behind a link") }
+    if c.how == Conflicted { return Err("has a conflict to resolve") }
+    if mode == write.module_mode() { return Err("is another repository") }
+    if link && !r.work.exists(path) { return Err("is a link to nothing or out of this folder, which this app cannot remove") }
+    if c.how == Untracked { return p.work.remove(path).map_error(|e| "cannot be removed: {e.message()}") }
+    if mode == write.link_mode() { return Err("is a link, which this app cannot make") }
+    if r.work.is_dir(path) && !link { return Err("is a folder now") }
+    let data = (r.read(c.old)?).data
+    marks.can_write(path, data)?
+    // not through the link, to what it leads to
+    if link { p.work.remove(path).map_error(bad)? }
+    let parts = path.split("/")
+    for n in 1..<parts.len() {
+        let at = parts.take(n).join("/")
+        if !r.work.is_dir(at) { p.work.make_dir(at).map_error(bad)? }
+    }
+    p.work.write(path, data.to_str()).map_error(bad)?
+    if mode == write.file_mode(true) { p.work.set_executable(path, true).map_error(bad)? }
+    Ok(())
+}
+
+// ---------- what git changes in a file on its way ----------
+
+// What `.gitattributes` and the settings say of files.
+struct Marks {
+    work: Fs,
+    extra: Str,
+    crlf: Str,
+    // the `.gitattributes` read, by folder
+    read: Map[Str, Str],
+}
+
+fn marks_of(r: git.Repo) -> Marks {
+    Marks { work: r.work, extra: r.shared().read("info/attributes") ?? "", crlf: (r.set("core", "autocrlf") ?? "").to_lower(), read: map() }
+}
+
+// The last thing that is said of a file, by attribute: "set", "unset" or a value.
+fn of(mut self: Marks, path: Str) -> Map[Str, Str] {
+    let parts = path.split("/")
+    let mut out: Map[Str, Str] = map()
+    for n in 0..<parts.len() {
+        let under = parts.take(n).map(|x| "{x}/").join("")
+        if !self.read.contains(under) { self.read[under] = self.work.read("{under}.gitattributes") ?? "" }
+        said_in(self.read.get(under) ?? "", under, path, mut out)
+    }
+    said_in(self.extra, "", path, mut out)
+    out
+}
+
+fn said_in(text: Str, under: Str, path: Str, mut out: Map[Str, Str]) {
+    for line in text.lines() {
+        let words = line.replace("\t", " ").split(" ").filter(|x| x != "")
+        if words.len() < 2 || words[0].starts_with("#") || words[0].starts_with("[") || !ignore.names(words[0], under, path) { continue }
+        for x in words.skip(1) {
+            if x == "binary" {
+                out["text"] = "unset"
+            } else if x.starts_with("-") {
+                out[x.slice(1, x.len())] = "unset"
+            } else if x.starts_with("!") {
+                out.remove(x.slice(1, x.len()))
+            } else if let Some(i) = x.index_of("=") {
+                out[x.slice(0, i)] = x.slice(i + 1, x.len())
+            } else {
+                out[x] = "set"
+            }
+        }
+    }
+}
+
+// What git would do with a file that this does not.
+fn stops(all: Map[Str, Str], data: Bytes) -> Result[(), Str] {
+    let filter = all.get("filter") ?? "unset"
+    if filter != "unset" && filter != "set" { return Err("goes through the filter `{filter}`, which this app does not run: use git for it") }
+    if (all.get("working-tree-encoding") ?? "unset") != "unset" { return Err("is kept in another encoding, which this app does not do: use git for it") }
+    if all.get("ident") == Some("set") && data.to_str().contains("$Id") { return Err("has an $Id$ that git fills in, which this app does not do: use git for it") }
+    Ok(())
+}
+
+// A file as git keeps it: with its line ends made plain where it is told to.
+// `was` is what it kept before.
+fn cleaned(mut self: Marks, path: Str, data: Bytes, was: Bytes) -> Result[Bytes, Str] {
+    let all = self.of(path)
+    stops(all, data)?
+    let text = data.to_str()
+    if !text.contains("\r\n") { return Ok(data) }
+    let how = all.get("text") ?? (if all.contains("eol") { "set" } else if self.crlf == "true" || self.crlf == "input" { "auto" } else { "unset" })
+    if how == "unset" || how == "auto" && (is_odd(data) || was.to_str().contains("\r\n")) { return Ok(data) }
+    Ok(text.replace("\r\n", "\n").to_bytes())
+}
+
+// Whether git would write this as it is.
+fn can_write(mut self: Marks, path: Str, data: Bytes) -> Result[(), Str] {
+    let all = self.of(path)
+    stops(all, data)?
+    let how = all.get("text") ?? ""
+    if how != "unset" && (all.get("eol") == Some("crlf") || self.crlf == "true") && data.to_str().contains("\n") && !data.to_str().contains("\r") {
+        return Err("has line ends that git changes: use git for it")
+    }
+    Ok(())
+}
+
+// As git tells what is no text: a zero, a return alone, or many odd bytes.
+fn is_odd(b: Bytes) -> Bool {
+    let mut odd = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c == 0 || c == 13 && (i + 1 >= b.len() || b[i + 1] != 10) { return true }
+        if c == 127 || c < 32 && c != 8 && c != 9 && c != 10 && c != 12 && c != 13 && c != 27 { odd = odd + 1 }
+    }
+    odd > (b.len() - odd) / 128
+}
+
+// ---------- committing ----------
+
+pub struct Order {
+    pub message: Str,
+    // everything that changed, not only what is staged
+    pub all: Bool,
+    // in place of the last commit
+    pub amend: Bool,
+    // "Name <mail>", or "" for who made commits here before
+    pub who: Str,
+    // though git would run something at it
+    pub anyway: Bool,
+}
+
+pub enum Outcome {
+    // its name, and what is to be said besides
+    Made(Str, Str),
+    // nobody is known to have made it
+    Nameless,
+    // what git would do and this does not: "it has the hook `x`"
+    Stopped(Str),
+}
+
+pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
+    let message = write.tidy(o.message)
+    if message == "" { return Err("a commit needs a message") }
+    let w = where(p, r)?
+    let head = write.head(w)?
+    for (file, what) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
+        if w.git.exists(file) { return Err("a {what} is not finished: finish it with git") }
+    }
+    // the commits of an unfinished merge
+    let mut merged: List[Bytes] = []
+    for l in (w.git.read("MERGE_HEAD") ?? "").lines() {
+        if l.trim() != "" { merged.push(r.id_of(l.trim())?) }
+    }
+    if o.amend && merged.len() > 0 { return Err("a merge is not finished, so the last commit cannot be amended") }
+    let last = match head.id {
+        Some(id) => Some(raw(mut r, hash.hex(id))?),
+        None => None,
+    }
+    if o.amend && last.is_none() { return Err("there is no commit to amend") }
+    let now = p.clock.now_ms()
+    let zone = match time.local_zone(p.clock) {
+        Ok(z) => time.offset_in(now, z).value(),
+        Err(_) => 0,
+    }
+    let Some((name, mail)) = who(r, o.who) else { return Ok(Nameless) }
+    let me = write.Person { name: name, mail: mail, at: now.value() / 1000, zone: zone }
+    if !o.anyway {
+        if let Some(what) = stopped(r, w, last, me) { return Ok(Stopped(what)) }
+    }
+    let mut parents: List[Bytes] = merged
+    let mut author = me
+    if let Some(l) = last && o.amend {
+        author = l.author
+        parents = l.parents
+    } else if let Some(id) = head.id {
+        parents = [id] + merged
+    }
+    let mut said = ""
+    let s = write.open(w)?
+    let ready = if o.all {
+        match r.status() {
+            Ok(all) => put(mut r, p, w, s, all.changed),
+            Err(e) => Err(e),
+        }
+    } else {
+        Ok((s, ""))
+    }
+    let mut s = s
+    let tree = match ready {
+        Ok((full, more)) => {
+            s = full
+            said = more
+            s.tree()
+        },
+        Err(e) => Err(e),
+    }
+    let tree = match tree {
+        Ok(t) if !o.amend && merged.is_empty() && t == last.map(|l| l.tree) ?? empty(r) => Err("nothing is staged"),
+        t => t,
+    }
+    let tree = match tree {
+        Ok(t) => t,
+        Err(e) => {
+            s.abandon()
+            return Err(e)
+        },
+    }
+    s.save()?
+    let id = write.commit(w, tree, parents, author, me, message, head)?
+    for f in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+        if merged.len() > 0 && w.git.exists(f) {
+            w.git.remove(f).map_error(|e| "the merge is committed, but {f} is left: {e.message()}")?
+        }
+    }
+    Ok(Made(hash.hex(id), said))
+}
+
+// The name of a tree with nothing in it.
+fn empty(r: git.Repo) -> Bytes {
+    let none = "tree 0\0".to_bytes()
+    if r.id_of(hash.sha256_hex(none)).is_ok() { hash.sha256(none) } else { hash.sha1(none) }
+}
+
+// A commit with all that amending it needs.
+struct Raw {
+    tree: Bytes,
+    parents: List[Bytes],
+    author: write.Person,
+    committer: write.Person,
+    signed: Bool,
+}
+
+fn raw(mut r: git.Repo, id: Str) -> Result[Raw, Str] {
+    let text = (r.read(id)?).data.to_str()
+    let head = text.slice(0, text.index_of("\n\n") ?? text.len())
+    let nobody = write.Person { name: "", mail: "", at: 0, zone: 0 }
+    let mut out = Raw { tree: bytes([]), parents: [], author: nobody, committer: nobody, signed: false }
+    for l in head.split("\n") {
+        let (key, rest) = match l.index_of(" ") {
+            Some(i) => (l.slice(0, i), l.slice(i + 1, l.len())),
+            None => (l, ""),
+        }
+        match key {
+            "tree" => { out.tree = r.id_of(rest)? },
+            "parent" => out.parents.push(r.id_of(rest)?),
+            "author" => { out.author = person(rest) ?? nobody },
+            "committer" => { out.committer = person(rest) ?? nobody },
+            "gpgsig" | "gpgsig-sha256" => { out.signed = true },
+            _ => {},
+        }
+    }
+    Ok(out)
+}
+
+// "Name <mail> 1700000000 +0100", or without the time.
+fn person(s: Str) -> Option[write.Person] {
+    let Some(from) = s.index_of("<") else { return None }
+    let Some(to) = s.last_index_of(">") else { return None }
+    if to < from { return None }
+    let when = s.slice(to + 1, s.len()).trim().split(" ")
+    let z = when.get(1) ?? ""
+    let far = z.replace("+", "").replace("-", "").parse_int() ?? 0
+    let minutes = far / 100 * 60 + far % 100
+    Some(write.Person { name: s.slice(0, from).trim(), mail: s.slice(from + 1, to), at: (when.get(0) ?? "").parse_int() ?? 0, zone: if z.starts_with("-") { -minutes } else { minutes } })
+}
+
+// Who makes the commit: who is told, who the repository's settings say, or who
+// did something here last.
+fn who(r: git.Repo, told: Str) -> Option[(Str, Str)] {
+    if let Some(p) = person(told) && p.name != "" { return Some((p.name, p.mail)) }
+    let (name, mail) = (r.set("user", "name") ?? "", r.set("user", "email") ?? "")
+    if name != "" && mail != "" { return Some((name, mail)) }
+    for g in [r.data(), r.shared()] {
+        let Some(l) = (g.read("logs/HEAD") ?? "").lines().last() else { continue }
+        // two names of commits come first
+        let l = l.split("\t")[0]
+        let from = l.index_of(" ") ?? 0
+        if let Some(p) = person(l.slice(from * 2 + 2, l.len())) && p.name != "" {
+            return Some((if name != "" { name } else { p.name }, if mail != "" { mail } else { p.mail }))
+        }
+    }
+    None
+}
+
+// What git would run now, said to go after "This app runs no programs, and".
+fn stopped(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> Option[Str] {
+    let yes = (r.set("commit", "gpgsign") ?? "").to_lower()
+    let sign = ["true", "yes", "on", "1"].contains(yes)
+    let mut hooks: List[Str] = []
+    for s in write.stops(w, r.set("core", "hookspath") ?? "", sign) {
+        if s.kind == "hook" { hooks.push(s.what) }
+    }
+    let mut out: List[Str] = []
+    if hooks.len() > 0 { out.push("this repository has hooks for a commit ({hooks.join(", ")})") }
+    if sign {
+        out.push("commits here are to be signed, which this one will not be")
+    } else if let Some(l) = last && l.signed && l.committer.mail == me.mail && yes == "" {
+        out.push("your last commit here is signed, which this one will not be")
+    }
+    if out.is_empty() { None } else { Some(out.join(", and ")) }
+}
+
+// ---------- tests ----------
+
+test "who made it" for (s, name, mail, at, zone) in [
+    ("Ada L <ada@example.com> 1700000000 -0330", "Ada L", "ada@example.com", 1700000000, -210),
+    ("Ada <a@b>", "Ada", "a@b", 0, 0),
+    ("<a@b> 5 +0530", "", "a@b", 5, 330),
+] {
+    let Some(p) = person(s) else { panic("nobody") }
+    assert_eq((p.name, p.mail, p.at, p.zone), (name, mail, at, zone))
+}
+
+test "line ends" (fs: virtual Fs) {
+    assert(fs.write(".gitattributes", "* text=auto\n*.bat eol=crlf\n*.png binary\n*.psd filter=lfs -text\n").is_ok())
+    assert(fs.make_dir("a").is_ok() && fs.write("a/.gitattributes", "*.raw -text\n").is_ok())
+    let mut m = Marks { work: fs, extra: "", crlf: "", read: map() }
+    let crlf = "one\r\ntwo\r\n".to_bytes()
+    let lf = Ok("one\ntwo\n".to_bytes())
+    assert_eq(m.cleaned("a/x.txt", crlf, bytes([])), lf)
+    // it had them before
+    assert_eq(m.cleaned("a/x.txt", crlf, crlf), Ok(crlf))
+    assert_eq(m.cleaned("x.bat", crlf, bytes([])), lf)
+    assert_eq(m.cleaned("a/x.raw", crlf, bytes([])), Ok(crlf))
+    assert_eq(m.cleaned("x.png", crlf, bytes([])), Ok(crlf))
+    assert(m.cleaned("x.psd", crlf, bytes([])).is_err())
+    assert(m.can_write("x.bat", "a\n".to_bytes()).is_err())
+    assert(m.can_write("x.txt", "a\n".to_bytes()).is_ok())
+}
+
+test "the marks of a conflict" {
+    assert(has_marks("a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> x\n".to_bytes()))
+    assert(!has_marks("a <<<<<<< HEAD\n".to_bytes()))
+}

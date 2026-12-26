@@ -1,6 +1,6 @@
 [package]
 name = "limen-code"
-version = "0.4.0"
+version = "0.5.0"
 description = "A fast, simple desktop editor for git repositories and their diffs"
 
 # What `limen run` gives the program: a window, the folder the user picks in

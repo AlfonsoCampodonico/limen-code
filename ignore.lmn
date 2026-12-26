@@ -42,6 +42,9 @@ pub fn with_file(self: Rules, under: Str, text: Str) -> Rules {
     Rules { all: all }
 }
 
+// Whether a sign in a file of the folder `under` names this file.
+pub fn names(sign: Str, under: Str, path: Str) -> Bool { Rules { all: [] }.with_file(under, sign).ignores(path, false) }
+
 // The last rule that names it decides.
 pub fn ignores(self: Rules, path: Str, folder: Bool) -> Bool {
     let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())

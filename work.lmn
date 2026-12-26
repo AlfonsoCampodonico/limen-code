@@ -6,6 +6,7 @@ use doc
 use find
 use git
 use ground
+use record
 use sheet
 use ui
 
@@ -14,6 +15,7 @@ pub struct Desk {
     // only read, but for the files that are saved
     fs: Fs,
     full: Fs,
+    clock: Clock,
     // where it is, and the folders the user has picked until now
     at: Str,
     held: ground.Ground,
@@ -35,7 +37,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
     let mut held = ground.none()
     if let Some((at, fs)) = here {
         held = held.with(at, fs)
-        on = open(fs, at, held, inbox)
+        on = open(fs, at, clock, held, inbox)
     }
     let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
@@ -69,7 +71,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
             AskFolder => match ui.open_folder(desk, "Open a folder", []) {
                 Ok(Some(f)) => {
                     held = held.with(f.path, f.fs)
-                    on = open(f.fs, f.path, held, inbox)
+                    on = open(f.fs, f.path, clock, held, inbox)
                 },
                 Ok(None) => {},
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
@@ -77,7 +79,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
             Enter(path) | Allow(path) => if let Some(d) = on {
                 let to = if let Allow(_) = ask { d.at } else { path }
                 if held.reach(path).is_some() || pick(desk, path, mut held, inbox) {
-                    if let Some(fs) = held.reach(to) { on = open(fs, to, held, inbox) }
+                    if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
                 }
             },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
@@ -158,7 +160,7 @@ fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
 }
 
 // Opens the folder that is at this path.
-pub fn open(fs: Fs, at: Str, held: ground.Ground, inbox: Chan[app.Msg]) -> Option[Desk] {
+pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.Msg]) -> Option[Desk] {
     let read = fs.read_only()
     let mut trouble = ""
     let mut away = ""
@@ -174,7 +176,7 @@ pub fn open(fs: Fs, at: Str, held: ground.Ground, inbox: Chan[app.Msg]) -> Optio
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0 }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0 }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
@@ -211,7 +213,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         // the window's own loop asks for what is not held
         Enter(path) => {
             let Some(fs) = d.held.reach(path) else { return Err("{path} is not open to this app") }
-            if let Some(to) = open(fs, path, d.held, inbox) { d = to }
+            if let Some(to) = open(fs, path, d.clock, d.held, inbox) { d = to }
             return Ok(())
         },
         Save(path, text, base, version) => {
@@ -248,6 +250,15 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     // the repository goes back in the desk with what it has read since
     let mut r = r
     d.repo = None
+    let place = record.Place { work: d.full, held: d.held, clock: d.clock }
+    if let Some(done) = change(mut r, place, ask, inbox) {
+        d.repo = Some(r)
+        // it shows what is so now, and then what went wrong
+        answer(mut d, app.Ask.Look, inbox)?
+        let said = done?
+        if said != "" { inbox.send(app.Msg.Trouble(said)) }
+        return Ok(())
+    }
     let done = from(mut r, mut d.told, ask, inbox)
     if let Graph(n) = ask {
         d.tree = n
@@ -263,6 +274,32 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     }
     d.repo = Some(r)
     done
+}
+
+// Does what changes the repository, and gives what is to be said about it.
+// None when it is asked for something else.
+fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) -> Option[Result[Str, Str]] {
+    match ask {
+        Stage(some) => Some(record.stage(mut r, p, some)),
+        Unstage(some) => Some(record.unstage(mut r, p, some).map(|_| "")),
+        Restore(some) => Some(record.restore(mut r, p, some).map(|_| "")),
+        Make(c) => Some(match record.commit(mut r, p, record.Order { message: c.message, all: c.all, amend: c.amend, who: c.who, anyway: c.anyway }) {
+            Ok(Made(id, said)) => {
+                inbox.send(app.Msg.Committed(id.slice(0, 7), c.message.trim().split("\n")[0]))
+                Ok(said)
+            },
+            Ok(Nameless) => {
+                inbox.send(app.Msg.Nameless(c))
+                Ok("")
+            },
+            Ok(Stopped(what)) => {
+                inbox.send(app.Msg.Hooked(c, what))
+                Ok("")
+            },
+            Err(e) => Err("Not committed: {e}"),
+        }),
+        _ => None,
+    }
 }
 
 fn tree(mut r: git.Repo, d: Desk, inbox: Chan[app.Msg]) {
@@ -368,9 +405,9 @@ fn heard(inbox: Chan[app.Msg]) -> List[app.Msg] {
     out
 }
 
-test "a file is made and saved, but not over another's change" (fs: virtual Fs) {
+test "a file is made and saved, but not over another's change" (fs: virtual Fs, clock: virtual Clock) {
     let inbox: Chan[app.Msg] = channel(100)
-    let Some(d) = open(fs, "/x/demo", ground.none(), inbox) else { panic("not open") }
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
     let mut d = d
     assert_eq(answer(mut d, app.Ask.Create("a/b/new.txt"), inbox), Ok(()))
     assert_eq(heard(inbox).last(), Some(app.Msg.Created("a/b/new.txt")))

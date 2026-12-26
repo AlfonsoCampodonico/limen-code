@@ -1,5 +1,6 @@
 // Reads a git repository from its files: what `git status`, `git log` and
-// `git show` find, without running git. It takes an `Fs` and never writes.
+// `git show` find, without running git. It takes an `Fs` and never writes:
+// record.lmn does.
 //
 // What it needs can be outside the folder: a linked worktree, a submodule and
 // a clone that borrows objects have some of it elsewhere. It is looked for in
@@ -11,6 +12,7 @@ use compress
 use ground
 use hash
 use ignore
+use write
 
 pub struct Repo {
     // the folder that is looked at
@@ -432,6 +434,44 @@ fn unhex(s: Str, wide: Int) -> Option[Bytes] {
 fn digit(c: Int) -> Int {
     if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else { -1 }
 }
+
+// ---------- for writing ----------
+
+// Where to write what is of this repository, in the folders that are held.
+pub fn place(self: Repo, held: ground.Ground, tag: Str) -> Result[write.Where, Str] {
+    let (Some(git), Some(shared)) = (held.reach(self.own), held.reach(self.root)) else { return Err("this repository's git data is not open to this app") }
+    if git.is_read_only() || shared.is_read_only() { return Err("this folder is open for reading only") }
+    let log = (self.set("core", "logallrefupdates") ?? "{!self.bare}").to_lower() != "false"
+    let r = self
+    Ok(write.Where { git: git, shared: shared, wide: self.wide, has: |id| r.has(id), tag: tag, log: log })
+}
+
+fn has(self: Repo, id: Bytes) -> Bool {
+    let name = hash.hex(id)
+    self.packs.any(|p| p.find(id).is_some()) || self.stores.any(|s| s.exists("{name.slice(0, 2)}/{name.slice(2, name.len())}"))
+}
+
+// What this repository's own settings say. Those for all of a user's are not
+// in a folder that is held.
+pub fn set(self: Repo, part: Str, key: Str) -> Option[Str] {
+    settings("{self.common.read("config") ?? ""}\n{self.git.read("config.worktree") ?? ""}").filter(|s| s.0 == part && s.1 == key).last().map(|s| s.2)
+}
+
+// The bytes that an object's name in letters stands for.
+pub fn id_of(self: Repo, id: Str) -> Result[Bytes, Str] {
+    match unhex(id, self.wide) {
+        Some(b) => Ok(b),
+        None => Err("`{id}` is no object's name"),
+    }
+}
+
+// Its own git data, to read.
+pub fn data(self: Repo) -> Fs { self.git }
+
+pub fn shared(self: Repo) -> Fs { self.common }
+
+// What a change was in the index or the commit before, and what it is now.
+pub fn modes(c: Change) -> (Int, Int) { (c.old_mode, c.new_mode) }
 
 // ---------- branches ----------
 
@@ -1042,7 +1082,7 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
     let mut torn: Map[Str, Bool] = map()
     for f in index.files {
         if f.stage > 0 && torn.contains(f.path) { continue }
-        known[f.path] = true
+        known[f.path] = is_module(f.mode)
         if f.stage > 0 {
             torn[f.path] = true
             // against our side of it
@@ -1261,7 +1301,12 @@ fn settings(text: Str) -> List[(Str, Str, Str)] {
                 Some(i) => "{head.slice(0, i).to_lower()}.{head.slice(i + 1, head.len()).trim().replace("\"", "")}",
                 None => head.to_lower(),
             }
-        } else if !line.starts_with("#") && !line.starts_with(";") && let Some(i) = line.index_of("=") {
+        } else if line == "" || line.starts_with("#") || line.starts_with(";") {
+            continue
+        } else if line.index_of("=").is_none() {
+            // a key alone is a yes
+            out.push((part, line.to_lower(), "true"))
+        } else if let Some(i) = line.index_of("=") {
             let value = line.slice(i + 1, line.len()).trim()
             let quoted = value.len() > 1 && value.starts_with("\"") && value.ends_with("\"")
             out.push((part, line.slice(0, i).trim().to_lower(), if quoted { value.slice(1, value.len() - 1) } else { value }))
@@ -1328,8 +1373,9 @@ fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool], mut inner: Bo
 }
 
 // So many new files are enough to show.
-fn enough() -> Int { 5000 }
+pub fn enough() -> Int { 5000 }
 
+// `known` are the files git knows, true for a repository of its own.
 fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str], mut inner: Bool) {
     let names = work.list(under) ?? []
     let mut rules = rules
@@ -1338,10 +1384,13 @@ fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut
     }
     for name in names {
         let path = "{under}{name}"
-        if name == ".git" || known.contains(path) { continue }
+        if name == ".git" { continue }
         if out.len() >= enough() { return }
         // a link is a file, whatever it leads to
-        let folder = work.is_dir(path) && work.read_link(path).is_err()
+        let folder = |p: Str| work.is_dir(p) && work.read_link(p).is_err()
+        // where git knows a file there can be a folder now
+        if let Some(whole) = known.get(path) && (whole || !folder(path)) { continue }
+        let folder = folder(path)
         if rules.ignores(path, folder) { continue }
         if !folder {
             out.push(path)

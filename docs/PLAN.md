@@ -18,7 +18,10 @@ to the reader of `.git`.
 - **One text for a file.** What is typed goes to a draft by the file's path,
   and every tab that shows the file shows the draft, a diff too: it is compared
   again at each key, which takes 7 ms for 10,000 lines. Only saving writes, and
-  only if the disk still has what was read. `.git` is never written.
+  only if the disk still has what was read.
+- **Git can be at work too.** `.git` is written under git's own locks, and each
+  file is moved into place whole. What git would run or knows from elsewhere,
+  as hooks and signing, is looked for and asked about, not passed over.
 - **VSCode's layout and keys**, where a Mac's menus can have them.
 - **Myers' algorithm** in linear space, after lines found on one side only are
   set aside, with a limit on how long it looks for the shortest answer. Changes
@@ -36,12 +39,13 @@ to the reader of `.git`.
 7. The tree of commits.
 8. Markdown as a page.
 9. Worktrees, submodules, bare repositories and borrowed objects.
+10. Staging, discarding and committing.
 
 ## Next
 
-1. Staging and committing, which means writing to `.git`.
+1. Make and remove worktrees.
 2. Compare two branches or commits.
-3. Make and remove worktrees.
+3. Make and switch branches.
 4. A history of one file, and blame.
 5. Rename and delete files in the explorer.
 6. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

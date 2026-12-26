@@ -38,6 +38,7 @@ jobs:
           python3 dev/compare.py "$RUNNER_TEMP/hard"
           sh dev/hard_repo.sh "$RUNNER_TEMP/sha256" sha256
           python3 dev/compare.py "$RUNNER_TEMP/sha256"
+          python3 dev/compare_writes.py 40 & python3 dev/compare_writes.py 40 sha256 && wait $!
           sh dev/places.sh "$RUNNER_TEMP/places" > "$RUNNER_TEMP/places.txt"
           export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/places/config"
           while read -r d; do echo "== $d"; python3 dev/compare.py "$d" || exit 1; done < "$RUNNER_TEMP/places.txt"

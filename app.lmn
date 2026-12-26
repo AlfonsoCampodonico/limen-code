@@ -117,6 +117,8 @@ pub enum Side {
 
 // What stands over the text and has the keys.
 struct Over {
+    // what its field is for
+    what: What,
     // a question, in place of the field
     title: Str,
     // files, commands or lines to pick from, or else a text to find
@@ -130,6 +132,20 @@ struct Over {
     at: Int,
     top: Int,
     list: List[Choice],
+}
+
+// What is typed in the field over the text.
+enum What {
+    // a file, a command, a line: its first letter says
+    Any,
+    // a commit's message: its first line, with the rest of it
+    Title(Str, Bool),
+    // the rest, a line at a time
+    Rest(Str, Str, Bool),
+    // who makes the commit
+    Who(Commit),
+    // the branch of a new worktree
+    Branch,
 }
 
 struct Choice {
@@ -202,6 +218,19 @@ struct Selected {
     to: (Int, Int),
 }
 
+// A commit to be made.
+pub struct Commit {
+    pub message: Str,
+    // of all that changed, not only of what is staged
+    pub all: Bool,
+    // in place of the last one
+    pub amend: Bool,
+    // "Name <mail>", if it was asked for
+    pub who: Str,
+    // without the programs the repository has for it
+    pub anyway: Bool,
+}
+
 pub enum Ask {
     AskFolder,
     // another folder of the repository; and this one again, with one that it needs
@@ -226,6 +255,16 @@ pub enum Ask {
     // matters, and which version of the text this is
     Save(Str, Str, Option[Str], Int),
     Create(Str),
+    // to the index and back
+    Stage(List[git.Change]),
+    Unstage(List[git.Change]),
+    // to what the index has
+    Restore(List[git.Change]),
+    Make(Commit),
+    // a branch, and where its files go
+    AddTree(Str, Str),
+    // one that is there, also with changes that would be lost
+    DropTree(Str, Bool),
 }
 
 pub enum Msg {
@@ -274,6 +313,18 @@ pub enum Msg {
     // forgets what was changed and not saved
     Discard(List[Str]),
     NewFile(Str),
+    StageThese(List[git.Change]),
+    UnstageThese(List[git.Change]),
+    // asks before anything is lost
+    DiscardThese(List[git.Change]),
+    RestoreThese(List[git.Change]),
+    // the field for a message, for the last commit too
+    Write(Bool),
+    Field(What),
+    Question(Str, List[(Str, Msg)]),
+    MakeIt(Commit),
+    NewTree(Str, Str),
+    DropIt(Str, Bool),
     // one after the other
     All(List[Msg]),
     Leave,
@@ -309,6 +360,13 @@ pub enum Msg {
     Saved(Str, Int, Str),
     Clash(Str),
     Created(Str),
+    // a commit's first letters and its title
+    Committed(Str, Str),
+    Nameless(Commit),
+    // programs it would have to run
+    Hooked(Commit, Str),
+    // how much would be lost with a worktree
+    Dirty(Str, Int),
     Trouble(Str),
 }
 
@@ -391,6 +449,7 @@ enum Act {
     Line(Str, find.Hit),
     Near(git.Near),
     Needs(Str),
+    ToCommit,
 }
 
 pub fn base(path: Str) -> Str {
@@ -437,7 +496,7 @@ fn by_folder(a: App, some: List[git.Change], steps: Int, key: Str, of: fn(git.Ch
     let mut last = ""
     for (dir, _, c) in all {
         let fold = "{key}:{dir}"
-        if dir != last { out.push((ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2)))), Turn(fold))) }
+        if dir != last { out.push((ui.WithMenu(ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2))))), Turn(fold))) }
         last = dir
         if dir != "" && a.shut.contains(fold) { continue }
         let mark = letter(c.how)
@@ -485,11 +544,12 @@ fn has(text: Str, query: Str) -> Bool {
 fn changes(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
+    if a.is_repo && dirt(a) > 0 && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
     for (title, all, staged) in [("Staged Changes", a.staged, true), ("Changes", a.changed, false)] {
         let some = all.filter(|c| has(c.path, q))
         if some.is_empty() { continue }
         let open = !a.shut.contains(title)
-        out.push((ui.Fold(open, ui.Section("{title} ({some.len()})")), Turn(title)))
+        out.push((ui.WithMenu(ui.Fold(open, ui.Section("{title} ({some.len()})"))), Turn(title)))
         if !open { continue }
         if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
         by_folder(a, some, 0, title, |c| Work(c.path, staged), mut out)
@@ -783,15 +843,43 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         ui.Item("Copy Relative Path", "", Put(path)),
     ]
     match p.1 {
-        To(Work(path, _)) | To(Plain(path)) => of_file(path),
+        To(Work(path, staged)) => index_menu(if staged { a.staged } else { a.changed }.filter(|c| c.path == path), staged) + [ui.Line] + of_file(path),
+        To(Plain(path)) => of_file(path),
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
+        Turn(key) if key == "Staged Changes" || key.starts_with("Staged Changes:") => index_menu(within_key(a.staged, key), true),
+        Turn(key) if key == "Changes" || key.starts_with("Changes:") => index_menu(within_key(a.changed, key), false),
         Commit(c) => commit_menu(a, c.id),
+        Near(n) if n.how == git.Relation.Linked => [
+            usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))),
+            ui.Item("Copy Path", "", Put(n.path)),
+            ui.Line,
+            usable(!n.here && makes_trees(), ui.Item("Remove Worktree…", "", ask_to_drop(n))),
+        ],
         Near(n) => [usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))), ui.Item("Copy Path", "", Put(n.path))],
         _ => [],
     }
 }
+
+// The changes of a line of the list: all of them, or a folder's.
+fn within_key(some: List[git.Change], key: Str) -> List[git.Change] {
+    match key.index_of(":") {
+        Some(i) => some.filter(|c| folder(c.path) == key.slice(i + 1, key.len())),
+        None => some,
+    }
+}
+
+fn index_menu(some: List[git.Change], staged: Bool) -> List[ui.Entry[Msg]] {
+    let what = if some.len() == 1 { "" } else { " All {some.len()}" }
+    if staged { return [ui.Item("Unstage{what}", "", UnstageThese(some))] }
+    [ui.Item("Stage{what}", "", StageThese(some)), ui.Item("Discard{what} Changes…", "", DiscardThese(some))]
+}
+
+// Making and removing worktrees is asked for here, and not done yet.
+fn makes_trees() -> Bool { false }
+
+fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)}? Its branch stays", [("Remove its folder", DropIt(n.path, false)), ("Cancel", All([]))]) }
 
 // Where the button of the start page is.
 fn button(a: App) -> (Float, Float, Float, Float) {
@@ -871,7 +959,6 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ("File", [
             c("New File…", "N", folder, Quick("+")),
             c("Open Folder…", "O", true, Pick),
-            c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
             c("Go to File…", "P", a.files.len() > 0, Quick("")),
             line,
             c("Save", "S", shown.map(|t| unsaved(a, t).len() > 0) ?? false, SaveThis),
@@ -917,7 +1004,6 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Explorer", "shift+E", a.side == Explorer && !a.hidden, Show(Explorer)),
             tick("Search", "", a.side == Side.Search && !a.hidden, Show(Side.Search)),
             tick("Source Control", "alt+G", a.side == Source && !a.hidden, Show(Source)),
-            c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             tick("Primary Side Bar", "B", !a.hidden, ToggleSide),
             line,
             tick("Side by Side", "D", a.split, Split),
@@ -929,6 +1015,21 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Zoom In", "=", true, Larger),
             c("Zoom Out", "-", true, Smaller),
             c("Reset Zoom", "0", true, Zoom),
+        ]),
+        ("Git", [
+            c("Stage File", "alt+Enter", a.changed.any(|x| x.path == path), StageThese(a.changed.filter(|x| x.path == path))),
+            c("Unstage File", "alt+shift+Enter", a.staged.any(|x| x.path == path), UnstageThese(a.staged.filter(|x| x.path == path))),
+            c("Discard Changes…", "", a.changed.any(|x| x.path == path), DiscardThese(a.changed.filter(|x| x.path == path))),
+            line,
+            c("Stage All", "", a.changed.len() > 0, StageThese(a.changed)),
+            c("Unstage All", "", a.staged.len() > 0, UnstageThese(a.staged)),
+            line,
+            c("Commit…", "Enter", dirt(a) > 0, Write(false)),
+            c("Amend Last Commit…", "", a.head.commit != "", Write(true)),
+            line,
+            c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
+            c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
+            c("New Worktree…", "", makes_trees() && a.head.commit != "", Field(Branch)),
         ]),
         ("Go", [
             c("Go to Line…", "=:", tab, Quick(":")),
@@ -1242,6 +1343,12 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
         (if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)
     }]
     let path = this_file(a)
+    if let Work(p, staged) = t.of {
+        let these = if staged { a.staged } else { a.changed }.filter(|c| c.path == p)
+        if these.len() > 0 {
+            words.push(if staged { ("Unstage", UnstageThese(these)) } else { ("Stage", StageThese(these)) })
+        }
+    }
     if path != "" { words.push((paint.name(path), Quick(">"))) }
     if only_page(a) { words = [] + words } else if t.loaded && free_section(a).is_none() { words = [("Read Only", OpenFile)] + words }
     if !only_page(a) && let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
@@ -1530,6 +1637,7 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     }
     out.push(ui.Box(x + 7.0, y + 7.0, if o.picks { wide - 14.0 } else { wide - 184.0 }, 26.0, if o.typing { ui.Accent } else { ui.Grey }))
     out.push(ui.Box(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, ui.Paper))
+    if o.picks && o.text == "" { out.push(ui.Within(x + 10.0, y, wide - 20.0, 38.0, [ui.Words(x + 13.0, y + 20.0, hint(a, o.what), 13.0, ui.Beside, ui.Faint)])) }
     if !o.picks {
         if !o.typing { out.push(ui.Within(x + 10.0, y, wide - 190.0, tall, [ui.Words(x + 12.0, y + 20.0, o.text, 13.0, ui.Beside, ui.Plain)])) }
         let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
@@ -1564,6 +1672,86 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         out.push(ui.Within(x, top, greater(room, 0.0), pick_tall(), words))
         if c.note != "" { out.push(ui.Coded(x + wide - 12.0, middle, c.note, 11.0, false, false, ui.Before, ui.Faint)) }
     }
+}
+
+// What an empty field is for.
+fn hint(a: App, what: What) -> Str {
+    match what {
+        Any => "",
+        Title(_, amend) => if amend { "Another message for the last commit" } else { "Message, for a commit on {branch_name(a)}" },
+        Rest(..) => "The next line of the description, or nothing to commit",
+        Who(_) => "Your name and mail for commits, as Ada Lovelace <ada@example.com>",
+        Branch => "The branch for the new worktree, there already or new",
+    }
+}
+
+fn commit_of_all(a: App, message: Str, amend: Bool) -> (Str, Msg) {
+    let c = Commit { message: message, all: a.staged.is_empty() && !amend, amend: amend, who: "", anyway: false }
+    let words = if amend {
+        "Amend the last commit{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}"
+    } else if c.all {
+        "Commit all {many(a.changed.len(), "changed file")} to {branch_name(a)}"
+    } else {
+        "Commit {many(a.staged.len(), "staged file")} to {branch_name(a)}"
+    }
+    (words, MakeIt(c))
+}
+
+// Where the files of a new worktree go: beside this folder.
+fn tree_path(a: App, branch: Str) -> Str {
+    let top = a.near.find(|n| n.how == git.Relation.First || n.how == git.Relation.Bare).map(|n| n.path) ?? ""
+    if top == "" { "" } else { "{top}-{branch.replace("/", "-")}" }
+}
+
+// As git has it, but for what nobody types.
+fn is_branch(s: Str) -> Bool {
+    let bad = [" ", "~", "^", ":", "?", "*", "[", "\\", "..", "@\{", "//"]
+    s != "" && s != "@" && !bad.any(|b| s.contains(b)) && !s.starts_with("-") && !s.starts_with("/") && !s.ends_with("/") && !s.ends_with(".") && !s.split("/").any(|p| p.starts_with(".") || p.ends_with(".lock"))
+}
+
+test "a branch's name" {
+    assert(is_branch("topic/one-2") && is_branch("v1.0"))
+    for s in ["", "a b", "/a", "a/", "a..b", "a.lock", ".a", "a/.b", "-a", "a:b", "@", "a@\{b"] { assert(!is_branch(s)) }
+}
+
+fn answers(a: App, what: What, text: Str) -> List[Choice] {
+    let one = |text: Str, does: Msg| Choice { text: text, marked: [], note: "", does: Some(does) }
+    let said = |text: Str| Choice { text: text, marked: [], note: "", does: None }
+    let line = text.trim()
+    match what {
+        Any => choices(a, text),
+        Title(rest, amend) => {
+            if line == "" { return [said("Type what the commit does, then Enter")] }
+            let (words, does) = commit_of_all(a, if rest == "" { line } else { "{line}\n\n{rest}" }, amend)
+            [one(words, does), one("Write a description too…", Field(Rest(line, rest, amend)))]
+        },
+        Rest(title, rest, amend) => {
+            let so_far = [said(title)] + (if rest == "" { [] } else { rest.split("\n").map(|l| said("  {l}")) })
+            let (words, does) = commit_of_all(a, if rest == "" { title } else { "{title}\n\n{rest}" }, amend)
+            let first = if line == "" { one(words, does) } else {
+                one("Add this line", Field(Rest(title, if rest == "" { line } else { "{rest}\n{line}" }, amend)))
+            }
+            [first] + (if line == "" && rest != "" { [one("Leave a line empty", Field(Rest(title, "{rest}\n", amend)))] } else { [] }) + so_far
+        },
+        Who(c) => {
+            let (from, to) = (line.index_of(" <") ?? -1, line.last_index_of(">") ?? -1)
+            if from > 0 && to == line.len() - 1 && line.slice(from + 2, to).contains("@") {
+                [one("Commit as {line}", MakeIt({ c with who: line }))]
+            } else {
+                [said("The repository does not say who you are")]
+            }
+        },
+        Branch => {
+            let path = tree_path(a, line)
+            if line == "" { return [said("Type a branch's name, then Enter")] }
+            if !is_branch(line) || path == "" { return [said("No branch can be called so")] }
+            [Choice { text: short(path, 40), marked: [], note: "new worktree", does: Some(NewTree(line, path)) }]
+        },
+    }
+}
+
+fn ask_for(mut a: App, what: What, text: Str) {
+    a.over = Some(Over { what: what, title: "", picks: true, typing: true, text: text, from: text.len(), to: text.len(), at: 0, top: 0, list: answers(a, what, text) })
 }
 
 // What there is to pick for what was typed.
@@ -1638,7 +1826,7 @@ fn choices(a: App, text: Str) -> List[Choice] {
 }
 
 fn quick(mut a: App, text: Str) {
-    a.over = Some(Over { title: "", picks: true, typing: true, text: text, from: text.len(), to: text.len(), at: 0, top: 0, list: choices(a, text) })
+    ask_for(mut a, Any, text)
 }
 
 fn over_key(mut a: App, o: Over, k: Str, shift: Bool) {
@@ -1710,7 +1898,7 @@ fn over_down(mut a: App, o: Over, x: Float, y: Float) -> Bool {
 // ---------- writing ----------
 
 fn question(title: Str, answers: List[(Str, Msg)]) -> Over {
-    Over { title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }) }
+    Over { what: Any, title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }) }
 }
 
 fn ask_to_save(mut a: App, paths: List[Str], what: Str, then: Msg) {
@@ -1853,7 +2041,7 @@ fn find_here(mut a: App) {
     let text = if some != "" && !some.contains("\n") && some.len() < 200 { some } else {
         a.over.map(|o| if o.picks { "" } else { o.text }) ?? ""
     }
-    a.over = Some(Over { title: "", picks: false, typing: true, text: text, from: 0, to: text.len(), at: 0, top: 0, list: [] })
+    a.over = Some(Over { what: Any, title: "", picks: false, typing: true, text: text, from: 0, to: text.len(), at: 0, top: 0, list: [] })
     match_again(mut a)
     // the match that is the selection, or the first from there on
     if text != "" { near_match(mut a, t.selected.map(|s| s.from.0.min(s.to.0)) ?? top_row(a, t), some == "") }
@@ -2223,6 +2411,7 @@ fn act(mut a: App, what: Act) {
         Fold(path) => turn(mut a, path),
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
         Needs(path) => act_on(mut a, Permit(path)),
+        ToCommit => act_on(mut a, Write(false)),
         More => a.asks.push(Log(a.log.len() + page())),
         Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
         Line(path, l) => visit(mut a, path, Some((l.line, l.from, l.to))),
@@ -2591,7 +2780,7 @@ fn hear(mut a: App, what: ui.Input) {
                 if text == o.text {
                     a.over = Some({ o with from: from, to: to })
                 } else if o.picks {
-                    quick(mut a, text)
+                    ask_for(mut a, o.what, text)
                     if let Some(p) = a.over { a.over = Some({ p with from: from, to: to }) }
                 } else {
                     a.over = Some({ o with text: text, from: from, to: to })
@@ -2802,6 +2991,56 @@ fn act_on(mut a: App, m: Msg) {
             a.entering = None
             a.asks.push(AskFolder)
         },
+        Question(title, all) => { a.over = Some(question(title, all)) },
+        Field(what) => ask_for(mut a, what, ""),
+        Write(amend) => {
+            let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { "" }
+            let end = last.index_of("\n") ?? last.len()
+            let does = Title(last.slice(end, last.len()).trim(), amend)
+            if a.has_unsaved() {
+                ask_to_save(mut a, dirty(a), "Commit", Write(amend))
+                // what is not saved can also stay out of it
+                a.over = a.over.map(|o| { o with list: [o.list[0], Choice { text: "Commit without what is not saved", marked: [], note: "", does: Some(All([Field(does)])) }, o.list[2]] })
+            } else {
+                ask_for(mut a, does, last.slice(0, end))
+            }
+        },
+        StageThese(some) => {
+            let open = some.map(|c| c.path).filter(|p| is_dirty(a, p))
+            if open.len() > 0 { ask_to_save(mut a, open, "Stage", StageThese(some)) } else if some.len() > 0 { a.asks.push(Stage(some)) }
+        },
+        UnstageThese(some) => if some.len() > 0 { a.asks.push(Unstage(some)) },
+        DiscardThese(some) => if let Some(c) = some.first() {
+            let new = some.count(|c| c.how == Untracked)
+            let what = if some.len() == 1 { base(c.path) } else { many(some.len(), "file") }
+            let title = if new == some.len() { "Delete {what}? Git has no copy" } else { "Discard what changed in {what}? It can't be undone" }
+            let more = if new > 0 && new < some.len() { ", and delete {many(new, "new file")}" } else { "" }
+            a.over = Some(question(title, [("Cancel", All([])), ("{if new == some.len() { "Delete" } else { "Discard" }} {what}{more}", RestoreThese(some))]))
+        },
+        RestoreThese(some) => {
+            for c in some { a.drafts.remove(c.path) }
+            a.asks.push(Restore(some))
+        },
+        MakeIt(c) => {
+            a.said = "Committing…"
+            a.asks.push(Make(c))
+        },
+        NewTree(branch, path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", NewTree(branch, path)) } else { enter(mut a, AddTree(branch, path)) },
+        DropIt(path, all) => a.asks.push(DropTree(path, all)),
+        Committed(id, title) => {
+            a.said = "Committed {id}: {title}"
+        },
+        Nameless(c) => {
+            a.said = ""
+            ask_for(mut a, Who(c), "")
+        },
+        Hooked(c, what) => {
+            a.said = ""
+            a.over = Some(question("This app runs no programs, and {what}", [("Commit anyway", MakeIt({ c with anyway: true })), ("Cancel", All([]))]))
+        },
+        Dirty(path, n) => {
+            a.over = Some(question("{base(path)} has {many(n, "change")} that no commit has", [("Cancel", All([])), ("Remove it, and lose them", DropIt(path, true))]))
+        },
         GoIn(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", GoIn(path)) } else { enter(mut a, Enter(path)) },
         Permit(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Choose the folder", Permit(path)) } else { enter(mut a, Allow(path)) },
         Refresh => {
@@ -2954,6 +3193,7 @@ fn act_on(mut a: App, m: Msg) {
         Trouble(s) => {
             a.trouble = s
             if s != "" { a.after = None }
+            if s != "" && a.said == "Committing…" { a.said = "" }
         },
     }
 }
@@ -3456,6 +3696,58 @@ test "a folder that needs another one asks for it" {
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Allow("/r/demo")))
     assert(t.click("Source Control") && lists(t.state, "Its history is elsewhere"))
+}
+
+test "what changed is staged, and a commit is made of it" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let a = t.state.changed.find(|c| c.path == "src/a.go") ?? panic("there")
+    t.tell(Reveal(Work("src/a.go", false)))
+    assert(t.menu("Stage File"))
+    assert_eq(t.state.asks.last(), Some(Stage([a])))
+    let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files }
+    // with nothing staged, a commit has all of it, and says so
+    assert(t.menu("Commit…"))
+    assert(t.state.over.map(|o| o.list[0].does.is_none()) == Some(true))
+    hears(mut t, ui.Edited("One", 3, 3))
+    assert_eq(t.state.over.map(|o| o.list[0].text), Some("Commit all 2 changed files to main"))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    t.tell(Found({ s with staged: [a], changed: s.changed.skip(1) }))
+    assert(t.menu("Commit…"))
+    hears(mut t, ui.Edited("One", 3, 3))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    hears(mut t, ui.Edited("Why.", 4, 4))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    let c = Commit { message: "One\n\nWhy.", all: false, amend: false, who: "", anyway: false }
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Make(c)))
+    // it asks for a name where there is none
+    t.tell(Nameless(c))
+    hears(mut t, ui.Edited("Ada <ada@example.com>", 21, 21))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Make({ c with who: "Ada <ada@example.com>" })))
+    t.tell(Hooked(c, "it has a hook"))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Make({ c with anyway: true })))
+}
+
+test "nothing is thrown away without a yes" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let asked = t.state.asks.len()
+    t.tell(DiscardThese(t.state.changed))
+    // Enter alone does nothing
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.len(), asked)
+    t.tell(DiscardThese(t.state.changed))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Restore(t.state.changed)))
+    let before = t.state.asks.len()
+    t.tell(Dirty("/r/x", 3))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.len(), before)
 }
 
 test "the tree of commits" {

@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Hold what record.lmn writes against git itself.
+
+    limen build probe.lmn -o build/probe
+    python3 dev/compare_writes.py [SEEDS] [sha256]
+
+Makes repositories in a temporary folder, two of each alike, and changes files
+in both the same way. In one git stages, unstages, throws away and commits, in
+the other this app does. After each step the index, the files, the status and
+the last commit must be the same, and `git fsck` must find nothing wrong.
+"""
+import os, random, shutil, subprocess, sys, tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+seeds = int(sys.argv[1]) if len(sys.argv) > 1 else 16
+kind = "sha256" if "sha256" in sys.argv else "sha1"
+here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+top = os.path.realpath(tempfile.mkdtemp(prefix="limen-code-writes-"))
+PROBE = os.environ.get("PROBE", here + "/build/probe")
+GIT = os.environ.get("GIT", "/usr/bin/git")
+env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(repo, *a, ok=True):
+    r = subprocess.run([GIT, "-c", "core.quotepath=off", "-C", repo, *a], capture_output=True, env=env)
+    if ok and r.returncode:
+        raise Exception(f"git {a}: {r.stderr.decode()}")
+    return r.stdout.decode("utf8", "surrogateescape")
+
+
+def app(repo, *a, ok=True):
+    r = subprocess.run([PROBE, "--grant", "fs=/", "--", repo, *a], capture_output=True)
+    if ok and r.returncode:
+        raise Exception(f"app {a}: {r.stderr.decode()}")
+    return r.stdout.decode() + ("" if ok else r.stderr.decode())
+
+
+def files(repo):
+    out = {}
+    for d, folders, names in os.walk(repo):
+        if ".git" in folders:
+            folders.remove(".git")
+        for n in names + [f for f in folders if os.path.islink(os.path.join(d, f))]:
+            p = os.path.join(d, n)
+            if n == ".git":
+                continue
+            out[os.path.relpath(p, repo)] = os.readlink(p) if os.path.islink(p) else (open(p, "rb").read(), os.stat(p).st_mode & 0o111 != 0)
+    return out
+
+
+def state(repo):
+    git(repo, "fsck", "--strict", "--no-dangling")
+    commit = git(repo, "log", "-1", "--format=%T %an %ae %s%n%b", ok=False)
+    return {
+        "index": git(repo, "ls-files", "-s"),
+        "status": git(repo, "status", "--porcelain=v1", "-uall", "--no-renames"),
+        "commit": commit,
+        "commits": git(repo, "rev-list", "--count", "HEAD", ok=False),
+        "files": files(repo),
+        "locks": [f for f in os.listdir(git(repo, "rev-parse", "--absolute-git-dir").strip()) if f.endswith(".lock")],
+        "history": [l.split("\t")[-1] for l in git(repo, "reflog", "--format=x%x09%gs", ok=False).splitlines() if "\treset:" not in l],
+    }
+
+
+NAMES = ["a", "a.txt", "a/b", "b/c.txt", "b/c/d", "b.x", "ü/ñ o.txt", "z/deep/er/file", "run.sh", "crlf.txt", "bin.png", "a-b"]
+
+
+def shake(r, repos, names):
+    """Changes some files, the same way in each."""
+    for _ in range(r.randint(1, 5)):
+        name, what = r.choice(names), r.random()
+        text = bytes(r.choices(b"abc \n\r\0\xff", k=3)) if name == "bin.png" else "".join(f"line {r.randint(0, 9)}\n" for _ in range(r.randint(0, 30))).encode()
+        if name == "crlf.txt":
+            text = text.replace(b"\n", b"\r\n")
+        to = r.choice(["a.txt", "nowhere", "b"])
+        if name == "run.sh":
+            # whether a file can be run is what the app cannot see: it stays so
+            what = 1
+        for repo in repos:
+            p = os.path.join(repo, name)
+            if what < 0.2:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                elif os.path.lexists(p):
+                    os.remove(p)
+                continue
+            # what is in its way
+            up = repo
+            for part in name.split("/")[:-1]:
+                up = os.path.join(up, part)
+                if os.path.lexists(up) and (os.path.islink(up) or not os.path.isdir(up)):
+                    os.remove(up)
+                os.makedirs(up, exist_ok=True)
+            if os.path.islink(p):
+                os.remove(p)
+            elif os.path.isdir(p):
+                shutil.rmtree(p)
+            if what < 0.28:
+                if os.path.lexists(p):
+                    os.remove(p)
+                os.symlink(to, p)
+            else:
+                open(p, "wb").write(text)
+
+
+def run(seed):
+    r = random.Random(seed)
+    one, two = f"{top}/{seed}-git", f"{top}/{seed}-app"
+    for repo in (one, two):
+        subprocess.run([GIT, "init", "-q", "-b", "main", "--object-format=" + kind, repo], check=True, env=env)
+        for k, v in [("user.name", "Ada L"), ("user.email", "ada@example.com")] + ([("index.version", "4")] if seed % 3 == 0 else []):
+            git(repo, "config", k, v)
+        open(repo + ("/.gitattributes" if seed % 4 else "/.git/info/attributes"), "w").write("*.txt text=auto\n")
+        if seed % 4:
+            open(repo + "/run.sh", "w").write("#!/bin/sh\n")
+            os.chmod(repo + "/run.sh", 0o755)
+            git(repo, "add", ".")
+            git(repo, "commit", "-qm", "first")
+    log, count = [], 0
+    names = NAMES if seed % 4 else [n for n in NAMES if n != "run.sh"]
+    for step in range(12):
+        if r.random() < 0.8:
+            shake(r, (one, two), names)
+        what = r.choice(["stage", "stage", "stage all", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "git gc"])
+        changed = [l[3:].strip('"') for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()]
+        staged = [l for l in git(two, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0") if l]
+        some = r.sample(changed, r.randint(1, len(changed))) if changed else []
+        born = git(one, "rev-parse", "-q", "--verify", "HEAD", ok=False) != ""
+        log.append(what)
+        message = f"  \nStep {step}  \n\n\n\nWhy.\n\n"
+        if what == "stage" and some:
+            log.append(some)
+            for p in some:
+                over = p.split("/")
+                hidden = [n for n in range(1, len(over)) if os.path.islink(os.path.join(one, *over[:n]))]
+                # one that is gone is only itself, though a folder has its name
+                if hidden or not os.path.lexists(f"{one}/{p}") or os.path.isdir(f"{one}/{p}") and not os.path.islink(f"{one}/{p}"):
+                    git(one, "rm", "-q", "--cached", "--ignore-unmatch", "--", ":(literal)" + p)
+            for p in some:
+                if os.path.isfile(f"{one}/{p}") or os.path.islink(f"{one}/{p}"):
+                    git(one, "update-index", "--add", "--replace", "--", p, ok=False)
+            app(two, "stage", *some)
+        elif what == "stage all":
+            git(one, "add", "-A")
+            app(two, "stage")
+        elif what.startswith("unstage") and staged:
+            # the app's own list has files that moved as one, so all or nothing
+            if born:
+                git(one, "reset", "-q")
+            else:
+                git(one, "rm", "-rfq", "--cached", ".")
+            app(two, "unstage")
+        elif what == "restore" and changed:
+            # new files are deleted, and links are left
+            said = app(two, "restore", ok=False)
+            log.append(said)
+            left = {l[3:] for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()}
+            if left and "Left as it is" not in said:
+                return seed, log, "not restored", left, said
+            for p in [c for c in changed if c not in left]:
+                known = git(one, "ls-files", "--", ":(literal)" + p)
+                if known:
+                    git(one, "checkout", "-q", "--", ":(literal)" + p)
+                elif os.path.lexists(f"{one}/{p}"):
+                    os.remove(f"{one}/{p}")
+        elif what.startswith("commit") or what == "amend" and born:
+            if what == "commit all":
+                git(one, "add", "-A")
+            extra = ["--amend"] if what == "amend" else []
+            did = subprocess.run([GIT, "-C", one, "commit", "-q", "-m", message, *extra], capture_output=True, env=env)
+            said = app(two, "commit", message, *(["--all"] if what == "commit all" else []), *extra, ok=False)
+            if (did.returncode == 0) != said.startswith("made"):
+                if not (what == "amend" and b"would make" in did.stderr + did.stdout):
+                    return seed, log, "committed by one", did, said
+                return seed, [], None, None, count
+        elif what == "git gc":
+            git(one, "gc", "-q")
+            git(two, "gc", "-q")
+        a, b = state(one), state(two)
+        count += 1
+        for k in a:
+            if a[k] != b[k]:
+                return seed, log, k, a[k], b[k]
+    return seed, log, None, None, count
+
+
+def hard():
+    """What is refused, asked about, or special; all in one repository and those made of it."""
+    repo = top + "/hard"
+    failed = []
+
+    def want(what, ok):
+        if not ok:
+            failed.append(what)
+
+    def put(at, name, text):
+        os.makedirs(os.path.dirname(f"{at}/{name}"), exist_ok=True)
+        open(f"{at}/{name}", "w").write(text)
+
+    def order(at, *a):
+        return app(at, "commit", *a, ok=False)
+
+    subprocess.run([GIT, "init", "-q", "-b", "main", "--object-format=" + kind, repo], check=True, env=env)
+    put(repo, "a.txt", "one\n")
+    want("nobody", order(repo, "x", "--all") == "nameless\n")
+    want("nothing amended", "no commit to amend" in order(repo, "x", "--amend"))
+    want("who", order(repo, "one", "--all", "--who=Ada L <ada@example.com>").startswith("made"))
+    want("who it was", git(repo, "log", "--format=%an %ae %cn").strip() == "Ada L ada@example.com Ada L")
+    put(repo, "a.txt", "two\n")
+    want("the same one again", order(repo, "two", "--all").startswith("made"))
+    want("nothing staged", "nothing is staged" in order(repo, "three", "--all"))
+    want("no message", "needs a message" in order(repo, " \n"))
+    # a conflict, and the merge it is of
+    for k, v in [("user.name", "Ada L"), ("user.email", "ada@example.com")]:
+        git(repo, "config", k, v)
+    git(repo, "checkout", "-qb", "side", "HEAD~1")
+    put(repo, "a.txt", "other\n")
+    put(repo, "side.txt", "x\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-qm", "side")
+    git(repo, "checkout", "-q", "main")
+    git(repo, "merge", "side", ok=False)
+    want("conflict committed", "conflicts" in order(repo, "merged"))
+    want("marks staged", "marks of a conflict" in app(repo, "stage", "a.txt", ok=False))
+    want("conflict thrown away", "conflict" in app(repo, "restore", ok=False))
+    want("merge amended", "merge" in order(repo, "x", "--amend"))
+    put(repo, "a.txt", "both\n")
+    app(repo, "stage")
+    want("merged", order(repo, "merged").startswith("made"))
+    want("two parents", git(repo, "log", "-1", "--format=%P").strip() == git(repo, "rev-parse", "HEAD~1", "side").replace("\n", " ").strip())
+    want("merge over", not os.path.exists(repo + "/.git/MERGE_HEAD") and "merge" not in git(repo, "status"))
+    # an author stays when another amends, with both parents
+    git(repo, "commit", "-q", "--amend", "--author=Bo <bo@example.com>", "--date=2001-02-03T04:05:06+0530", "-m", "of Bo")
+    before = git(repo, "log", "-1", "--format=%an %ae %ad %P %T")
+    want("amended", order(repo, "of Bo still", "--amend").startswith("made") and git(repo, "log", "-1", "--format=%an %ae %ad %P %T") == before)
+    # others at work
+    put(repo, "a.txt", "locked\n")
+    open(repo + "/.git/index.lock", "w").close()
+    want("locked", "index.lock" in app(repo, "stage", ok=False) and os.path.isfile(repo + "/.git/index.lock"))
+    os.remove(repo + "/.git/index.lock")
+    # what would be run
+    open(repo + "/.git/hooks/pre-commit", "w").write("#!/bin/sh\nexit 1\n")
+    want("hook", "stopped" in order(repo, "x", "--all") and git(repo, "status", "--porcelain") == " M a.txt\n")
+    want("without it", order(repo, "x", "--all", "--anyway").startswith("made"))
+    os.remove(repo + "/.git/hooks/pre-commit")
+    git(repo, "config", "commit.gpgSign", "true")
+    want("signed", "stopped" in order(repo, "x", "--amend"))
+    git(repo, "config", "--unset", "commit.gpgSign")
+    put(repo, ".gitattributes", "*.psd filter=lfs\n")
+    put(repo, "big.psd", "big")
+    want("filter", "filter `lfs`" in app(repo, "stage", ok=False) and git(repo, "diff", "--cached", "--name-only") == "")
+    os.remove(repo + "/big.psd")
+    app(repo, "stage")
+    # in a linked worktree, on no branch, and then on one with a slash
+    git(repo, "worktree", "add", "-q", "--detach", "../linked")
+    linked = top + "/linked"
+    put(linked, "new/file", "x\n")
+    want("in a worktree", order(linked, "detached", "--all").startswith("made"))
+    want("only there", git(linked, "log", "-1", "--format=%s") == "detached\n" and git(repo, "log", "-1", "--format=%s") != "detached\n")
+    git(linked, "checkout", "-qb", "a/b/c")
+    git(repo, "pack-refs", "--all")
+    put(linked, "new/file", "y\n")
+    want("packed branch", order(linked, "slash", "--all").startswith("made") and git(repo, "log", "-1", "--format=%s", "a/b/c") == "slash\n")
+    # a submodule: what it is at is staged, and what is only changed in it not
+    env["GIT_ALLOW_PROTOCOL"] = "file"
+    git(repo, "submodule", "--quiet", "add", linked, "sub")
+    git(repo, "commit", "-qm", "sub")
+    sub = repo + "/sub"
+    put(sub, "new/file", "z\n")
+    want("dirty submodule", "committed there first" in app(repo, "stage", "sub", ok=False))
+    want("in a submodule", order(sub, "of sub", "--all").startswith("made"))
+    app(repo, "stage")
+    want("submodule staged", git(repo, "ls-files", "-s", "sub").split()[1] == git(sub, "rev-parse", "HEAD").strip())
+    # a rebase that stopped
+    git(repo, "commit", "-qm", "sub two")
+    os.makedirs(repo + "/.git/rebase-merge")
+    want("rebase", "rebase is not finished" in order(repo, "x", "--amend"))
+    os.rmdir(repo + "/.git/rebase-merge")
+    # nothing goes through a link to what is outside
+    put(top, "outside/file", "mine\n")
+    put(repo, "in/file", "theirs\n")
+    git(repo, "add", "in")
+    git(repo, "commit", "-qm", "in")
+    shutil.rmtree(repo + "/in")
+    os.symlink("../outside", repo + "/in")
+    said = app(repo, "restore", "in/file", ok=False)
+    want("through a link", "behind a link" in said and open(top + "/outside/file").read() == "mine\n")
+    os.remove(repo + "/in")
+    git(repo, "checkout", "-q", "--", "in")
+    os.remove(repo + "/in/file")
+    os.symlink("../../outside/file", repo + "/in/file")
+    want("a link out of it", "out of this folder" in app(repo, "restore", ok=False) and open(top + "/outside/file").read() == "mine\n")
+    os.remove(repo + "/in/file")
+    os.symlink("../side.txt", repo + "/in/file")
+    app(repo, "restore")
+    want("a link itself", open(repo + "/side.txt").read() == "x\n" and not os.path.islink(repo + "/in/file") and open(repo + "/in/file").read() == "theirs\n")
+    for at in (repo, linked, sub):
+        git(at, "fsck", "--strict", "--no-dangling")
+    return failed
+
+
+bad = steps = 0
+for f in hard():
+    bad += 1
+    print("WRONG", f)
+with ThreadPoolExecutor(os.cpu_count()) as pool:
+    for seed, log, what, want, got in pool.map(run, range(seeds)):
+        if what is None:
+            steps += got
+            continue
+        bad += 1
+        print(f"DIFFERENT {seed}: {what}\n  after {log}\n  git: {want}\n  app: {got}")
+if bad:
+    print(f"{bad} are wrong; the repositories are in {top}")
+    sys.exit(1)
+shutil.rmtree(top)
+print(f"ok: {steps} steps in {seeds} repositories ({kind})")

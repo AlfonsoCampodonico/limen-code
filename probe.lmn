@@ -2,9 +2,11 @@
 // git itself:
 //   limen build probe.lmn -o build/probe
 //   build/probe --grant fs=/:ro -- /path/to/REPO status
+// and does what record.lmn does, for dev/compare_writes.py, with `fs=/`.
 use diff
 use git
 use ground
+use record
 
 fn letter(h: git.How) -> Str {
     match h {
@@ -73,7 +75,27 @@ fn main(root: Root) -> Result[(), Str] {
             for n in refs { out.print("ref {n.commit} {n.name}") }
             for c in r.tree_from(refs.map(|n| n.commit), 1000000).0 { out.print("commit {c.id} {c.parents.join(" ")}") }
         },
-        _ => { return Err("status, log or refs") },
+        "stage" | "unstage" | "restore" | "commit" => {
+            let p = record.Place { work: work, held: held, clock: root.clock }
+            let s = r.status()?
+            let paths = args.skip(1)
+            let some = |all: List[git.Change]| if paths.is_empty() { all } else { all.filter(|c| paths.contains(c.path)) }
+            match args[0] {
+                "stage" => out.print(record.stage(mut r, p, some(s.changed))?),
+                "unstage" => record.unstage(mut r, p, some(s.staged))?,
+                "restore" => record.restore(mut r, p, some(s.changed))?,
+                _ => {
+                    let has = |x: Str| args.contains(x)
+                    let who = args.find(|a| a.starts_with("--who=")) ?? "--who="
+                    match record.commit(mut r, p, record.Order { message: args[1], all: has("--all"), amend: has("--amend"), anyway: has("--anyway"), who: who.slice(6, who.len()) })? {
+                        Made(id, said) => out.print("made {id} {said}"),
+                        Nameless => out.print("nameless"),
+                        Stopped(what) => out.print("stopped: {what}"),
+                    }
+                },
+            }
+        },
+        _ => { return Err("status, log, refs, stage, unstage, restore or commit") },
     }
     Ok(())
 }

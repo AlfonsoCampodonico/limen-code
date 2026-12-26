@@ -1,0 +1,769 @@
+// Writes into a repository what git would: objects, the index, trees, commits
+// and branches. It uses only Limen's own library, so another program can take
+// this file as it is. What is asked of a person, or of the settings, is for
+// whoever calls it: it writes what it is told.
+//
+// Files are written beside their place and moved there, and what git locks is
+// locked as git does, so git and this can work in one repository at a time.
+// The lock is a folder where git makes a file: either stops the other.
+use compress
+use hash
+use hex
+
+// Where to write.
+pub struct Where {
+    // the git data of this worktree, and what all of them share: the same
+    // folder in a repository without linked worktrees
+    pub git: Fs,
+    pub shared: Fs,
+    // bytes in an object's name: 20, or 32 with SHA-256
+    pub wide: Int,
+    // whether an object is there already in a pack, or borrowed
+    pub has: fn(Bytes) -> Bool,
+    // no other task or program writes with the same one at the same moment
+    pub tag: Str,
+    // whether to keep the history of branches, `core.logAllRefUpdates`
+    pub log: Bool,
+}
+
+pub fn file_mode(executable: Bool) -> Int {
+    if executable { 33261 } else { 33188 }
+}
+
+pub fn link_mode() -> Int { 40960 }
+
+pub fn module_mode() -> Int { 57344 }
+
+fn name_of(w: Where, data: Bytes) -> Bytes {
+    if w.wide == 32 { hash.sha256(data) } else { hash.sha1(data) }
+}
+
+fn told[T](r: Result[T, IoError], path: Str) -> Result[T, Str] { r.map_error(|e| "{path}: {e.message()}") }
+
+// ---------- objects ----------
+
+// Keeps a `blob`, `tree` or `commit`, and gives its name.
+pub fn object(w: Where, kind: Str, data: Bytes) -> Result[Bytes, Str] {
+    let mut whole = "{kind} {data.len()}".to_bytes()
+    whole.push(0)
+    whole.push_all(data)
+    let id = name_of(w, whole)
+    let text = hex.encode(id)
+    let folder = "objects/{text.slice(0, 2)}"
+    let path = "{folder}/{text.slice(2, text.len())}"
+    if w.shared.exists(path) || (w.has)(id) { return Ok(id) }
+    if !w.shared.is_dir(folder) && let Err(e) = w.shared.make_dir(folder) && !w.shared.is_dir(folder) { return Err("{folder}: {e.message()}") }
+    // git clears away what is left behind under such a name
+    let beside = "{folder}/tmp_obj_{text.slice(2, 12)}{w.tag}"
+    put_file(w.shared, beside, path, compress.zlib(whole, 1).to_str())?
+    Ok(id)
+}
+
+// Writes a file under one name and moves it to another.
+fn put_file(fs: Fs, beside: Str, path: Str, text: Str) -> Result[(), Str] {
+    if let Err(e) = fs.write(beside, text) {
+        let _ = fs.remove(beside)
+        return Err("{path}: {e.message()}")
+    }
+    if let Err(e) = fs.rename(beside, path) {
+        let _ = fs.remove(beside)
+        return Err("{path}: {e.message()}")
+    }
+    Ok(())
+}
+
+// ---------- locks ----------
+
+fn lock(fs: Fs, path: Str) -> Result[(), Str] {
+    let at = "{path}.lock"
+    if let Err(e) = fs.make_dir(at) {
+        return Err(if fs.exists(at) { "{at} is there: another git is at work in this repository, or was stopped in the middle; if none is, remove it" } else { "{at}: {e.message()}" })
+    }
+    Ok(())
+}
+
+fn unlock(fs: Fs, path: Str) {
+    if fs.exists("{path}.lock/new") {
+        let _ = fs.remove("{path}.lock/new")
+    }
+    let _ = fs.remove("{path}.lock")
+}
+
+// ---------- the index ----------
+
+// The index while it is locked: `open` it, change it, and `save` or `abandon`
+// it, or git will find it locked.
+pub struct Stage {
+    w: Where,
+    version: Int,
+    files: List[Entry],
+    // of each folder, "" or ending in "/", whose tree is known: how many files
+    // are under it, and the tree
+    trees: Map[Str, (Int, Bytes)],
+    // what resolved conflicts were, as git wrote it
+    undo: Bytes,
+}
+
+struct Entry {
+    path: Str,
+    // as in the file, up to the path: times, mode, size, object and flags
+    head: Bytes,
+}
+
+// How a file is on the disk when it is staged. Git takes a file with the same
+// size and time for unchanged and does not read it again.
+pub struct Seen {
+    pub size: Int,
+    pub modified_ms: Int,
+    // it may have changed after it was read, so it is to be read again
+    pub fresh: Bool,
+}
+
+// A file to have in the index.
+pub struct Put {
+    pub path: Str,
+    // from `file_mode`, `link_mode` or `module_mode`
+    pub mode: Int,
+    pub id: Bytes,
+    pub seen: Seen,
+}
+
+// For a file that is not taken from the disk.
+pub fn unseen() -> Seen { Seen { size: 0, modified_ms: 0, fresh: true } }
+
+fn stage_of(self: Entry, w: Where) -> Int { self.head.u16_be(40 + w.wide).to_int() >> 12 & 3 }
+
+fn mode_of(self: Entry) -> Int { self.head.u32_be(24).to_int() }
+
+fn id_of(self: Entry, w: Where) -> Bytes { self.head.slice(40, 40 + w.wide) }
+
+// Only said to be coming, with `git add -N`: it is in no tree.
+fn is_coming(self: Entry, w: Where) -> Bool { self.head.len() > 42 + w.wide && self.head.u16_be(42 + w.wide).to_int() & 0x2000 != 0 }
+
+pub fn open(w: Where) -> Result[Stage, Str] {
+    lock(w.git, "index")?
+    let read = read_index(w)
+    if read.is_err() { unlock(w.git, "index") }
+    read
+}
+
+pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
+
+pub fn save(self: Stage) -> Result[(), Str] {
+    let git = self.w.git
+    let done = put_file(git, "index.lock/new", "index", self.text().to_str())
+    unlock(git, "index")
+    done
+}
+
+fn read_index(w: Where) -> Result[Stage, Str] {
+    let mut s = Stage { w: w, version: 2, files: [], trees: map(), undo: bytes([]) }
+    if !w.git.exists("index") { return Ok(s) }
+    let info = told(w.git.info("index"), "index")?
+    let b = (told(w.git.read("index"), "index")?).to_bytes()
+    let wide = w.wide
+    let bad = "the index is damaged"
+    if b.len() < 12 + wide || b.u32_be(0).to_int() != 0x44495243 { return Err(bad) }
+    let end = b.len() - wide
+    let sum = b.slice(end, b.len())
+    // it may have been told to go without one
+    if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return Err(bad) }
+    s.version = b.u32_be(4).to_int()
+    if s.version < 2 || s.version > 4 { return Err("the index has version {s.version}, which cannot be written") }
+    let written = info.modified_ms.value()
+    let mut i = 12
+    let mut last = ""
+    for _ in 0..<b.u32_be(8).to_int() {
+        let from = i
+        i = i + 42 + wide
+        if i + 2 > end { return Err(bad) }
+        let flags = b.u16_be(i - 2).to_int()
+        if flags & 0x4000 != 0 { i = i + 2 }
+        let mut head = b.slice(from, i)
+        // One that changed when the index was written may have changed right
+        // after that too. This index will be newer, so say it is not known.
+        if head.u32_be(8).to_int() * 1000 + head.u32_be(12).to_int() / 1000000 >= written { head.put_u32_be(36, 0.to_uint32()) }
+        if head.u32_be(24).to_int() == 16384 { return Err("this repository uses a sparse index, which cannot be written yet") }
+        let mut path = ""
+        if s.version == 4 {
+            let mut c = b[i]
+            i = i + 1
+            let mut drop = c & 127
+            while c >= 128 && i < end {
+                c = b[i]
+                i = i + 1
+                drop = (drop + 1) << 7 | c & 127
+            }
+            let to = zero(b, i)
+            if drop > last.len() { return Err(bad) }
+            path = last.slice(0, last.len() - drop) + b.slice(i, to).to_str()
+            i = to + 1
+        } else {
+            let to = zero(b, i)
+            path = b.slice(i, to).to_str()
+            i = from + (to - from + 8) / 8 * 8
+        }
+        last = path
+        s.files.push(Entry { path: path, head: head })
+    }
+    while i + 8 <= end {
+        let name = b.slice(i, i + 4).to_str()
+        let size = b.u32_be(i + 4).to_int()
+        i = i + 8
+        if i + size > end { return Err(bad) }
+        if name == "TREE" {
+            let _ = read_trees(b, i, i + size, wide, "", mut s.trees)
+        }
+        if name == "REUC" { s.undo = b.slice(i, i + size) }
+        if name == "link" { return Err("this repository uses a split index, which cannot be written yet") }
+        // The others only save git work, and may no longer be right. What
+        // must be understood is in small letters.
+        if name >= "a" { return Err("the index has `{name}` in it, which cannot be written yet") }
+        i = i + size
+    }
+    Ok(s)
+}
+
+fn zero(b: Bytes, at: Int) -> Int {
+    let mut i = at
+    while i < b.len() && b[i] != 0 { i = i + 1 }
+    i
+}
+
+fn read_trees(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[Str, (Int, Bytes)]) -> Int {
+    let to = zero(b, at)
+    let mut i = to + 1
+    while i < end && b[i] != 10 { i = i + 1 }
+    if i >= end { return end }
+    let counts = b.slice(to + 1, i).to_str().split(" ")
+    i = i + 1
+    let files = (counts.get(0) ?? "").parse_int() ?? -1
+    let here = if to == at { under } else { "{under}{b.slice(at, to).to_str()}/" }
+    if files >= 0 && i + wide <= end {
+        out[here] = (files, b.slice(i, i + wide))
+        i = i + wide
+    }
+    for _ in 0..<(counts.get(1) ?? "").parse_int() ?? 0 {
+        if i >= end { break }
+        i = read_trees(b, i, end, wide, here, mut out)
+    }
+    i
+}
+
+// Whether a path can be in a repository: not above it, nor in its git data.
+pub fn is_path(path: Str) -> Bool {
+    let zero = bytes([0]).to_str()
+    !path.contains(zero) && path.split("/").all(|p| p != "" && p != "." && p != ".." && p.to_lower() != ".git")
+}
+
+// Has these in the index and not those. What is put takes the place of a
+// conflict there, of files in a folder of its name, and of a file where it
+// needs a folder.
+pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
+    let mut out: Map[Int, Bool] = map()
+    let mut new: Map[Str, Put] = map()
+    for path in drops {
+        self.leave(path, mut out)
+    }
+    for p in puts {
+        if !is_path(p.path) { return Err("{p.path} is not a path that git can keep") }
+        if p.id.len() != self.w.wide { return Err("{p.path} has no object") }
+        self.leave(p.path, mut out)
+        let under = "{p.path}/"
+        let mut i = self.first(under)
+        while i < self.files.len() && self.files[i].path.starts_with(under) {
+            self.leave(self.files[i].path, mut out)
+            i = i + 1
+        }
+        for (k, part) in ends(p.path) {
+            let _ = part
+            self.leave(p.path.slice(0, k), mut out)
+        }
+        new[p.path] = p
+    }
+    let mut added: List[Entry] = []
+    for path in new.keys().sort() {
+        let Some(p) = new.get(path) else { continue }
+        for (k, _) in ends(path) {
+            if new.contains(path.slice(0, k)) { return Err("{path.slice(0, k)} cannot be a file and a folder") }
+        }
+        added.push(entry(self.w, p))
+    }
+    let mut files: List[Entry] = []
+    let mut k = 0
+    for (i, f) in self.files.with_index() {
+        if out.contains(i) { continue }
+        while k < added.len() && added[k].path < f.path {
+            files.push(added[k])
+            k = k + 1
+        }
+        files.push(f)
+    }
+    while k < added.len() {
+        files.push(added[k])
+        k = k + 1
+    }
+    self.files = files
+    Ok(())
+}
+
+// Where each folder of a path ends, without its slash, and what it is.
+fn ends(path: Str) -> List[(Int, Str)] {
+    let mut out: List[(Int, Str)] = []
+    let mut at = 0
+    for p in path.split("/") {
+        at = at + p.len()
+        if at < path.len() { out.push((at, p)) }
+        at = at + 1
+    }
+    out
+}
+
+// The first entry that is not before a path.
+fn first(self: Stage, path: Str) -> Int { self.files.partition_point(|f| f.path < path) }
+
+// Marks all that is at a path to go, and forgets the trees it was in.
+fn leave(mut self: Stage, path: Str, mut out: Map[Int, Bool]) {
+    let mut i = self.first(path)
+    while i < self.files.len() && self.files[i].path == path {
+        out[i] = true
+        i = i + 1
+    }
+    self.trees.remove("")
+    for (k, _) in ends(path) { self.trees.remove(path.slice(0, k + 1)) }
+}
+
+fn entry(w: Where, p: Put) -> Entry {
+    let mut b = bytes_of(0, 40)
+    let when = p.seen.modified_ms
+    if when > 0 {
+        b.put_u32_be(8, (when / 1000).to_uint32())
+        b.put_u32_be(12, (when % 1000 * 1000000).to_uint32())
+    }
+    b.put_u32_be(24, p.mode.to_uint32())
+    // git reads again what is said to have no size
+    if !p.seen.fresh { b.put_u32_be(36, p.seen.size.to_uint32()) }
+    b.push_all(p.id)
+    let size = p.path.len().min(0xfff)
+    b.push(size >> 8)
+    b.push(size & 255)
+    Entry { path: p.path, head: b }
+}
+
+fn text(self: Stage) -> Bytes {
+    let mut b = "DIRC".to_bytes()
+    push_u32(mut b, self.version)
+    push_u32(mut b, self.files.len())
+    let mut last = bytes([])
+    for f in self.files {
+        let from = b.len()
+        b.push_all(f.head)
+        let path = f.path.to_bytes()
+        if self.version == 4 {
+            let mut same = 0
+            let most = last.len().min(path.len())
+            while same < most && last[same] == path[same] { same = same + 1 }
+            push_drop(mut b, last.len() - same)
+            b.push_all(path.slice(same, path.len()))
+            b.push(0)
+            last = path
+        } else {
+            b.push_all(path)
+            let size = b.len() - from
+            b.push_all(bytes_of(0, 8 - size % 8))
+        }
+    }
+    let mut trees = bytes([])
+    if !self.trees.is_empty() {
+        let _ = self.write_trees(mut trees, "", "", 0)
+        b.push_all("TREE".to_bytes())
+        push_u32(mut b, trees.len())
+        b.push_all(trees)
+    }
+    if !self.undo.is_empty() {
+        b.push_all("REUC".to_bytes())
+        push_u32(mut b, self.undo.len())
+        b.push_all(self.undo)
+    }
+    let sum = name_of(self.w, b)
+    b.push_all(sum)
+    b
+}
+
+fn push_u32(mut b: Bytes, x: Int) {
+    b.push(x >> 24 & 255)
+    b.push(x >> 16 & 255)
+    b.push(x >> 8 & 255)
+    b.push(x & 255)
+}
+
+// How many bytes of the path before it a path does not have, seven bits at a
+// time from the high ones, each but the last one less than it is.
+fn push_drop(mut b: Bytes, n: Int) {
+    let mut out = [n & 127]
+    let mut x = n >> 7
+    while x > 0 {
+        x = x - 1
+        out.push(x & 127 | 128)
+        x = x >> 7
+    }
+    for c in out.reverse() { b.push(c) }
+}
+
+// What is known of the trees of a folder and those in it, as git keeps it.
+// Gives where in the files the folder ends.
+fn write_trees(self: Stage, mut b: Bytes, under: Str, name: Str, from: Int) -> Int {
+    let mut inner = bytes([])
+    let mut folders = 0
+    let mut i = from
+    while i < self.files.len() && self.files[i].path.starts_with(under) {
+        let rest = self.files[i].path.slice(under.len(), self.files[i].path.len())
+        match rest.index_of("/") {
+            Some(k) => {
+                let next = rest.slice(0, k)
+                i = self.write_trees(mut inner, "{under}{next}/", next, i)
+                folders = folders + 1
+            },
+            None => { i = i + 1 },
+        }
+    }
+    b.push_all(name.to_bytes())
+    b.push(0)
+    match self.trees.get(under) {
+        Some((count, id)) => {
+            b.push_all("{count} {folders}\n".to_bytes())
+            b.push_all(id)
+        },
+        None => b.push_all("-1 {folders}\n".to_bytes()),
+    }
+    b.push_all(inner)
+    i
+}
+
+// ---------- trees ----------
+
+// Keeps the trees of all that is in the index, and gives the outermost.
+pub fn tree(mut self: Stage) -> Result[Bytes, Str] {
+    let w = self.w
+    let mut torn: List[Str] = []
+    for f in self.files {
+        if f.stage_of(w) != 0 && !torn.contains(f.path) { torn.push(f.path) }
+        if torn.len() == 5 { break }
+    }
+    if !torn.is_empty() { return Err("there are conflicts to resolve first: {torn.join(", ")}") }
+    let (_, id, _) = self.folder("", 0)?
+    Ok(id)
+}
+
+// The tree of one folder: where it ends in the files, its name, and whether
+// it is all there. One with only files to come has no name.
+fn folder(mut self: Stage, under: Str, from: Int) -> Result[(Int, Bytes, Bool), Str] {
+    if let Some((count, id)) = self.trees.get(under) { return Ok((from + count, id, true)) }
+    let w = self.w
+    let mut b = bytes([])
+    let mut whole = true
+    let mut i = from
+    while i < self.files.len() && self.files[i].path.starts_with(under) {
+        let f = self.files[i]
+        let rest = f.path.slice(under.len(), f.path.len())
+        let mut name = rest
+        let mut mode = f.mode_of()
+        let mut id = bytes([])
+        match rest.index_of("/") {
+            Some(k) => {
+                name = rest.slice(0, k)
+                mode = 16384
+                let (next, tree, all) = self.folder("{under}{name}/", i)?
+                id = tree
+                i = next
+                whole = whole && all
+            },
+            None => {
+                i = i + 1
+                if f.is_coming(w) { whole = false } else { id = f.id_of(w) }
+            },
+        }
+        if id.is_empty() { continue }
+        b.push_all("{octal(mode)} {name}".to_bytes())
+        b.push(0)
+        b.push_all(id)
+    }
+    if b.is_empty() && under != "" { return Ok((i, b, false)) }
+    let id = object(w, "tree", b)?
+    if whole { self.trees[under] = (i - from, id) }
+    Ok((i, id, whole))
+}
+
+fn octal(n: Int) -> Str {
+    if n < 8 { "{n}" } else { "{octal(n >> 3)}{n & 7}" }
+}
+
+// ---------- commits ----------
+
+pub struct Person {
+    pub name: Str,
+    pub mail: Str,
+    // when, in seconds since 1970, and how many minutes ahead of UTC it is there
+    pub at: Int,
+    pub zone: Int,
+}
+
+// As it is written in a commit: `Name <mail> 1700000000 +0100`.
+fn line(self: Person) -> Str {
+    let far = self.zone.abs()
+    let hours = "{far / 60}"
+    let minutes = "{far % 60}"
+    let zone = (if self.zone < 0 { "-" } else { "+" }) + (if hours.len() < 2 { "0" } else { "" }) + hours + (if minutes.len() < 2 { "0" } else { "" }) + minutes
+    "{bare(self.name)} <{bare(self.mail)}> {self.at} {zone}"
+}
+
+// A name without what git leaves out of one: brackets and line breaks
+// anywhere, and marks around it.
+fn bare(name: Str) -> Str {
+    let b = name.to_bytes()
+    let mut from = 0
+    let mut to = b.len()
+    while from < to && is_crud(b[from]) { from = from + 1 }
+    while to > from && is_crud(b[to - 1]) { to = to - 1 }
+    let mut out = bytes([])
+    for i in from..<to {
+        if b[i] != 10 && b[i] != 60 && b[i] != 62 { out.push(b[i]) }
+    }
+    out.to_str()
+}
+
+fn is_crud(c: Int) -> Bool { c <= 32 || c == 46 || c == 44 || c == 58 || c == 59 || c == 60 || c == 62 || c == 34 || c == 92 || c == 39 }
+
+// A message as git tidies one that was not written in an editor: no blanks at
+// the ends of lines, no empty lines around it, and never two together.
+pub fn tidy(message: Str) -> Str {
+    let mut out = ""
+    let mut gap = false
+    for l in message.split("\n") {
+        let b = l.to_bytes()
+        let mut n = b.len()
+        while n > 0 && (b[n - 1] == 32 || b[n - 1] >= 9 && b[n - 1] <= 13) { n = n - 1 }
+        if n == 0 {
+            gap = true
+            continue
+        }
+        out = out + (if gap && out != "" { "\n" } else { "" }) + l.slice(0, n) + "\n"
+        gap = false
+    }
+    out
+}
+
+pub struct Head {
+    // `refs/heads/main`, or "" when it is on no branch
+    pub branch: Str,
+    // `None` before the first commit
+    pub id: Option[Bytes],
+}
+
+pub fn head(w: Where) -> Result[Head, Str] {
+    let text = (told(w.git.read("HEAD"), "HEAD")?).trim()
+    if !text.starts_with("ref:") {
+        let id = hex.decode(text).map_error(|_| "HEAD says neither a branch nor a commit")?
+        return Ok(Head { branch: "", id: Some(id) })
+    }
+    let branch = text.slice(4, text.len()).trim()
+    if !branch.starts_with("refs/heads/") || branch.ends_with("/.invalid") { return Err("HEAD is on {branch}, which is not a branch that can be written") }
+    Ok(Head { branch: branch, id: value(w, branch)? })
+}
+
+// What a branch is at.
+pub fn value(w: Where, name: Str) -> Result[Option[Bytes], Str] {
+    if w.shared.exists(name) && !w.shared.is_dir(name) {
+        let text = (told(w.shared.read(name), name)?).trim()
+        if text.starts_with("ref:") { return Err("{name} stands for another branch, which cannot be written yet") }
+        let id = hex.decode(text).map_error(|_| "{name} is damaged")?
+        return if id.len() == w.wide { Ok(Some(id)) } else { Err("{name} is damaged") }
+    }
+    let all = "\n{w.shared.read("packed-refs") ?? ""}"
+    let Some(at) = all.index_of(" {name}\n") else { return Ok(None) }
+    Ok(Some(hex.decode(all.slice(at - w.wide * 2, at)).map_error(|_| "packed-refs is damaged")?))
+}
+
+// Keeps a commit and moves the branch to it, or HEAD when it is on none.
+// `was` is what `head` gave when the work began: when the branch is somewhere
+// else by now nothing is moved. To replace the last commit give its parents.
+pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head) -> Result[Bytes, Str] {
+    if message.contains(bytes([0]).to_str()) { return Err("a message cannot have a zero byte in it") }
+    for p in [author, committer] {
+        if bare(p.name) == "" { return Err("a commit needs the name of who makes it") }
+    }
+    let mut text = "tree {hex.encode(tree)}\n"
+    for p in parents { text = text + "parent {hex.encode(p)}\n" }
+    text = text + "author {author.line()}\ncommitter {committer.line()}\n\n{message}"
+    let id = object(w, "commit", text.to_bytes())?
+    let what = if was.id.is_none() { "commit (initial)" } else if parents.get(0) != was.id { "commit (amend)" } else { "commit" }
+    let what = if parents.len() > 1 && what == "commit" { "commit (merge)" } else { what }
+    let note = "{what}: {message.lines().get(0) ?? ""}"
+    let now = head(w)?
+    if now.branch != was.branch { return Err("HEAD was moved by someone else meanwhile; nothing was committed") }
+    if was.branch == "" {
+        move_ref(w, w.git, "HEAD", was.id, id, committer, note)?
+    } else {
+        move_ref(w, w.shared, was.branch, was.id, id, committer, note)?
+        // HEAD went along
+        add_log(w, w.git, "HEAD", was.id, id, committer, note)?
+    }
+    Ok(id)
+}
+
+// Makes a branch, which must not be there yet.
+pub fn branch(w: Where, name: Str, at: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if !is_branch(name) { return Err("`{name}` cannot be the name of a branch") }
+    let full = "refs/heads/{name}"
+    for l in (w.shared.read("packed-refs") ?? "").lines() {
+        let other = l.slice((l.index_of(" ") ?? -1) + 1, l.len())
+        if other.starts_with("{full}/") || full.starts_with("{other}/") { return Err("there is a branch {other.slice(11, other.len())}, so there cannot be one called {name}") }
+    }
+    move_ref(w, w.shared, full, None, at, who, note)
+}
+
+// As `git check-ref-format --branch`.
+pub fn is_branch(name: Str) -> Bool {
+    if name == "" || name == "@" || name == "HEAD" || name.starts_with("-") || name.ends_with(".") || name.contains("..") || name.contains("@\{") { return false }
+    if name.to_bytes().to_list().any(|c| c <= 32 || c == 127 || c == 126 || c == 94 || c == 58 || c == 63 || c == 42 || c == 91 || c == 92) { return false }
+    name.split("/").all(|p| p != "" && !p.starts_with(".") && !p.ends_with(".lock"))
+}
+
+fn move_ref(w: Where, fs: Fs, name: Str, was: Option[Bytes], to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    make_folders(fs, name)?
+    lock(fs, name)?
+    let done = move_locked(w, fs, name, was, to)
+    unlock(fs, name)
+    done?
+    add_log(w, fs, name, was, to, who, note)
+}
+
+fn move_locked(w: Where, fs: Fs, name: Str, was: Option[Bytes], to: Bytes) -> Result[(), Str] {
+    let now = if name == "HEAD" { (head(w)?).id } else { value(w, name)? }
+    if now != was {
+        return Err(if was.is_none() { "{name} is there already" } else { "{name} was moved by someone else meanwhile, and is left as it is" })
+    }
+    // folders are left where branches with a slash were
+    if fs.is_dir(name) && !clear(fs, name) { return Err("there are branches under {name}, so it cannot be one itself") }
+    put_file(fs, "{name}.lock/new", name, "{hex.encode(to)}\n")
+}
+
+// Removes a folder with nothing but folders in it.
+fn clear(fs: Fs, path: Str) -> Bool {
+    for name in fs.list(path) ?? [] {
+        if !fs.is_dir("{path}/{name}") || !clear(fs, "{path}/{name}") { return false }
+    }
+    fs.remove(path).is_ok()
+}
+
+// Makes the folders that a file needs.
+fn make_folders(fs: Fs, path: Str) -> Result[(), Str] {
+    for (k, _) in ends(path) {
+        let at = path.slice(0, k)
+        if !fs.is_dir(at) && let Err(e) = fs.make_dir(at) && !fs.is_dir(at) {
+            return Err(if fs.exists(at) { "{at} is there, so there cannot be a {path}" } else { "{at}: {e.message()}" })
+        }
+    }
+    Ok(())
+}
+
+// A line in the history of a branch or of HEAD.
+fn add_log(w: Where, fs: Fs, name: Str, was: Option[Bytes], to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    let path = "logs/{name}"
+    if !w.log && !fs.exists(path) { return Ok(()) }
+    make_folders(fs, path)?
+    if fs.is_dir(path) {
+        let _ = clear(fs, path)
+    }
+    let from = hex.encode(was ?? bytes_of(0, w.wide))
+    told(fs.append(path, "{from} {hex.encode(to)} {who.line()}\t{note.replace("\n", " ")}\n"), path)
+}
+
+// ---------- what git would do besides ----------
+
+// Something git would do at a commit and this does not.
+pub struct Stop {
+    // `hook`, `sign` or `unfinished`
+    pub kind: Str,
+    // the hook, or what is not finished
+    pub what: Str,
+}
+
+// `hooks` and `sign` are what the settings say in `core.hooksPath` and
+// `commit.gpgSign`. A hook git would pass over, as nobody may run it, is told
+// of too: that cannot be seen here.
+pub fn stops(w: Where, hooks: Str, sign: Bool) -> List[Stop] {
+    let mut out: List[Stop] = []
+    if hooks != "" { out.push(Stop { kind: "hook", what: hooks }) }
+    if hooks == "" {
+        for name in ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "reference-transaction"] {
+            if w.shared.exists("hooks/{name}") { out.push(Stop { kind: "hook", what: name }) }
+        }
+    }
+    if sign { out.push(Stop { kind: "sign", what: "commit.gpgsign" }) }
+    for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
+        if w.git.exists(file) { out.push(Stop { kind: "unfinished", what: what }) }
+    }
+    out
+}
+
+// ---------- tests ----------
+
+fn place(fs: Fs) -> Where {
+    for d in ["objects", "refs"] {
+        let _ = fs.make_dir(d)
+    }
+    let _ = fs.write("HEAD", "ref: refs/heads/main\n")
+    Where { git: fs, shared: fs, wide: 20, has: |_| false, tag: "t", log: true }
+}
+
+fn someone() -> Person { Person { name: "A U Thor", mail: "a@example.com", at: 1700000000, zone: -210 } }
+
+fn blob(w: Where, path: Str, text: Str) -> Put {
+    Put { path: path, mode: file_mode(false), id: object(w, "blob", text.to_bytes()) ?? bytes([]), seen: unseen() }
+}
+
+fn first_commit(w: Where) -> Result[Str, Str] {
+    let mut s = open(w)?
+    assert(open(w).is_err())
+    s.change([blob(w, "b/c", "hello\n"), blob(w, "b.x", "hello\n"), blob(w, "a", "")], [])?
+    let t = s.tree()?
+    s.save()?
+    assert_eq(hex.encode(t), "0c507b580d6e9074a75573a3e33a60a0e3865953")
+    let h = head(w)?
+    let id = commit(w, t, [], someone(), someone(), "One\n", h)?
+    assert_eq((head(w)?).id, Some(id))
+    // the branch is not where it was by now
+    assert(commit(w, t, [], someone(), someone(), "Two\n", h).is_err())
+    branch(w, "side/way", id, someone(), "branch: Created from main")?
+    assert(branch(w, "side", id, someone(), "").is_err())
+    assert(branch(w, "side/way/on", id, someone(), "").is_err())
+    // a file where there was a folder, and the other way round
+    let mut s = open(w)?
+    s.change([blob(w, "b", ""), blob(w, "a/z", "")], ["b.x"])?
+    let paths = s.files.map(|f| f.path)
+    s.abandon()
+    assert_eq(paths, ["a/z", "b"])
+    assert(!w.git.exists("index.lock"))
+    Ok(hex.encode(id))
+}
+
+test "objects, trees and commits have git's names" (fs: virtual Fs) {
+    let w = place(fs)
+    assert_eq(object(w, "blob", "hello\n".to_bytes()).map(|id| hex.encode(id)), Ok("ce013625030ba8dba906f756967f9e9ca394464a"))
+    assert_eq(first_commit(w), Ok("a4456ba1a2371bfed84451ef74eedce17f75afdc"))
+}
+
+test "branches" for (name, ok) in [("main", true), ("a/b-c", true), ("a..b", false), (".a", false), ("a/.b", false), ("a.lock", false), ("-a", false), ("a b", false), ("a/", false), ("HEAD", false), ("a@\{b", false)] {
+    assert_eq(is_branch(name), ok)
+}
+
+test "a message" {
+    assert_eq(tidy("\n\n One  \n\n\n\ntwo\t\n\n"), " One\n\ntwo\n")
+    assert_eq(tidy(" \n"), "")
+}
+
+test "who" {
+    assert_eq(someone().line(), "A U Thor <a@example.com> 1700000000 -0330")
+    assert_eq({ someone() with name: " J. <R>, \n" }.line(), "J. R <a@example.com> 1700000000 -0330")
+}

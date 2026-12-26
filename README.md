@@ -31,20 +31,29 @@ Apple silicon comes first.
   Control with their branches. A press, or *Switch Worktree…*, goes to one, at
   the same file. A worktree's history is in another folder, which the app asks
   you for once, as it can only read what you pick.
+- **Stage, discard and commit**, from Source Control, the status bar and the
+  Git menu: a file, a folder or all of it, also to amend the last commit or
+  end a merge. What git has no copy of is only thrown away after a yes.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It does not stage or commit, and has no terminal and no extensions.
+It does not push, pull or switch branches, and has no terminal and no
+extensions.
 
 ## What it may do
 
 A Limen program can do only what it is granted, and macOS's sandbox holds it
 to that. This one is granted a window, the folder you pick in the system's
-dialog, and the clipboard. It writes there only the files you save or make. It
-has no network and starts no other program, `git` included: [git.lmn](git.lmn)
-reads `.git` itself and never writes to it, and [diff.lmn](diff.lmn) compares
-the files.
+dialog, and the clipboard. It writes there only the files you save, make or
+discard, and in `.git` only when you stage or commit. It has no network and
+starts no other program, `git` included: [git.lmn](git.lmn) reads `.git`
+itself, [record.lmn](record.lmn) and [write.lmn](write.lmn) write to it, and
+[diff.lmn](diff.lmn) compares the files.
+
+They take git's own locks and move whole files into place, so git can be at
+work in the repository too. `dev/compare_writes.py` does the same random
+changes with git and with this app, and holds the results against each other.
 
 ## Build it
 
@@ -83,6 +92,8 @@ With `:ro` after the path it can write nothing.
 | ⌘K | keep a tab: the next file opens beside it |
 | ⌘D | side by side or one column |
 | ⌘E | whole files or only what is near a change |
+| ⌥⌘↩, ⌥⇧⌘↩ | stage a file, and unstage it |
+| ⌘↩ | commit |
 | ⌘S, ⌥⌘S | save, and save all |
 | ⌘Z, ⇧⌘Z | undo and redo |
 | ⌘/, ⇧⌘K | comment lines, and delete them |
@@ -103,6 +114,17 @@ previous change, `]` and `[` to files, and space scrolls.
   has no network.
 - Your global gitignore, and changes to a file's mode alone.
 
+## What a commit here does not do
+
+- Run hooks or sign: it tells you and asks before it commits without them. It
+  sees only the repository's own settings, not your `~/.gitconfig`, so a global
+  `core.hooksPath` goes unnoticed, and for signing it goes by your last commit.
+- Know who you are from `~/.gitconfig`: it takes the name in the repository's
+  settings, or the one you last used there, or asks.
+- Run filters: files under Git LFS are refused.
+- See whether a new file can be run. It says so when one starts with `#!`.
+- Discard a change to a link, a conflict or a submodule.
+
 ## Work on it
 
 | File | |
@@ -110,7 +132,9 @@ previous change, `]` and `[` to files, and space scrolls.
 | `limen_code.lmn` | starts the window and the worker |
 | `app.lmn` | what the window shows and what each press does; no I/O |
 | `work.lmn` | reads and writes the disk, beside the window |
-| `git.lmn`, `ignore.lmn` | repositories |
+| `git.lmn`, `ignore.lmn` | reads repositories |
+| `record.lmn` | stages, discards and commits |
+| `write.lmn` | writes objects, the index and branches; shared with [limen-git](https://github.com/AlfonsoCampodonico/limen-git) |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
@@ -124,6 +148,7 @@ previous change, `]` and `[` to files, and space scrolls.
 ```sh
 for f in *.lmn md/*.lmn page/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
+python3 dev/compare_writes.py   # the same for what it writes, in repositories it makes up
 sh dev/places.sh /tmp/places   # makes worktrees, submodules and the like to try that on
 ```
 

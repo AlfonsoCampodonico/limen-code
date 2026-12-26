@@ -22,7 +22,7 @@ fn main(root: Root) -> Result[(), Str] {
     let held = ground.none().with(top, root.fs)
     let at = ground.join(top, if (args.get(2) ?? "").starts_with("in ") { args[2].slice(3, args[2].len()) } else { "" })
     let Some(there) = held.reach(at) else { return Err("nothing to open") }
-    let Some(d) = work.open(there, at, if args.contains("alone") { ground.none() } else { held }, inbox) else { return Err("nothing to open") }
+    let Some(d) = work.open(there, at, root.clock, if args.contains("alone") { ground.none() } else { held }, inbox) else { return Err("nothing to open") }
     let mut d = d
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
