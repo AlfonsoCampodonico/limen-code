@@ -3063,8 +3063,9 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     if let Some(place) = a.tabs[i].wanted && i == a.at {
         a.tabs[i].wanted = None
         go_wanted(mut a, place)
-    } else if a.tabs[i].selected.is_none() && !anew {
-        // the caret starts at the first line, or at the first change
+    } else if a.tabs[i].selected.is_none() && (!anew || old.sections.is_empty()) {
+        // the caret starts at the first line, or at the first change, also when
+        // a file has changes again
         let t = a.tabs[i]
         let row = if t.look.only { 1 } else { t.rows.blocks.get(0).map(|b| b.from) ?? 1 }
         if let Some(r) = (row..<t.rows.rows.len().min(row + 500)).find(|r| t.rows.line(t.sections, r, false).is_some()) {
