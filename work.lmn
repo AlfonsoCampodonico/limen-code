@@ -5,6 +5,7 @@ use diff
 use doc
 use find
 use git
+use ground
 use sheet
 use ui
 
@@ -13,6 +14,9 @@ pub struct Desk {
     // only read, but for the files that are saved
     fs: Fs,
     full: Fs,
+    // where it is, and the folders the user has picked until now
+    at: Str,
+    held: ground.Ground,
     repo: Option[git.Repo],
     // what the window was last told
     told: Option[git.Status],
@@ -28,8 +32,10 @@ pub struct Desk {
 // files again, so what the window shows is never old for long.
 pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut on: Option[Desk] = None
-    if let Some((name, fs)) = here {
-        on = open(fs, name, inbox)
+    let mut held = ground.none()
+    if let Some((at, fs)) = here {
+        held = held.with(at, fs)
+        on = open(fs, at, held, inbox)
     }
     let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
@@ -62,11 +68,17 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
         match ask {
             AskFolder => match ui.open_folder(desk, "Open a folder", []) {
                 Ok(Some(f)) => {
-                    let name = f.path.slice((f.path.last_index_of("/") ?? -1) + 1, f.path.len())
-                    on = open(f.fs, name, inbox)
+                    held = held.with(f.path, f.fs)
+                    on = open(f.fs, f.path, held, inbox)
                 },
                 Ok(None) => {},
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+            },
+            Enter(path) | Allow(path) => if let Some(d) = on {
+                let to = if let Allow(_) = ask { d.at } else { path }
+                if held.reach(path).is_some() || pick(desk, path, mut held, inbox) {
+                    if let Some(fs) = held.reach(to) { on = open(fs, to, held, inbox) }
+                }
             },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
             Photos(path, names) => if let Some(d) = on {
@@ -91,6 +103,20 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
         // a large repository is not looked at all the time
         if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
     }
+}
+
+// Has the user pick a folder, or one it is in: a path alone opens nothing.
+fn pick(desk: Ui, path: Str, mut held: ground.Ground, inbox: Chan[app.Msg]) -> Bool {
+    match ui.open_folder(desk, "Choose the folder {path}", []) {
+        Ok(Some(f)) => {
+            held = held.with(f.path, f.fs)
+            if held.reach(path).is_some() { return true }
+            inbox.send(app.Msg.Trouble("{f.path} is another folder than {path}"))
+        },
+        Ok(None) => {},
+        Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+    }
+    false
 }
 
 // A picture that a Markdown file has, from beside that file or, as notes often
@@ -131,18 +157,26 @@ fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
     }.flat_map(|x| x)
 }
 
-pub fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
+// Opens the folder that is at this path.
+pub fn open(fs: Fs, at: Str, held: ground.Ground, inbox: Chan[app.Msg]) -> Option[Desk] {
     let read = fs.read_only()
     let mut trouble = ""
-    let repo = match git.open(read) {
-        Ok(r) => r,
+    let mut away = ""
+    let repo = match git.open(read, at, held) {
+        Ok(Here(r)) => Some(r),
+        Ok(Away(path)) => {
+            away = path
+            None
+        },
+        Ok(Nothing) => None,
         Err(e) => {
             trouble = e
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, repo: repo, told: None, files: [], refs: [], tree: 0 }
-    inbox.send(app.Msg.Opened(name, repo.is_some()))
+    let mut d = Desk { fs: read, full: fs, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0 }
+    inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
+    if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
     Some(d)
@@ -174,6 +208,12 @@ fn create(d: Desk, path: Str) -> Result[(), Str] {
 
 pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
     match ask {
+        // the window's own loop asks for what is not held
+        Enter(path) => {
+            let Some(fs) = d.held.reach(path) else { return Err("{path} is not open to this app") }
+            if let Some(to) = open(fs, path, d.held, inbox) { d = to }
+            return Ok(())
+        },
         Save(path, text, base, version) => {
             save(d, path, text, base, version, inbox)?
             // what changed is another thing now
@@ -198,7 +238,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             Look => if d.told.is_none() {
                 d.files = git.files(d.fs)
                 inbox.send(app.Msg.FoundFiles(d.files))
-                d.told = Some(git.Status { head: git.Head { branch: "", commit: "" }, staged: [], changed: [], files: [] })
+                d.told = Some(git.Status { head: git.Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [] })
             },
             Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])),
             _ => {},
@@ -330,7 +370,7 @@ fn heard(inbox: Chan[app.Msg]) -> List[app.Msg] {
 
 test "a file is made and saved, but not over another's change" (fs: virtual Fs) {
     let inbox: Chan[app.Msg] = channel(100)
-    let Some(d) = open(fs, "demo", inbox) else { panic("not open") }
+    let Some(d) = open(fs, "/x/demo", ground.none(), inbox) else { panic("not open") }
     let mut d = d
     assert_eq(answer(mut d, app.Ask.Create("a/b/new.txt"), inbox), Ok(()))
     assert_eq(heard(inbox).last(), Some(app.Msg.Created("a/b/new.txt")))

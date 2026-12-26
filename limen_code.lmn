@@ -15,7 +15,7 @@ fn main(root: Root) -> Result[(), IoError] {
     ui.soon(root.ui, "Limen Code")?
     // a program started from a terminal was given the folder it is in
     let here = match root.fs.full_path("x") {
-        Ok(path) => Some((name_of(path.slice(0, path.len() - 2)), root.fs)),
+        Ok(path) => Some((path.slice(0, path.len() - 2), root.fs)),
         Err(_) => None,
     }
     let asks: Chan[app.Ask] = channel(4096)
@@ -47,8 +47,4 @@ fn main(root: Root) -> Result[(), IoError] {
         closed.close()
     }
     end.get()
-}
-
-fn name_of(path: Str) -> Str {
-    path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
 }

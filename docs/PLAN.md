@@ -35,12 +35,13 @@ to the reader of `.git`.
 6. Editing and saving, also inside a diff.
 7. The tree of commits.
 8. Markdown as a page.
+9. Worktrees, submodules, bare repositories and borrowed objects.
 
 ## Next
 
 1. Staging and committing, which means writing to `.git`.
 2. Compare two branches or commits.
-3. Linked worktrees and submodules.
+3. Make and remove worktrees.
 4. A history of one file, and blame.
 5. Rename and delete files in the explorer.
 6. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

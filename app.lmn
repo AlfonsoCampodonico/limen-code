@@ -19,6 +19,12 @@ pub struct App {
     // the folder's name, "" before one is open
     pub name: Str,
     is_repo: Bool,
+    // a folder that holds what is missing of the repository
+    away: Str,
+    // its worktrees and submodules
+    near: List[git.Near],
+    // the sidebar's part and the file to be at again in the folder that opens
+    entering: Option[(Side, Str)],
     head: git.Head,
     staged: List[git.Change],
     changed: List[git.Change],
@@ -198,6 +204,9 @@ struct Selected {
 
 pub enum Ask {
     AskFolder,
+    // another folder of the repository; and this one again, with one that it needs
+    Enter(Str),
+    Allow(Str),
     Look,
     Log(Int),
     // so many commits of every branch
@@ -232,6 +241,9 @@ pub enum Msg {
     SearchAll,
     ToggleSide,
     Pick,
+    // to a worktree or submodule, by its path
+    GoIn(Str),
+    Permit(Str),
     Refresh,
     Split,
     Whole,
@@ -284,6 +296,7 @@ pub enum Msg {
     Unfold,
     // answers
     Opened(Str, Bool),
+    Away(Str),
     Found(git.Status),
     FoundFiles(List[Str]),
     Results(Str, List[find.Found]),
@@ -303,6 +316,9 @@ pub fn first() -> App {
     App {
         name: "",
         is_repo: false,
+        away: "",
+        near: [],
+        entering: None,
         head: git.Head { branch: "", commit: "" },
         staged: [],
         changed: [],
@@ -373,6 +389,8 @@ enum Act {
     Turn(Str),
     // a line of a file
     Line(Str, find.Hit),
+    Near(git.Near),
+    Needs(Str),
 }
 
 fn base(path: Str) -> Str {
@@ -450,6 +468,7 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         Search => results(a),
         Source => {
             let mut out = changes(a)
+            nearby(a, mut out)
             history(a, mut out)
             out
         },
@@ -475,10 +494,39 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
         by_folder(a, some, 0, title, |c| Work(c.path, staged), mut out)
     }
-    if out.is_empty() {
+    if a.away != "" {
+        out.push((ui.Section("Its history is elsewhere"), Stay))
+        out.push((ui.Place(ui.Folder, "Choose {base(a.away)}…"), Needs(a.away)))
+    } else if out.is_empty() {
         out.push((ui.Section(if !a.is_repo { "Not a git repository" } else if q != "" { "No such changes" } else { "No changes" }), Stay))
     }
     out
+}
+
+// Other folders of the repository, to go to.
+fn nearby(a: App, mut out: List[(ui.Place, Act)]) {
+    let q = a.query.to_lower()
+    for (title, trees) in [("Worktrees", true), ("Submodules", false)] {
+        let some = a.near.filter(|n| (n.how == git.Relation.First || n.how == git.Relation.Linked) == trees && (has(n.path, q) || has(n.branch, q)))
+        // where it is alone it needs no list
+        if some.all(|n| n.here) { continue }
+        let open = !a.shut.contains(title)
+        out.push((ui.Fold(open, ui.Section("{title} ({some.count(|n| n.how != git.Relation.Above)})")), Turn(title)))
+        if !open { continue }
+        for n in some {
+            let line = if n.how == git.Relation.Above {
+                ui.Place(ui.Icon.Up, "Back to {base(n.path)}")
+            } else {
+                ui.Counted(if n.here { ui.Letters("✓") } else { ui.Folder }, base(n.path), if n.gone { "missing" } else { n.branch })
+            }
+            out.push((ui.WithMenu(line), Near(n)))
+        }
+    }
+}
+
+fn is_module(a: App, path: Str) -> Option[git.Near] {
+    let top = a.near.find(|n| n.here)?
+    a.near.find(|n| n.how == git.Relation.Module && n.path == "{top.path}/{path}")
 }
 
 fn history(a: App, mut out: List[(ui.Place, Act)]) {
@@ -536,6 +584,8 @@ fn files(a: App) -> List[(ui.Place, Act)] {
     // the paths are sorted, so a folder's files are together; those of a
     // folder that is shut are passed over
     branch(a, marks, "", 0, a.files.len(), 0, mut out)
+    // a bare repository has no files, but its worktrees do
+    if !a.near.any(|n| n.here) { nearby(a, mut out) }
     out
 }
 
@@ -589,6 +639,10 @@ fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: I
                 out.push((ui.WithMenu(ui.Under(steps, ui.Fold(open, inked(marks, path, if marks.contains(path) { ui.Counted(ui.Folder, rest.slice(0, end), "●") } else { ui.Place(ui.Folder, rest.slice(0, end)) })))), Fold(path)))
                 if open { branch(a, marks, path, i, last, steps + 1, mut out) }
                 i = last
+            },
+            None if is_module(a, f).is_some() => {
+                out.push((ui.WithMenu(ui.Under(steps, inked(marks, f, ui.Counted(ui.Folder, rest, marks.get(f) ?? "submodule")))), To(Plain(f))))
+                i = i + 1
             },
             None => {
                 names.push(ui.WithMenu(ui.Under(steps, inked(marks, f, match marks.get(f) {
@@ -729,6 +783,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
         Commit(c) => commit_menu(a, c.id),
+        Near(n) => [usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))), ui.Item("Copy Path", "", Put(n.path))],
         _ => [],
     }
 }
@@ -811,6 +866,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ("File", [
             c("New File…", "N", folder, Quick("+")),
             c("Open Folder…", "O", true, Pick),
+            c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
             c("Go to File…", "P", a.files.len() > 0, Quick("")),
             line,
             c("Save", "S", shown.map(|t| unsaved(a, t).len() > 0) ?? false, SaveThis),
@@ -1522,6 +1578,22 @@ fn choices(a: App, text: Str) -> List[Choice] {
         // with nothing typed they stand as in the menus
         return if q == "" { found.map(|x| x.2) } else { found.sort_by(|x| (x.0, x.1)).map(|x| x.2) }
     }
+    if text.starts_with("~") {
+        let q = text.slice(1, text.len()).trim().to_lower()
+        // the one that is open is the last
+        return (a.near.filter(|n| !n.here) + a.near.filter(|n| n.here)).filter(|n| has(n.path, q) || has(n.branch, q)).map(|n| {
+            let note = if n.gone {
+                "missing"
+            } else if n.here {
+                "{n.branch}, open"
+            } else if n.how == git.Relation.Above {
+                "the repository this is in"
+            } else if n.how == git.Relation.Module {
+                "submodule, {n.branch}"
+            } else { n.branch }
+            Choice { text: short(n.path, 44), marked: [], note: note, does: if n.gone || n.here { None } else { Some(GoIn(n.path)) } }
+        })
+    }
     if text.starts_with("+") {
         let path = text.slice(1, text.len()).trim()
         let parts = path.split("/")
@@ -2114,6 +2186,8 @@ fn current(a: App, of: Target) -> List[git.Change] {
 }
 
 fn go_to(mut a: App, of: Target) {
+    // a submodule's folder is no file: it opens as the repository it is
+    if let Plain(path) = of && let Some(n) = is_module(a, path) { return act_on(mut a, GoIn(n.path)) }
     let ask = match of {
         Plain(path) => Read(path),
         Tree => {
@@ -2138,6 +2212,8 @@ fn act(mut a: App, what: Act) {
         Stay => {},
         To(of) => go_to(mut a, of),
         Fold(path) => turn(mut a, path),
+        Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
+        Needs(path) => act_on(mut a, Permit(path)),
         More => a.asks.push(Log(a.log.len() + page())),
         Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
         Line(path, l) => visit(mut a, path, Some((l.line, l.from, l.to))),
@@ -2156,6 +2232,7 @@ fn act(mut a: App, what: Act) {
 fn visit(mut a: App, path: Str, at: Option[(Int, Int, Int)]) {
     if a.tabs.get(a.at).map(|t| t.of) != Some(Plain(path)) || at.is_none() { go_to(mut a, Plain(path)) }
     let Some(place) = at else { return }
+    if a.tabs.get(a.at).map(|t| t.of) != Some(Plain(path)) { return }
     if a.tabs[a.at].loaded { go_wanted(mut a, place) } else { a.tabs[a.at].wanted = Some(place) }
 }
 
@@ -2571,6 +2648,22 @@ fn hear(mut a: App, what: ui.Input) {
     }
 }
 
+// To another folder, to be there as here.
+fn enter(mut a: App, ask: Ask) {
+    let file = match a.tabs.get(a.at).map(|t| t.of) {
+        Some(Plain(path)) => path,
+        _ => "",
+    }
+    a.entering = Some((a.side, file))
+    a.asks.push(ask)
+}
+
+fn resume(mut a: App) {
+    let Some((_, path)) = a.entering else { return }
+    a.entering = None
+    if a.tabs.is_empty() && path != "" && a.files.binary_search(path).is_some() { visit(mut a, path, None) }
+}
+
 fn found(mut a: App, s: git.Status) {
     let more = s.staged.len() + s.changed.len()
     if a.tabs.any(|t| t.of == Tree) && more != dirt(a) { a.asks.push(Graph(a.tree_asked)) }
@@ -2579,6 +2672,7 @@ fn found(mut a: App, s: git.Status) {
     a.staged = s.staged
     a.changed = s.changed
     a.files = s.files
+    a.near = s.near
     if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
@@ -2597,6 +2691,7 @@ fn found(mut a: App, s: git.Status) {
             _ => {},
         }
     }
+    resume(mut a)
 }
 
 fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
@@ -2694,7 +2789,12 @@ fn act_on(mut a: App, m: Msg) {
             _ => go_to(mut a, of),
         },
         Put(s) => a.asks.push(ToClipboard(s)),
-        Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else { a.asks.push(AskFolder) },
+        Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else {
+            a.entering = None
+            a.asks.push(AskFolder)
+        },
+        GoIn(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", GoIn(path)) } else { enter(mut a, Enter(path)) },
+        Permit(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Choose the folder", Permit(path)) } else { enter(mut a, Allow(path)) },
         Refresh => {
             a.asks.push(Look)
             // pictures may be others by now
@@ -2809,10 +2909,17 @@ fn act_on(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering }
+        },
+        Away(path) => {
+            a.away = path
+            a.over = Some(question("This folder's git history is in {base(path)}", [("Choose {short(path, 40)}…", Permit(path)), ("Only look at the files", All([]))]))
         },
         Found(s) => found(mut a, s),
-        FoundFiles(files) => { a.files = files },
+        FoundFiles(files) => {
+            a.files = files
+            resume(mut a)
+        },
         Results(q, some) => if q == a.sought {
             a.results = some
             a.searching = false
@@ -3297,6 +3404,49 @@ test "a Markdown file has its page beside it" {
     assert_eq(here(t.state).map(|p| p.0), Some(180))
     assert(t.menu("Markdown: Page Beside Text"))
     assert_eq(frame(t.state, t.state.tabs[t.state.at]).width, 1000.0)
+}
+
+test "to another worktree and into a submodule" {
+    let mut t = began()
+    let near = |path: Str, how: git.Relation, branch: Str, here: Bool| git.Near { path: path, how: how, branch: branch, here: here, gone: path == "/r/old" }
+    let near = [near("/r/demo", First, "main", true), near("/r/feature", Linked, "topic/x", false), near("/r/old", Linked, "old", false), near("/r/demo/libs/src", Module, "abc1234", false)]
+    let s = { git.nothing() with head: t.state.head, files: ["a.txt", "libs/src", "src"], near: near }
+    t.tell(Found(s))
+    assert(lists(t.state, "Worktrees (3)") && lists(t.state, "Submodules (1)"))
+    let line = |a: App, text: Str| a.list.with_index().find(|p| "{p.1.0}".contains("\"{text}\"")).map(|p| p.0) ?? -1
+    // one that is open, or gone, is nowhere to go to
+    let asked = t.state.asks.len()
+    t.tell(Go(line(t.state, "demo")))
+    t.tell(Go(line(t.state, "old")))
+    assert_eq(t.state.asks.len(), asked)
+    t.tell(Visit("a.txt", -1, 0, 0))
+    t.tell(Go(line(t.state, "feature")))
+    assert_eq(t.state.asks.last(), Some(Enter("/r/feature")))
+    // the same file and part of the sidebar are there again
+    t.tell(Opened("feature", true))
+    t.tell(Found({ s with near: [] }))
+    assert_eq(t.state.side, Source)
+    assert_eq(t.state.asks.last(), Some(Read("a.txt")))
+    // a submodule is opened from the files, but not a file of the same name
+    t.tell(Found(s))
+    t.tell(Visit("libs/src", -1, 0, 0))
+    assert_eq(t.state.asks.last(), Some(Enter("/r/demo/libs/src")))
+    t.tell(Visit("src", -1, 0, 0))
+    assert_eq(t.state.asks.last(), Some(Read("src")))
+    // by its branch
+    t.tell(Quick("~topic"))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Enter("/r/feature")))
+}
+
+test "a folder that needs another one asks for it" {
+    let mut t = began()
+    t.tell(Opened("feature", false))
+    t.tell(Away("/r/demo"))
+    t.tell(FoundFiles(["a.txt"]))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Allow("/r/demo")))
+    assert(t.click("Source Control") && lists(t.state, "Its history is elsewhere"))
 }
 
 test "the tree of commits" {

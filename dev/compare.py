@@ -4,14 +4,14 @@
     limen build probe.lmn -o build/probe
     python3 dev/compare.py REPO [COMMITS]
 
-Checks the branch, what is staged and changed, the files, and for each of the
+Checks the branch, what is staged and changed, the files, the worktrees, and for each of the
 last COMMITS commits its author, title and files, with their added and
 removed lines against `git diff --minimal --numstat`. Files that moved are
 reported, not failed: git and this app guess those in their own ways.
 """
 import os, subprocess, sys
 
-repo, n = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "50"
+repo, n = os.path.realpath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "50"
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -20,7 +20,7 @@ def git(*a):
 
 
 def probe(*a):
-    r = subprocess.run([here + "/build/probe", "--grant", f"fs={repo}:ro", "--", *a], capture_output=True)
+    r = subprocess.run([here + "/build/probe", "--grant", "fs=/:ro", "--", repo, *a], capture_output=True)
     if r.returncode:
         sys.exit("probe: " + r.stderr.decode() + r.stdout.decode()[-500:])
     return r.stdout.decode("utf8", "replace").splitlines()
@@ -43,7 +43,8 @@ def same(what, got, want):
 
 lines = probe("status")
 staged, changed = set(), set()
-for l in git("status", "--porcelain", "--no-renames", "-uall").splitlines():
+bare = git("rev-parse", "--is-bare-repository").strip() == "true"
+for l in [] if bare else git("status", "--porcelain", "--no-renames", "-uall").splitlines():
     x, y, path = l[0], l[1], l[3:].strip('"')
     if path.endswith("/"):
         continue  # a repository of its own: left out here
@@ -63,6 +64,26 @@ for l in lines:
         mine |= {"D " + was, "A " + path} if k == "R" else {k + " " + path}
 same("staged", mine, staged)
 same("changed", {l[8:] for l in lines if l.startswith("changed ")}, changed)
+trees = set()
+for part in git("worktree", "list", "--porcelain").split("\n\n"):
+    has = dict((l.split(" ", 1) + [""])[:2] for l in part.splitlines())
+    if has and "bare" not in has:
+        path = has["worktree"]
+        if not path.startswith("/"):  # an older git, with a path that a newer one wrote
+            path = os.path.realpath(os.path.join(repo, git("rev-parse", "--git-common-dir").strip()) + "/worktrees/x/" + path)
+        if "/.git/" in path:  # git says where a submodule's data is
+            path = repo
+        has["worktree"] = path
+        at = has["branch"].removeprefix("refs/heads/") if "branch" in has else has["HEAD"][:7]
+        gone = "" if os.path.exists(has["worktree"] + "/.git") else "gone"
+        trees.add(f"worktree {has['worktree']}\t{at}\t{'here' if has['worktree'] == repo else gone}")
+same("worktrees", {l for l in lines if l.startswith("worktree ")}, trees)
+if not bare:
+    modules = {repo + "/" + l.split("\t", 1)[1] for l in git("ls-files", "-s").splitlines() if l.startswith("160000")}
+    modules = {m for m in modules if os.path.exists(m + "/.git")}
+    same("submodules", {l[7:].split("\t")[0] for l in lines if l.startswith("module ")}, modules)
+    above = git("rev-parse", "--show-superproject-working-tree").strip()
+    same("what it is a submodule of", {l[6:].split("\t")[0] for l in lines if l.startswith("above ")}, {above} - {""})
 branch = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True).stdout.decode().strip()
 if subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode:
     print("no commits yet")

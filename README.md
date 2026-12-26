@@ -27,6 +27,10 @@ Apple silicon comes first.
   the page alone (⇧⌘V): tables, code, LaTeX, pictures from the folder, links
   between files and boxes to tick. It is
   [Limark](https://github.com/AlfonsoCampodonico/markdown)'s page.
+- **Worktrees and submodules**, also of a bare repository, are listed in Source
+  Control with their branches. A press, or *Switch Worktree…*, goes to one, at
+  the same file. A worktree's history is in another folder, which the app asks
+  you for once, as it can only read what you pick.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
@@ -92,8 +96,7 @@ previous change, `]` and `[` to files, and space scrolls.
 
 ## What it does not read yet
 
-- Reftable refs, split indexes, objects borrowed from another repository,
-  linked worktrees and submodules.
+- Reftable refs and split indexes.
 - Filters: with `core.autocrlf` or Git LFS, files can show as changed when git
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
@@ -108,6 +111,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `app.lmn` | what the window shows and what each press does; no I/O |
 | `work.lmn` | reads and writes the disk, beside the window |
 | `git.lmn`, `ignore.lmn` | repositories |
+| `ground.lmn` | the folders that were picked, by their paths |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
 | `graph.lmn` | the tree of commits |
@@ -120,6 +124,7 @@ previous change, `]` and `[` to files, and space scrolls.
 ```sh
 for f in *.lmn md/*.lmn page/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
+sh dev/places.sh /tmp/places   # makes worktrees, submodules and the like to try that on
 ```
 
 [docs/PLAN.md](docs/PLAN.md) has the design and what comes next.

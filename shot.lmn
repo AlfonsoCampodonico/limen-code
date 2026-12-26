@@ -7,6 +7,7 @@
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
 use app
+use ground
 use ui
 use work
 
@@ -15,12 +16,18 @@ fn main(root: Root) -> Result[(), Str] {
     let number = |s: Str| s.trim().parse_int() ?? panic("no number: {s}")
     let (w, h) = (number(args[0]).to_float(), number(args[1]).to_float())
     let inbox: Chan[app.Msg] = channel(1000)
-    let Some(d) = work.open(root.fs, "demo", inbox) else { return Err("nothing to open") }
+    // the folder granted, or one in it: "in PATH" before the steps, and with
+    // "alone" after that the others are not reached
+    let top = ground.above(root.fs.full_path("x").map_error(|e| e.message())?)
+    let held = ground.none().with(top, root.fs)
+    let at = ground.join(top, if (args.get(2) ?? "").starts_with("in ") { args[2].slice(3, args[2].len()) } else { "" })
+    let Some(there) = held.reach(at) else { return Err("nothing to open") }
+    let Some(d) = work.open(there, at, if args.contains("alone") { ground.none() } else { held }, inbox) else { return Err("nothing to open") }
     let mut d = d
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
     settle(mut a, mut d, inbox)
-    for s in args.skip(2) {
+    for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone") {
         let start = root.clock.now_ns()
         let what = if s.starts_with("#") {
             app.Msg.Go(number(s.slice(1, s.len())))

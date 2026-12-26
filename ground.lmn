@@ -1,0 +1,68 @@
+// The folders the user has let the app into, by where they are. What git
+// writes down of other folders is a path, and only one under these is reached.
+
+pub struct Ground {
+    held: List[(Str, Fs)],
+}
+
+pub fn none() -> Ground { Ground { held: [] } }
+
+pub fn with(self: Ground, path: Str, fs: Fs) -> Ground {
+    let path = clean(path)
+    Ground { held: self.held.filter(|h| h.0 != path) + [(path, fs)] }
+}
+
+// The folder that is there, if it is in one that is held.
+pub fn reach(self: Ground, path: Str) -> Option[Fs] {
+    let path = clean(path)
+    let mut near = -1
+    let mut out: Option[Fs] = None
+    for (at, fs) in self.held {
+        if at.len() <= near { continue }
+        if path == at {
+            near = at.len()
+            out = Some(fs)
+        } else if path.starts_with(if at == "/" { at } else { "{at}/" }) {
+            near = at.len()
+            out = Some(fs.under(path.slice(if at == "/" { 1 } else { at.len() + 1 }, path.len())))
+        }
+    }
+    out
+}
+
+// Where a path leads from a folder.
+pub fn join(from: Str, to: Str) -> Str {
+    clean(if to.starts_with("/") { to } else { "{from}/{to}" })
+}
+
+fn clean(path: Str) -> Str {
+    let mut parts: List[Str] = []
+    for p in path.split("/") {
+        if p == ".." {
+            let _ = parts.pop()
+        } else if p != "" && p != "." { parts.push(p) }
+    }
+    "/{parts.join("/")}"
+}
+
+pub fn above(path: Str) -> Str {
+    let up = path.slice(0, path.last_index_of("/") ?? 0)
+    if up == "" { "/" } else { up }
+}
+
+test "paths" {
+    assert_eq(join("/a/b", "../c/./d"), "/a/c/d")
+    assert_eq(join("/a/b", "/x/"), "/x")
+    assert_eq(join("/a", "../../.."), "/")
+    assert_eq(above("/a/b"), "/a")
+    assert_eq(above("/a"), "/")
+}
+
+test "only what is held is reached" (fs: virtual Fs) {
+    assert(fs.make_dir("in").is_ok() && fs.write("in/x", "deep").is_ok())
+    let g = none().with("/home/one", fs)
+    assert_eq(g.reach("/home/one/in").map(|f| f.read("x")), Some(Ok("deep")))
+    assert(g.reach("/home/one").is_some())
+    assert(g.reach("/home/one-more").is_none())
+    assert(g.reach("/home").is_none())
+}

@@ -1,9 +1,10 @@
 // Prints what git.lmn and diff.lmn find, for dev/compare.py to hold against
 // git itself:
 //   limen build probe.lmn -o build/probe
-//   build/probe --grant fs=REPO:ro -- status
+//   build/probe --grant fs=/:ro -- /path/to/REPO status
 use diff
 use git
+use ground
 
 fn letter(h: git.How) -> Str {
     match h {
@@ -19,8 +20,19 @@ fn letter(h: git.How) -> Str {
 fn main(root: Root) -> Result[(), Str] {
     let out = root.stdout
     let args = root.args()
-    let Some(r) = git.open(root.fs)? else { return Err("no repository") }
-    let mut r = r
+    let at = args.get(0) ?? ""
+    let held = ground.none().with("/", root.fs)
+    let Some(work) = held.reach(at) else { return Err("not reached") }
+    // with a folder less than all, for what is asked for then
+    let mut r = match git.open(work, at, if args.contains("--alone") { ground.none() } else { held })? {
+        Here(r) => r,
+        Away(path) => {
+            out.print("away {path}")
+            return Ok(())
+        },
+        Nothing => { return Err("no repository") },
+    }
+    let args = args.skip(1)
     match args.get(0) ?? "" {
         "status" => {
             let s = r.status()?
@@ -28,6 +40,15 @@ fn main(root: Root) -> Result[(), Str] {
             for c in s.staged { out.print("staged {letter(c.how)}\t{c.was}\t{c.path}") }
             for c in s.changed { out.print("changed {letter(c.how)} {c.path}") }
             out.print("files {s.files.len()}")
+            for n in s.near {
+                let how = match n.how {
+                    First => "worktree",
+                    Linked => "worktree",
+                    Module => "module",
+                    Above => "above",
+                }
+                out.print("{how} {n.path}\t{n.branch}\t{if n.here { "here" } else { "" }}{if n.gone { "gone" } else { "" }}")
+            }
         },
         "log" => {
             let mut w = r.walk((r.head()?).commit)?
