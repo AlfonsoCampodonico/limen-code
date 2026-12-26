@@ -3167,8 +3167,15 @@ fn act_on(mut a: App, m: Msg) {
             a.entering = None
             a.asks.push(AskFolder)
         },
-        Question(title, all) => { a.over = Some(question(title, all)) },
-        Field(what) => ask_for(mut a, what, ""),
+        // what went wrong before is not about this
+        Question(title, all) => {
+            a.trouble = ""
+            a.over = Some(question(title, all))
+        },
+        Field(what) => {
+            a.trouble = ""
+            ask_for(mut a, what, "")
+        },
         Write(amend) => {
             let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { "" }
             let end = last.index_of("\n") ?? last.len()

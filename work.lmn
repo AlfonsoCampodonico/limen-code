@@ -156,8 +156,8 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 }
             },
             AddTree(_, path) | DropTree(path, _) => if let Some(d) = on {
-                // a new one is beside the others, and an old one is in its folder
-                let need = if let AddTree(..) = ask { ground.above(path) } else { path }
+                // to make its folder, and to remove it, takes the one it is in
+                let need = ground.above(path)
                 if held.reach(need).is_some() || pick(desk, need, mut held, inbox) {
                     let mut d = { d with held: held }
                     if let Err(e) = answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
