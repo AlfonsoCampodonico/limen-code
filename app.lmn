@@ -3330,10 +3330,11 @@ fn found(mut a: App, s: git.Status) {
                 let mine = if let Work(path, false) = t.of { a.drafts.contains(path) } else { false }
                 if t.loaded && now != t.from && !(mine && now.is_empty()) { a.asks.push(Load(t.of, now)) }
             },
-            // read again when its own change is another one
+            // read again when its own change is another one, or when all files
+            // can be others: after a switch or a pull
             Plain(path) => {
                 let now = a.changed.filter(|c| c.path == path)
-                if t.loaded && now != t.from { a.asks.push(Read(path)) }
+                if t.loaded && (moved || now != t.from) { a.asks.push(Read(path)) }
             },
             _ => {},
         }
@@ -4440,6 +4441,18 @@ test "branches" {
     hears(mut t, ui.Edited("main2", 5, 5))
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Ask.Rename("main", "main2")))
+}
+
+test "an open file is read again on another branch" {
+    let mut t = opened()
+    assert(t.choose("b.yaml"))
+    t.tell(Loaded(Plain("b.yaml"), [], [doc.live("b.yaml", "b.yaml", "", "a\n".to_bytes(), "a\n".to_bytes())]))
+    let now = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files }
+    let asked = t.state.asks.len()
+    t.tell(Found(now))
+    assert(!t.state.asks.skip(asked).contains(Read("b.yaml")))
+    t.tell(Found({ now with head: git.Head { branch: "topic", commit: "def" } }))
+    assert(t.state.asks.skip(asked).contains(Read("b.yaml")))
 }
 
 test "nothing is thrown away without a yes" {
