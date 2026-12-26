@@ -83,14 +83,14 @@ fn main(root: Root) -> Result[(), Str] {
             let paths = args.skip(1)
             let some = |all: List[git.Change]| if paths.is_empty() { all } else { all.filter(|c| paths.contains(c.path)) }
             match args[0] {
-                "stage" => out.print(record.stage(mut r, p, some(s.changed))?),
+                "stage" => record.stage(mut r, p, some(s.changed))?,
                 "unstage" => record.unstage(mut r, p, some(s.staged))?,
                 "restore" => record.restore(mut r, p, some(s.changed))?,
                 _ => {
                     let has = |x: Str| args.contains(x)
                     let who = args.find(|a| a.starts_with("--who=")) ?? "--who="
                     match record.commit(mut r, p, record.Order { message: args[1], all: has("--all"), amend: has("--amend"), anyway: has("--anyway"), who: who.slice(6, who.len()) })? {
-                        Made(id, said) => out.print("made {id} {said}"),
+                        Made(id) => out.print("made {id}"),
                         Nameless => out.print("nameless"),
                         Stopped(what) => out.print("stopped: {what}"),
                     }

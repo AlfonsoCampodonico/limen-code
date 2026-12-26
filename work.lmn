@@ -387,7 +387,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
 // None when it is asked for something else.
 fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) -> Option[Result[Str, Str]] {
     match ask {
-        Stage(some) => Some(record.stage(mut r, p, some)),
+        Stage(some) => Some(record.stage(mut r, p, some).map(|_| "")),
         Unstage(some) => Some(record.unstage(mut r, p, some).map(|_| "")),
         Restore(some) => Some(record.restore(mut r, p, some).map(|_| "")),
         AddTree(branch, path) => Some(record.add_tree(mut r, p, branch, path).map_error(|e| "No worktree was made: {e}")),
@@ -396,9 +396,9 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
             ""
         })),
         Make(c) => Some(match record.commit(mut r, p, record.Order { message: c.message, all: c.all, amend: c.amend, who: c.who, anyway: c.anyway }) {
-            Ok(Made(id, said)) => {
+            Ok(Made(id)) => {
                 inbox.send(app.Msg.Committed(id.slice(0, 7), c.message.trim().split("\n")[0]))
-                Ok(said)
+                Ok("")
             },
             Ok(Nameless) => {
                 inbox.send(app.Msg.Nameless(c))

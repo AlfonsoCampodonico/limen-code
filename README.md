@@ -83,7 +83,7 @@ keeps it in `~/.codex`; chats with ChatGPT are not on the disk to be read.
 On a Mac with Apple's command line tools (`xcode-select --install`):
 
 ```sh
-brew install AlfonsoCampodonico/limen/limen
+brew install AlfonsoCampodonico/limen/limen   # 0.9.23 or later; `brew upgrade limen`
 sh dev/mac_app.sh        # makes build/Limen Code.app
 open "build/Limen Code.app"
 ```
@@ -135,7 +135,7 @@ previous change, `]` and `[` to files, and space scrolls.
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
   has no network.
-- Your global gitignore, and changes to a file's mode alone.
+- Your global gitignore.
 
 ## What it leaves to git
 
@@ -145,11 +145,9 @@ previous change, `]` and `[` to files, and space scrolls.
 - Know who you are from `~/.gitconfig`: it takes the name in the repository's
   settings, or the one you last used there, or asks.
 - Run filters: files under Git LFS are refused.
-- See whether a new file can be run. It says so when one starts with `#!`.
-- Discard a change to a link, a conflict or a submodule.
-- Make a worktree of a commit with symbolic links or files under filters, or
-  remove one that is locked, has submodules checked out, or is at a commit that
-  no branch has. A branch that is only on a remote is made from there, but is
+- Discard a change to a conflict or a submodule.
+- Make a worktree of a commit with files under filters, or remove one that is
+  locked, has submodules checked out, or is at a commit that no branch has. A branch that is only on a remote is made from there, but is
   not set to follow it.
 
 ## Work on it

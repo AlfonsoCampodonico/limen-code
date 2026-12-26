@@ -12,6 +12,7 @@ use compress
 use ground
 use hash
 use ignore
+use path
 use write
 
 pub struct Repo {
@@ -1103,6 +1104,8 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
     let mut changed: List[Change] = []
     let mut known: Map[Str, Bool] = map()
     let mut torn: Map[Str, Bool] = map()
+    let runs = self.sees_runs()
+    let on = stats(self.work, index.files.filter(|f| !f.away && !is_module(f.mode)).map(|f| f.path))
     for f in index.files {
         if f.stage > 0 && torn.contains(f.path) { continue }
         known[f.path] = is_module(f.mode)
@@ -1119,14 +1122,15 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
             // looked into all the same, to be listed
             if let Some(c) = self.module(f, how) && how != "all" { changed.push(c) }
         } else if !f.away {
-            if let Some(c) = self.touched(f, index.written) { changed.push(c) }
+            if let Some(c) = self.touched(f, on.get(f.path), index.written, runs) { changed.push(c) }
         }
     }
     staged = staged.filter(|c| !torn.contains(c.path))
     let fresh = untracked(self.work, ignore.none().with_file("", self.common.read("info/exclude") ?? ""), known, mut inner)
+    let new = stats(self.work, fresh)
     for path in fresh {
-        let stamp = self.work.info(path).map(|i| i.modified_ms.value()) ?? 0
-        changed.push({ change(Untracked, path, ("", 0), ("", 33188)) with on_disk: true, stamp: stamp })
+        let Some(i) = new.get(path) else { continue }
+        changed.push({ change(Untracked, path, ("", 0), ("", mode_of(i, 0, runs))) with on_disk: true, stamp: i.modified_ms.value() })
     }
     Ok(Status {
         head: head,
@@ -1193,29 +1197,61 @@ fn is_under(path: Str, mut same: Map[Str, Bool]) -> Bool {
     up
 }
 
-// A known file that is not as git last saw it.
-fn touched(self: Repo, f: Known, written: Int) -> Option[Change] {
-    let there = { change(Modified, f.path, (f.id, f.mode), ("", f.mode)) with on_disk: true }
-    if is_link(f.mode) {
-        return match self.work.read_link(f.path) {
-            Ok(to) if name_of(to.to_bytes(), self.wide) == f.id => None,
-            Ok(to) => Some({ there with stamp: to.len() }),
-            Err(_) => Some({ there with how: Deleted, new_mode: 0 }),
+// How files are on the disk, by path, without following a link. What is not
+// there is left out.
+pub fn stats(work: Fs, files: List[Str]) -> Map[Str, path.Item] {
+    let mut folders: Map[Str, List[Str]] = map()
+    for f in files {
+        let end = (f.last_index_of("/") ?? -1) + 1
+        let under = f.slice(0, end)
+        let mut names = folders.get(under) ?? []
+        folders.remove(under)
+        names.push(f.slice(end, f.len()))
+        folders[under] = names
+    }
+    let mut out: Map[Str, path.Item] = map()
+    let all = folders.entries()
+    let found = group g {
+        for some in all.chunks((all.len() / 8).max(32)) {
+            g.go(|| some.map(|f| {
+                let (under, names) = f
+                (under, path.items(work, under, only: Some(names)) ?? [])
+            }))
         }
     }
-    let Ok(info) = self.work.info(f.path) else { return Some({ there with how: Deleted, new_mode: 0 }) }
-    if !info.is_file {
-        return Some({ there with how: Deleted, new_mode: 0 })
+    for part in found {
+        for (under, items) in part {
+            for i in items { out["{under}{i.name}"] = i }
+        }
     }
-    let when = info.modified_ms.value()
+    out
+}
+
+// What git would say a file on the disk is. `was` is what it says now, 0 for
+// a new one, and `runs` whether it goes by the disk for what can be run.
+pub fn mode_of(i: path.Item, was: Int, runs: Bool) -> Int {
+    if i.is_link { write.link_mode() } else {
+        write.file_mode(if runs { i.is_executable } else { was == write.file_mode(true) })
+    }
+}
+
+// Whether the disk says which files can be run.
+pub fn sees_runs(self: Repo) -> Bool { (self.set("core", "filemode") ?? "true").to_lower() != "false" }
+
+// A known file that is not as git last saw it.
+fn touched(self: Repo, f: Known, on: Option[path.Item], written: Int, runs: Bool) -> Option[Change] {
+    let there = { change(Modified, f.path, (f.id, f.mode), ("", f.mode)) with on_disk: true }
+    let Some(i) = on else { return Some({ there with how: Deleted, new_mode: 0 }) }
+    if !i.is_file && !i.is_link { return Some({ there with how: Deleted, new_mode: 0 }) }
+    let when = i.modified_ms.value()
+    let mode = mode_of(i, f.mode, runs)
+    let now = { there with new_mode: mode, stamp: when }
+    if mode != f.mode { return Some(now) }
     // one changed in the moment the index was written can look as it was
-    if when == f.modified && info.size == f.size && when < written {
-        return None
-    }
-    if let Ok(text) = self.work.read(f.path) && name_of(text.to_bytes(), self.wide) == f.id {
-        return None
-    }
-    Some({ there with stamp: when })
+    if when == f.modified && i.size == f.size && when < written { return None }
+    let text = if i.is_link { self.work.read_link(f.path) } else { self.work.read(f.path) }
+    if let Ok(text) = text && name_of(text.to_bytes(), self.wide) == f.id { return None }
+    Some(now)
 }
 
 // The name git would give a file with this in it.

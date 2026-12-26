@@ -8,6 +8,7 @@ use git
 use ground
 use hash
 use ignore
+use path
 use time
 use write
 
@@ -23,16 +24,12 @@ fn where(p: Place, r: git.Repo) -> Result[write.Where, Str] { r.place(p.held, "{
 
 // ---------- staging ----------
 
-// Puts files in the index as they are on the disk. Gives what is to be said
-// about it, or "".
-pub fn stage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[Str, Str] {
+// Puts files in the index as they are on the disk.
+pub fn stage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), Str] {
     let w = where(p, r)?
     let locked = write.open(w)?
     match put(mut r, p, w, locked, some) {
-        Ok((s, said)) => {
-            s.save()?
-            Ok(said)
-        },
+        Ok(s) => s.save(),
         Err(e) => {
             locked.abandon()
             Err(e)
@@ -40,13 +37,14 @@ pub fn stage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[Str, S
     }
 }
 
-fn put(mut r: git.Repo, p: Place, w: write.Where, s: write.Stage, some: List[git.Change]) -> Result[(write.Stage, Str), Str] {
+fn put(mut r: git.Repo, p: Place, w: write.Where, s: write.Stage, some: List[git.Change]) -> Result[write.Stage, Str] {
     if some.count(|c| c.how == Untracked) >= git.enough() { return Err("there are too many new files to be staged here: is something to be ignored?") }
     let mut s = s
     let mut puts: List[write.Put] = []
     let mut drops: List[Str] = []
-    let mut scripts: List[Str] = []
     let mut marks = marks_of(r)
+    let runs = r.sees_runs()
+    let on = git.stats(r.work, some.map(|c| c.path))
     for c in some {
         let path = c.path
         if let Some(at) = link_above(r.work, path) {
@@ -54,7 +52,7 @@ fn put(mut r: git.Repo, p: Place, w: write.Where, s: write.Stage, some: List[git
             drops.push(path)
             continue
         }
-        let (old, new) = git.modes(c)
+        let (old, _) = git.modes(c)
         if let Ok(to) = r.work.read_link(path) {
             puts.push(write.Put { path: path, mode: write.link_mode(), id: write.object(w, "blob", to.to_bytes())?, seen: write.unseen() })
         } else if r.work.is_dir(path) {
@@ -70,25 +68,18 @@ fn put(mut r: git.Repo, p: Place, w: write.Where, s: write.Stage, some: List[git
             } else if some.len() == 1 {
                 return Err("the changes in {path} are to be committed there first")
             }
-        } else if r.work.exists(path) {
+        } else if let Some(i) = on.get(path) {
             let (data, seen) = take(r.work, path, p.clock)?
             if c.how == Conflicted && has_marks(data) { return Err("{path} still has the marks of a conflict in it") }
-            let mode = if new == write.file_mode(true) || old == write.file_mode(true) { write.file_mode(true) } else { write.file_mode(false) }
-            if c.how == Untracked && data.slice(0, 2).to_str() == "#!" { scripts.push(path) }
             let was = if c.old != "" && c.how != Conflicted { r.read(c.old).map(|o| o.data) ?? bytes([]) } else { bytes([]) }
             let data = marks.cleaned(path, data, was).map_error(|e| "{path} {e}")?
-            puts.push(write.Put { path: path, mode: mode, id: write.object(w, "blob", data)?, seen: seen })
+            puts.push(write.Put { path: path, mode: git.mode_of(i, old, runs), id: write.object(w, "blob", data)?, seen: seen })
         } else {
             drops.push(path)
         }
     }
     s.change(puts, drops)?
-    let said = if scripts.is_empty() {
-        ""
-    } else {
-        "{scripts[0]}{if scripts.len() > 1 { " and {scripts.len() - 1} more" } else { "" }} may be made to be run, which this app cannot see: `git update-index --chmod=+x` says so to git"
-    }
-    Ok((s, said))
+    Ok(s)
 }
 
 // A file, and how it was on the disk when it was read.
@@ -163,7 +154,7 @@ pub fn restore(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), 
                 // what was seen when it was asked for must be what is there
                 let done = if there.get(c.path) == Some(c) { restore_one(mut r, p, mut marks, c) } else { Err("has changed since") }
                 if let Err(e) = done { left.push("{c.path} {e}") }
-                if done.is_ok() && c.how != Untracked && let Ok((_, seen)) = take(r.work, c.path, p.clock) {
+                if done.is_ok() && c.how != Untracked && git.modes(c).0 != write.link_mode() && let Ok((_, seen)) = take(r.work, c.path, p.clock) {
                     puts.push(write.Put { path: c.path, mode: git.modes(c).0, id: r.id_of(c.old) ?? bytes([]), seen: seen })
                 }
             }
@@ -188,6 +179,9 @@ pub fn restore(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), 
     if left.is_empty() { Ok(()) } else { Err("Left as it is: {left[0]}{if left.len() > 1 { ", and {left.len() - 1} more" } else { "" }}") }
 }
 
+// Where `path` is the name of something else.
+fn link_to(fs: Fs, at: Str, to: Str) -> Result[(), IoError] { path.make_link(fs, at, to) }
+
 fn restore_one(mut r: git.Repo, p: Place, mut marks: Marks, c: git.Change) -> Result[(), Str] {
     let bad = |e: IoError| "cannot be written: {e.message()}"
     let path = c.path
@@ -196,9 +190,7 @@ fn restore_one(mut r: git.Repo, p: Place, mut marks: Marks, c: git.Change) -> Re
     if link_above(r.work, path).is_some() { return Err("is behind a link") }
     if c.how == Conflicted { return Err("has a conflict to resolve") }
     if mode == write.module_mode() { return Err("is another repository") }
-    if link && !r.work.exists(path) { return Err("is a link to nothing or out of this folder, which this app cannot remove") }
     if c.how == Untracked { return p.work.remove(path).map_error(|e| "cannot be removed: {e.message()}") }
-    if mode == write.link_mode() { return Err("is a link, which this app cannot make") }
     if r.work.is_dir(path) && !link { return Err("is a folder now") }
     let data = (r.read(c.old)?).data
     marks.can_write(path, data)?
@@ -209,8 +201,12 @@ fn restore_one(mut r: git.Repo, p: Place, mut marks: Marks, c: git.Change) -> Re
         let at = parts.take(n).join("/")
         if !r.work.is_dir(at) { p.work.make_dir(at).map_error(bad)? }
     }
+    if mode == write.link_mode() {
+        if r.work.exists(path) { p.work.remove(path).map_error(bad)? }
+        return link_to(p.work, path, data.to_str()).map_error(bad)
+    }
     p.work.write(path, data.to_str()).map_error(bad)?
-    if mode == write.file_mode(true) { p.work.set_executable(path, true).map_error(bad)? }
+    if r.sees_runs() { p.work.set_executable(path, mode == write.file_mode(true)).map_error(bad)? }
     Ok(())
 }
 
@@ -320,8 +316,8 @@ pub struct Order {
 }
 
 pub enum Outcome {
-    // its name, and what is to be said besides
-    Made(Str, Str),
+    // its name
+    Made(Str),
     // nobody is known to have made it
     Nameless,
     // what git would do and this does not: "it has the hook `x`"
@@ -360,7 +356,6 @@ pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
     } else if let Some(id) = head.id {
         parents = [id] + merged
     }
-    let mut said = ""
     let s = write.open(w)?
     let ready = if o.all {
         match r.status() {
@@ -368,13 +363,12 @@ pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
             Err(e) => Err(e),
         }
     } else {
-        Ok((s, ""))
+        Ok(s)
     }
     let mut s = s
     let tree = match ready {
-        Ok((full, more)) => {
+        Ok(full) => {
             s = full
-            said = more
             s.tree()
         },
         Err(e) => Err(e),
@@ -397,7 +391,7 @@ pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
             w.git.remove(f).map_error(|e| "the merge is committed, but {f} is left: {e.message()}")?
         }
     }
-    Ok(Made(hash.hex(id), said))
+    Ok(Made(hash.hex(id)))
 }
 
 // The name of a tree with nothing in it.
@@ -539,8 +533,7 @@ pub fn add_tree(mut r: git.Repo, p: Place, branch: Str, path: Str) -> Result[Str
             fresh: fresh,
             commit: commit,
             files: files,
-            // `path.make_link` is not in the Limen that this is to work with
-            link: None,
+            link: Some(|fs: Fs, at: Str, to: Str| link_to(fs, at, to).map_error(|e| "{at}: {e.message()}")),
             who: me(r, p, ""),
         }, read),
         Err(e) => Err(e),

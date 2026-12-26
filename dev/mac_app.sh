@@ -8,6 +8,13 @@ set -e
 cd "$(dirname "$0")/.."
 limen=${LIMEN:-limen}
 app="build/Limen Code.app"
+# links and the files that can be run take what came with this one
+need=0.9.23
+have=$("$limen" --version | sed 's/^limen //')
+if [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" != "$need" ]; then
+  echo "Limen Code needs Limen $need or later, and this is $have: brew update && brew upgrade limen" >&2
+  exit 1
+fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' limen.toml)
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

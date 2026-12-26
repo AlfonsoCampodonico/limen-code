@@ -65,17 +65,15 @@ def state(repo):
 NAMES = ["a", "a.txt", "a/b", "b/c.txt", "b/c/d", "b.x", "ü/ñ o.txt", "z/deep/er/file", "run.sh", "crlf.txt", "bin.png", "a-b"]
 
 
-def shake(r, repos, names):
+def shake(r, repos):
     """Changes some files, the same way in each."""
     for _ in range(r.randint(1, 5)):
-        name, what = r.choice(names), r.random()
+        name, what = r.choice(NAMES), r.random()
         text = bytes(r.choices(b"abc \n\r\0\xff", k=3)) if name == "bin.png" else "".join(f"line {r.randint(0, 9)}\n" for _ in range(r.randint(0, 30))).encode()
         if name == "crlf.txt":
             text = text.replace(b"\n", b"\r\n")
         to = r.choice(["a.txt", "nowhere", "b"])
-        if name == "run.sh":
-            # whether a file can be run is what the app cannot see: it stays so
-            what = 1
+        can_run = r.random() < 0.3
         for repo in repos:
             p = os.path.join(repo, name)
             if what < 0.2:
@@ -101,6 +99,7 @@ def shake(r, repos, names):
                 os.symlink(to, p)
             else:
                 open(p, "wb").write(text)
+                os.chmod(p, 0o755 if can_run else 0o644)
 
 
 def run(seed):
@@ -117,10 +116,9 @@ def run(seed):
             git(repo, "add", ".")
             git(repo, "commit", "-qm", "first")
     log, count = [], 0
-    names = NAMES if seed % 4 else [n for n in NAMES if n != "run.sh"]
     for step in range(12):
         if r.random() < 0.8:
-            shake(r, (one, two), names)
+            shake(r, (one, two))
         what = r.choice(["stage", "stage", "stage all", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "git gc"])
         changed = [l[3:].strip('"') for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()]
         staged = [l for l in git(two, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0") if l]
@@ -151,7 +149,7 @@ def run(seed):
                 git(one, "rm", "-rfq", "--cached", ".")
             app(two, "unstage")
         elif what == "restore" and changed:
-            # new files are deleted, and links are left
+            # new files are deleted
             said = app(two, "restore", ok=False)
             log.append(said)
             left = {l[3:] for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()}
@@ -289,7 +287,8 @@ def hard():
     git(repo, "checkout", "-q", "--", "in")
     os.remove(repo + "/in/file")
     os.symlink("../../outside/file", repo + "/in/file")
-    want("a link out of it", "out of this folder" in app(repo, "restore", ok=False) and open(top + "/outside/file").read() == "mine\n")
+    app(repo, "restore")
+    want("a link out of it", open(repo + "/in/file").read() == "theirs\n" and open(top + "/outside/file").read() == "mine\n")
     os.remove(repo + "/in/file")
     os.symlink("../side.txt", repo + "/in/file")
     app(repo, "restore")
@@ -342,12 +341,16 @@ def hard():
     want("of another", "another repository" in app(trees, "drop-tree", theirs, "--anyway", ok=False) and os.path.exists(theirs + "/a.txt"))
     shutil.rmtree(theirs)
     want("gone", app(trees, "drop-tree", theirs) == "lost 0\n" and "theirs" not in git(trees, "worktree", "list"))
-    # what cannot be made as git would leaves nothing behind
-    os.symlink("run.sh", trees + "/link")
+    # links, also to nothing and out of it
+    for to in ("run.sh", "nowhere", "../outside/file", "/etc/hostname"):
+        os.symlink(to, trees + "/link-" + to.replace("/", "-"))
     git(trees, "add", ".")
     git(trees, "commit", "-qm", "link")
-    want("link", "symbolic link" in app(trees, "add-tree", "z", trees + "-z", ok=False) and not os.path.exists(trees + "-z") and git(trees, "branch", "--list", "z") == "")
-    git(trees, "rm", "-q", "link")
+    app(trees, "add-tree", "z/ours", ours)
+    git(trees, "worktree", "add", "-q", "-b", "z/theirs", theirs)
+    want("links", files(ours) == files(theirs) and git(ours, "status", "--porcelain") == "")
+    want("links removed", app(trees, "drop-tree", ours) == "lost 0\n" and not os.path.exists(ours) and open(top + "/outside/file").read() == "mine\n")
+    # what cannot be made as git would leaves nothing behind
     put(trees, "many/.gitattributes", "0/* filter=lfs\n")
     git(trees, "add", ".")
     git(trees, "commit", "-qm", "lfs")

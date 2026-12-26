@@ -49,7 +49,6 @@ to the reader of `.git`.
 
 1. Compare two branches or commits.
 2. Make and switch branches.
-3. Links in new worktrees, with Limen 0.9.23.
-4. A history of one file, and blame.
-5. Rename and delete files in the explorer.
-6. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
+3. A history of one file, and blame.
+4. Rename and delete files in the explorer.
+5. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
