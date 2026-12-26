@@ -30,9 +30,9 @@ pub struct Errands {
     pub send: fn(Str, List[(Str, json.Value)], fn(json.Value), fn(Result[json.Value, Str])) -> Int,
     pub stop: fn(Int),
     // takes a line from the runner
-    hear: fn(Str),
+    pub hear: fn(Str),
     // the next line for it
-    next: fn() -> Option[Str],
+    pub next: fn() -> Option[Str],
     // the runner is gone
     end: fn(),
 }
@@ -46,9 +46,13 @@ pub fn new() -> Errands {
         ready: || ready.get(),
         send: |what, with, say, end| {
             let id = last.add(1)
-            if ready.get() {
+            let text = line([("id", json.Value.Int(id)), ("do", json.Value.Str(what))] + with)
+            if ready.get() && json.parse(text).is_err() {
+                // what the runner cannot read it could not answer
+                end(Err("What was asked for cannot be sent: this is a mistake in Limen Code"))
+            } else if ready.get() {
                 let _ = waits.update(|w| put(w, id, Wait { say: say, end: end }))
-                lines.send(line([("id", json.Value.Int(id)), ("do", json.Value.Str(what))] + with))
+                lines.send(text)
             } else {
                 end(Err("This app was started without what runs other programs"))
             }
@@ -129,6 +133,9 @@ test "what comes back, by its number" {
     (e.hear)("no json")
     (e.hear)("\{\"id\": {a}, \"err\": \"no\"\}")
     assert_eq(heard.get().skip(1), ["b says half", "b ends 3", "a fails: no"])
+    // a name that is taken: told, not waited for
+    let _ = (e.send)("d", [("id", json.Value.Int(1))], |_| (), |r| note("d {r.is_err()}"))
+    assert_eq(heard.get().last(), Some("d true"))
     let _ = ask("c")
     (e.end)()
     assert(!(e.ready)())

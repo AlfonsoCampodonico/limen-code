@@ -23,7 +23,7 @@ fn list(ask: json.Value, key: Str) -> List[json.Value] { ask.get(key).flat_map(|
 // `scratch` is a folder to write in, and where it is.
 pub fn answer(exec: Exec, scratch: (Str, Fs), ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
     let home = find(exec, text(ask, "at"))?
-    let n = number(ask, "id")
+    let n = number(ask, "number")
     let s = |key: Str| json.field(key, json.Value.Str(text(ask, key)))
     let send = |how: Str, path: Str, fields: List[json.Field]| {
         let body = json.stringify(json.Value.Obj(fields))

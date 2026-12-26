@@ -230,7 +230,8 @@ pub fn whole(v: json.Value) -> Whole {
         commits: number(p, "commits"),
         came: number(p, "additions"),
         gone: number(p, "deletions"),
-        state: text(p, "mergeable_state"),
+        // a draft is called that also when it has conflicts
+        state: if p.get("mergeable") == Some(json.Value.Bool(false)) { "dirty" } else { text(p, "mergeable_state") },
         tip: match v.get("tip").map(|t| text(t, "sha")) {
             Some(s) if s != "" => s,
             _ => about.base_sha,

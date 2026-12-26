@@ -75,7 +75,7 @@ fn done(r: Ran) -> Result[json.Value, Str] {
 // The commits of a pull request are kept without a name, as they are only looked at.
 fn bring(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
     let (remote, base, head, tip) = (text(ask, "remote"), text(ask, "base"), text(ask, "head"), text(ask, "tip"))
-    let n = ask.get("id").flat_map(|v| v.as_int()) ?? 0
+    let n = ask.get("number").flat_map(|v| v.as_int()) ?? 0
     if remote == "" || remote.starts_with("-") || n <= 0 { return Err("`{remote}` has no pull request {n}") }
     if ![head, tip].all(|id| id.len() >= 40 && id.to_bytes().to_list().all(|c| c >= 48 && c <= 57 || c >= 97 && c <= 102)) { return Err("`{head}` is no commit") }
     let has = |id: Str| run(exec, at, ["cat-file", "-e", "{id}^\{commit\}"]).map(|r| r.good) ?? false
@@ -95,7 +95,7 @@ fn bring(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Valu
 // gives its name. One that is in the same repository is followed as any other.
 fn part(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
     let (remote, head) = (text(ask, "remote"), text(ask, "head"))
-    let n = ask.get("id").flat_map(|v| v.as_int()) ?? 0
+    let n = ask.get("number").flat_map(|v| v.as_int()) ?? 0
     if remote == "" || remote.starts_with("-") || head == "" || n <= 0 { return Err("`{remote}` has no pull request {n}") }
     say("Fetching pull request {n}…")
     let name = if yes(ask, "same") { head } else { "pull-{n}" }

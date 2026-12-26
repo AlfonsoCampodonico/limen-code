@@ -90,9 +90,9 @@ pub fn sent(j: Job) -> json.Value {
             _ => "of",
         }, how)],
         Turn(name, from) => [s("what", "switch"), s("to", name), s("from", from)],
-        Ask(what, n, more) => [s("what", what), json.field("id", json.Value.Int(n))] + more.map(|f| json.field(f.0, f.1)),
-        Part(w) => [s("what", "part"), json.field("id", json.Value.Int(w.pull.number)), s("remote", w.remote), s("head", w.pull.head), b("same", w.pull.from == w.repo)],
-        Bring(w) => [s("what", "bring"), json.field("id", json.Value.Int(w.pull.number)), s("remote", w.remote), s("base", w.pull.base), s("head", w.pull.sha), s("tip", w.tip)],
+        Ask(what, n, more) => [s("what", what), json.field("number", json.Value.Int(n))] + more.map(|f| json.field(f.0, f.1)),
+        Part(w) => [s("what", "part"), json.field("number", json.Value.Int(w.pull.number)), s("remote", w.remote), s("head", w.pull.head), b("same", w.pull.from == w.repo)],
+        Bring(w) => [s("what", "bring"), json.field("number", json.Value.Int(w.pull.number)), s("remote", w.remote), s("base", w.pull.base), s("head", w.pull.sha), s("tip", w.tip)],
         Commit(c) => {
             let cut = c.who.index_of("<") ?? c.who.len()
             [s("what", "commit"), s("message", c.message), b("amend", c.amend), b("anyway", c.anyway), s("name", c.who.slice(0, cut).trim()), s("mail", c.who.slice(cut, c.who.len()).replace("<", "").replace(">", "").trim())]
@@ -970,4 +970,22 @@ test "the repository a folder is in" (fs: virtual Fs) {
     assert_eq(top(held, "/h/r/src"), "/h/r")
     assert_eq(top(held, "/h/r"), "/h/r")
     assert_eq(top(held, "/h/x"), "/h/x")
+}
+
+test "all that is asked of the runner gets there whole" {
+    let w = pulls.Whole { pull: pulls.made_up(7, "Faster", "ana", "topic"), me: "ana", repo: "a/b", remote: "origin", body: "", commits: 1, came: 1, gone: 1, state: "clean", tip: "", ways: [], talk: [], reviews: [], threads: [], runs: [] }
+    let c = app.Commit { message: "One", all: false, amend: true, who: "Ann <ann@example.com>", anyway: false }
+    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
+    for what in asks {
+        let j = Job { at: "/r", what: what }
+        let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }
+        let e = errands.new()
+        (e.hear)("\{\"ready\": true\}")
+        let id = (e.send)(by(j), fields, |_| (), |r| panic("not sent: {r}"))
+        let Some(line) = (e.next)() else { panic("nothing was sent") }
+        // as the runner reads it
+        let Ok(v) = json.parse(line) else { panic("the runner cannot read {line}") }
+        assert_eq((v.get("id"), v.get("do"), v.get("at")), (Some(json.Value.Int(id)), Some(json.Value.Str(by(j))), Some(json.Value.Str("/r"))))
+        for (key, value) in fields { assert_eq(v.get(key), Some(value)) }
+    }
 }

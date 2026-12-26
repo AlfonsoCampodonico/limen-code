@@ -10,6 +10,9 @@ pub struct Part {
     pub at: Int,
     pub n: Int,
     pub commit: Str,
+    // which line the first was in that commit, and in which file
+    pub from: Int,
+    pub path: Str,
 }
 
 // What is known of a file until now. The lines are those of the text it was
@@ -62,8 +65,7 @@ pub fn found(mut self: Work, mut r: git.Repo, done: Bool) -> Whose {
     for h in self.b.found() {
         let id = if h.commit.is_empty() { "" } else { hash.hex(h.commit) }
         if id != "" && !self.commits.contains(id) && let Ok(c) = r.commit(id) { self.commits[id] = c }
-        let k = parts.len() - 1
-        if k >= 0 && parts[k].commit == id && parts[k].at + parts[k].n == h.at { parts[k].n = parts[k].n + h.n } else { parts.push(Part { at: h.at, n: h.n, commit: id }) }
+        parts.push(Part { at: h.at, n: h.n, commit: id, from: h.from, path: h.path })
     }
     Whose { parts: parts, commits: self.commits, done: done, alone: self.commits.values().map(|c| c.author).distinct().len() < 2 }
 }
@@ -76,9 +78,16 @@ pub fn of(self: Whose, runs: List[diff.Run], line: Int) -> Option[Str] {
     if !r.same {
         return if line < r.b + r.m { Some("") } else { None }
     }
+    self.origin(runs, line).map(|o| o.0)
+}
+
+// The same, with the file and the line it was there.
+pub fn origin(self: Whose, runs: List[diff.Run], line: Int) -> Option[(Str, Str, Int)] {
+    let r = runs[last(runs.len(), |i| runs[i].b <= line)?]
+    if !r.same { return None }
     let at = r.a + line - r.b
     let p = self.parts[last(self.parts.len(), |i| self.parts[i].at <= at)?]
-    if at < p.at + p.n { Some(p.commit) } else { None }
+    if at < p.at + p.n { Some((p.commit, p.path, p.from + at - p.at)) } else { None }
 }
 
 // The last of `n`, in order, for which it is so.
@@ -93,10 +102,11 @@ fn last(n: Int, is_so: fn(Int) -> Bool) -> Option[Int] {
 }
 
 test "lines that are being changed keep who wrote the others" {
-    let w = Whose { parts: [Part { at: 0, n: 2, commit: "a" }, Part { at: 2, n: 1, commit: "b" }], commits: map(), done: false, alone: true }
+    let w = Whose { parts: [Part { at: 0, n: 2, commit: "a", from: 7, path: "x" }, Part { at: 2, n: 1, commit: "b", from: 0, path: "y" }], commits: map(), done: false, alone: true }
     let to = |text: Str| diff.runs(diff.text("1\n2\n3\n4\n"), diff.text(text))
     let all = |text: Str| (0..<text.lines().len()).map(|i| w.of(to(text), i))
     assert_eq(all("1\n2\n3\n4\n"), [Some("a"), Some("a"), Some("b"), None])
     assert_eq(all("1\nnew\n2\nother\n4\n"), [Some("a"), Some(""), Some("a"), Some(""), None])
+    assert_eq(w.origin(to("1\nnew\n2\n"), 2), Some(("a", "x", 8)))
     assert_eq(w.of([], 0), None)
 }

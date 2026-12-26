@@ -142,7 +142,13 @@ fn named(f: Frame, n: Name, y: Float, mut out: List[ui.Shape]) {
     if !n.first { return }
     let end = wide - f.letter * 1.5
     let date = f.letter * 10.5
-    out.push(ui.Within(f.letter, y, end - date - f.letter * 1.5, f.tall, [ui.Words(f.letter, middle, n.who, f.size - 1.5, ui.Beside, ui.Faint)]))
+    let who = n.who.chars()
+    let room = (f.names - 13).max(0) * 5 / 4
+    let words = if who.len() > room { "{who.take(room - 1).join("")}…" } else { n.who }
+    // where there is little room the date is all
+    if n.when == "" || room > 0 {
+        out.push(ui.Within(f.letter, y, end - (if n.when == "" { 0.0 } else { date + f.letter }), f.tall, [ui.Words(f.letter, middle, if n.when == "" { n.who } else { words }, f.size - 1.5, ui.Beside, ui.Faint)]))
+    }
     out.push(ui.Words(end, middle, n.when, f.size - 1.5, ui.Before, ui.Faint))
 }
 
