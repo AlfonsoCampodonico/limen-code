@@ -67,25 +67,41 @@ fn among(spans: List[inline.Span], mut out: List[Str]) {
     }
 }
 
+// Lines of the text and how far down the page they are, around a slab: its
+// start, the items of its lists, and what is next.
+fn stops(self: Sheet, i: Int) -> List[(Int, Float)] {
+    let s = self.page.slabs[i]
+    let next = self.page.slabs.get(i + 1).map(|n| n.line) ?? s.end
+    let mut out = [(s.line, s.y)]
+    for (line, y) in s.slab.stops {
+        // a list within a quote starts where that does
+        if s.line + line > out[out.len() - 1].0 { out.push((s.line + line, s.y + y)) }
+    }
+    out.push((next.max(out[out.len() - 1].0 + 1), s.y + s.slab.height))
+    out
+}
+
 // How far down the page a line of the text is, and a part of the line.
 pub fn down_to(self: Sheet, line: Float) -> Float {
-    let all = self.page.slabs
-    let i = all.partition_point(|s| s.line.to_float() <= line)
+    let i = self.page.slabs.partition_point(|s| s.line.to_float() <= line)
     if i == 0 { return 0.0 }
-    let s = all[i - 1]
-    let next = all.get(i).map(|n| n.line) ?? s.end
-    let part = (line - s.line.to_float()) / (next - s.line).max(1).to_float()
-    s.y + s.slab.height * (if part > 1.0 { 1.0 } else { part })
+    let all = self.stops(i - 1)
+    let k = all.partition_point(|s| s.0.to_float() <= line)
+    if k == all.len() { return all[k - 1].1 }
+    let (a, b) = (all[k - 1], all[k])
+    a.1 + (b.1 - a.1) * (line - a.0.to_float()) / (b.0 - a.0).to_float()
 }
 
 // The other way: the line that is so far down.
 pub fn line_at(self: Sheet, y: Float) -> Int {
-    let all = self.page.slabs
-    let i = all.partition_point(|s| s.y <= y)
+    let i = self.page.slabs.partition_point(|s| s.y <= y)
     if i == 0 { return 0 }
-    let s = all[i - 1]
-    let next = all.get(i).map(|n| n.line) ?? s.end
-    s.line + ((y - s.y) / s.slab.height * (next - s.line).to_float()).to_int().min((s.end - s.line - 1).max(0))
+    let all = self.stops(i - 1)
+    let k = all.partition_point(|s| s.1 <= y).max(1)
+    let last = (self.page.slabs[i - 1].end - 1).max(0)
+    if k == all.len() { return last }
+    let (a, b) = (all[k - 1], all[k])
+    (a.0 + ((y - a.1) / (b.1 - a.1) * (b.0 - a.0).to_float()).to_int()).min(last)
 }
 
 // The line of a heading, by its words or as an address has them.
@@ -140,6 +156,10 @@ test "lines of the text are found on the page, and back" {
     assert(s.down_to(5.0) > s.down_to(4.0) && s.down_to(6.0) < s.down_to(8.0))
     assert_eq(s.line_at(100000.0), 8)
     assert_eq(blank().line_at(5.0), 0)
+    // an item of many lines on the page moves those after it
+    let long = of("- a\n- " + (0..<60).map(|_| "word").join(" ") + "\n- c\n- d\n")
+    assert(long.down_to(2.0) - long.down_to(1.0) > (long.down_to(1.0) - long.down_to(0.0)) * 3.0)
+    assert_eq([0, 1, 2, 3].map(|n| long.line_at(long.down_to(n.to_float()) + 0.5)), [0, 1, 2, 3])
 }
 
 test "headings by their addresses" {

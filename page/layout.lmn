@@ -40,6 +40,8 @@ pub struct Flow {
     pub first: Float,
     pub marks: List[marks.Mark],
     pub hits: List[Hit],
+    // how far down the items of lists start, by their lines in the chunk
+    pub stops: List[(Int, Float)],
 }
 
 pub struct Paper {
@@ -74,11 +76,12 @@ pub fn hair() -> ui.Ink { ui.Sheer(ui.Grey, 0.4) }
 
 fn pen(p: Paper) -> Pen { Pen { look: marks.typed(), size: p.size, ink: ui.Plain, struck: false, ground: None, to: None } }
 
-fn nothing() -> Flow { Flow { height: 0.0, first: 0.0, marks: [], hits: [] } }
+fn nothing() -> Flow { Flow { height: 0.0, first: 0.0, marks: [], hits: [], stops: [] } }
 
 fn add(mut a: Flow, b: Flow, dx: Float, dy: Float) {
     for m in b.marks { a.marks.push(marks.moved(m, dx, dy)) }
     for h in b.hits { a.hits.push({ h with x: h.x + dx, y: h.y + dy }) }
+    for s in b.stops { a.stops.push((s.0, s.1 + dy)) }
 }
 
 // ---------- text ----------
@@ -396,7 +399,7 @@ fn display(p: Paper, s: Str, at: Pen, width: Float) -> Flow {
     let pad = at.size * 0.35
     let base = pad + b.up
     let x = marks.larger((width - b.width) / 2.0, 0.0)
-    Flow { height: b.up + b.down + pad * 2.0, first: base, marks: b.marks.map(|m| marks.moved(m, x, base)), hits: [] }
+    Flow { height: b.up + b.down + pad * 2.0, first: base, marks: b.marks.map(|m| marks.moved(m, x, base)), hits: [], stops: [] }
 }
 
 pub fn colour(kind: Str) -> ui.Ink {
@@ -440,6 +443,7 @@ fn list(p: Paper, from: Option[Int], items: List[blocks.Item], at: Pen, width: F
         let first = if body.first > 0.0 { body.first } else { size * 1.1 }
         if i > 0 { out.height = out.height + size * 0.15 } else { out.first = first }
         let y = out.height + first
+        out.stops.push((item.line, out.height))
         match (item.done, from) {
             (Some(on), _) => {
                 let side = size * 0.95
@@ -596,6 +600,7 @@ pub struct Slab {
     pub height: Float,
     pub picture: ui.Picture,
     pub hits: List[Hit],
+    pub stops: List[(Int, Float)],
 }
 
 pub struct Placed {
@@ -630,7 +635,7 @@ fn slab(p: Paper, b: blocks.Block, width: Float) -> Slab {
     // a little more on every side, for what leans out of its box
     let height = top + one.height + p.size * below
     let shapes = one.marks.map(|m| marks.shape(marks.moved(m, 2.0, top)))
-    Slab { height, picture: ui.picture(width + 4.0, height, shapes), hits: one.hits.map(|h| { h with y: h.y + top }) }
+    Slab { height, picture: ui.picture(width + 4.0, height, shapes), hits: one.hits.map(|h| { h with y: h.y + top }), stops: one.stops.map(|s| (s.0, s.1 + top)) }
 }
 
 // Lays out a note. What `before` has of the same text and width is kept.

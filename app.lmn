@@ -55,6 +55,8 @@ pub struct App {
     area: (Float, Float),
     // how Markdown is shown, and the page of the file that is
     paged: Paged,
+    // what it was before the page was shown alone
+    beside: Paged,
     sheet: sheet.Sheet,
     fonts: Option[fonts.Fonts],
     // the pictures of Markdown files, by the file's name and theirs; None for
@@ -327,6 +329,7 @@ pub fn first() -> App {
         size: 12.5,
         area: (900.0, 600.0),
         paged: Both,
+        beside: Both,
         sheet: sheet.blank(),
         fonts: None,
         photos: map(),
@@ -1025,7 +1028,8 @@ fn to_top(mut a: App, line: Int) {
 
 fn as_page(mut a: App, alone: Bool) {
     let to = if alone { Page } else { Both }
-    let next = if a.paged == to { Text } else { to }
+    let next = if a.paged != to { to } else if alone { a.beside } else { Text }
+    if next == Page { a.beside = a.paged }
     if reads(a) {
         let t = a.tabs[a.at]
         // the same place in the other view
@@ -1043,7 +1047,7 @@ fn as_page(mut a: App, alone: Bool) {
 
 // The text has to be there for what is done in it.
 fn needs_text(mut a: App) {
-    if only_page(a) { as_page(mut a, false) }
+    if only_page(a) { as_page(mut a, true) }
 }
 
 // What is pressed on the page. Elsewhere the text goes to what is there.
@@ -1067,7 +1071,7 @@ fn sheet_down(mut a: App, x: Float, y: Float, times: Int) {
             let line = a.sheet.line_at(at)
             if a.paged == Page {
                 if times > 1 {
-                    as_page(mut a, false)
+                    as_page(mut a, true)
                     go_line(mut a, 0, false, line, 0, 0)
                 }
             } else {
@@ -2805,7 +2809,7 @@ fn act_on(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, fonts: a.fonts }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts }
         },
         Found(s) => found(mut a, s),
         FoundFiles(files) => { a.files = files },
@@ -3269,6 +3273,9 @@ test "a Markdown file has its page beside it" {
     assert_eq(sheet_top(t.state, t.state.tabs[0]), sheet_most(t.state))
     hears(mut t, ui.Wheel(0.0, -1000000.0))
     assert_eq(sheet_top(t.state, t.state.tabs[0]), 0.0)
+    // the page alone, chosen again, goes back to what was there before it
+    assert(t.menu("Markdown: Page") && t.state.paged == Page)
+    assert(t.menu("Markdown: Page") && t.state.paged == Both)
     // alone, it scrolls by itself, and nothing is typed in what is not seen
     assert(t.menu("Markdown: Page"))
     let before = written(t.state)
