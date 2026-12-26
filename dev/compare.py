@@ -56,7 +56,7 @@ for l in [] if bare else git("status", "--porcelain", "--no-renames", "-uall").s
         if x != " ":
             staged.add(x + " " + path)
         if y != " ":
-            changed.add(y + " " + path)
+            changed.add(y.replace("T", "M") + " " + path)
 mine = set()
 for l in lines:
     if l.startswith("staged "):
@@ -107,7 +107,7 @@ else:
         parents = git("rev-list", "--parents", "-n1", w[:40]).split()[1:]
         base = parents[0] if parents else git("hash-object", "-t", "tree", "/dev/null").strip()
         theirs = {}
-        for l in git("diff", "--minimal", "--numstat", "--no-renames", base, w[:40]).splitlines():
+        for l in git("diff", "--minimal", "--numstat", "--no-renames", "--ignore-submodules=none", base, w[:40]).splitlines():
             a, d, path = l.split("\t")
             theirs[path] = (a, d)
         seen = set()

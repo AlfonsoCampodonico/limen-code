@@ -238,7 +238,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             Look => if d.told.is_none() {
                 d.files = git.files(d.fs)
                 inbox.send(app.Msg.FoundFiles(d.files))
-                d.told = Some(git.Status { head: git.Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [] })
+                d.told = Some(git.nothing())
             },
             Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])),
             _ => {},

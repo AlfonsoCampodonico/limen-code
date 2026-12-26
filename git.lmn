@@ -919,6 +919,8 @@ pub struct Status {
     pub files: List[Str],
     // the other folders there are to it
     pub near: List[Near],
+    // there are other repositories in it that it does not know of
+    inner: Bool,
 }
 
 fn index(self: Repo) -> Result[Index, Str] {
@@ -1023,11 +1025,14 @@ fn tree_cache(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[S
 pub fn status(mut self: Repo) -> Result[Status, Str] {
     let head = self.head()?
     if self.bare {
-        let files = if self.own == self.at { [] } else { untracked(self.work, ignore.none(), map([(base(self.own), true)])) }
+        let mut inner = false
+        let files = if self.own == self.at { [] } else { untracked(self.work, ignore.none(), map([(base(self.own), true)]), mut inner) }
         return Ok({ nothing() with head: head, files: files, near: self.near([]) })
     }
     let index = self.index()?
     let mut inside: List[Str] = []
+    let unseen = self.unseen()
+    let mut inner = false
     let mut staged = self.staged(head, index)?
     let mut changed: List[Change] = []
     let mut known: Map[Str, Bool] = map()
@@ -1044,13 +1049,15 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         } else if is_module(f.mode) {
             inside.push(f.path)
             if f.away { continue }
-            if let Some(c) = self.module(f) { changed.push(c) }
+            let how = unseen.get(f.path) ?? ""
+            // looked into all the same, to be listed
+            if let Some(c) = self.module(f, how) && how != "all" { changed.push(c) }
         } else if !f.away {
             if let Some(c) = self.touched(f, index.written) { changed.push(c) }
         }
     }
     staged = staged.filter(|c| !torn.contains(c.path))
-    let fresh = untracked(self.work, ignore.none().with_file("", self.common.read("info/exclude") ?? ""), known)
+    let fresh = untracked(self.work, ignore.none().with_file("", self.common.read("info/exclude") ?? ""), known, mut inner)
     for path in fresh {
         let stamp = self.work.info(path).map(|i| i.modified_ms.value()) ?? 0
         changed.push({ change(Untracked, path, ("", 0), ("", 33188)) with on_disk: true, stamp: stamp })
@@ -1061,6 +1068,7 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         changed: changed.sort_by(|c| c.path),
         files: (known.keys() + fresh).sort(),
         near: self.near(inside),
+        inner: inner,
     })
 }
 
@@ -1177,8 +1185,8 @@ fn near(mut self: Repo, inside: List[Str]) -> List[Near] {
     let config = self.common.read("config") ?? ""
     let main = if config.to_lower().replace(" ", "").contains("bare=true") {
         ""
-    } else if let Some(to) = config.lines().map(|l| l.trim()).find(|l| l.contains("=") && l.split("=")[0].trim() == "worktree") {
-        ground.join(self.root, to.slice((to.index_of("=") ?? 0) + 1, to.len()).trim())
+    } else if let Some(to) = worktree_in(config) {
+        ground.join(self.root, to)
     } else if self.root.ends_with("/.git") {
         ground.above(self.root)
     } else if self.own == self.root {
@@ -1205,9 +1213,57 @@ fn near(mut self: Repo, inside: List[Str]) -> List[Near] {
         let path = if over.ends_with("/.git") {
             ground.above(over)
         } else {
-            self.ground.reach(over).flat_map(|fs| fs.read("gitdir").ok()).map(|to| ground.above(ground.join(over, to.trim()))) ?? ""
+            // in a linked worktree, or in another submodule
+            match self.ground.reach(over) {
+                Some(fs) => match (fs.read("gitdir"), worktree_in(fs.read("config") ?? "")) {
+                    (Ok(to), _) => ground.above(ground.join(over, to.trim())),
+                    (_, Some(to)) => ground.join(over, to),
+                    _ => "",
+                },
+                None => "",
+            }
         }
         if path != "" { out.push(Near { path: path, how: Above, branch: "", here: false, gone: false }) }
+    }
+    out
+}
+
+// Where git's settings say the files are.
+fn worktree_in(config: Str) -> Option[Str] {
+    settings(config).find(|s| s.0 == "core" && s.1 == "worktree").map(|s| s.2)
+}
+
+// What a file of git's settings says: the part, as in `submodule.name`, the
+// key in small letters, and the value.
+fn settings(text: Str) -> List[(Str, Str, Str)] {
+    let mut part = ""
+    let mut out: List[(Str, Str, Str)] = []
+    for line in text.lines() {
+        let line = line.trim()
+        if line.starts_with("[") {
+            let head = line.slice(1, line.last_index_of("]") ?? line.len())
+            part = match head.index_of(" ") {
+                Some(i) => "{head.slice(0, i).to_lower()}.{head.slice(i + 1, head.len()).trim().replace("\"", "")}",
+                None => head.to_lower(),
+            }
+        } else if !line.starts_with("#") && !line.starts_with(";") && let Some(i) = line.index_of("=") {
+            let value = line.slice(i + 1, line.len()).trim()
+            let quoted = value.len() > 1 && value.starts_with("\"") && value.ends_with("\"")
+            out.push((part, line.slice(0, i).trim().to_lower(), if quoted { value.slice(1, value.len() - 1) } else { value }))
+        }
+    }
+    out
+}
+
+// What of its submodules a repository is told not to look at, by their paths.
+fn unseen(self: Repo) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    let Ok(text) = self.work.read(".gitmodules") else { return out }
+    let all = settings(text)
+    // its own settings are over those that everyone has
+    for (part, key, value) in all + settings(self.common.read("config") ?? "") {
+        if key != "ignore" { continue }
+        if let Some((_, _, path)) = all.find(|s| s.0 == part && s.1 == "path") { out[path] = value }
     }
     out
 }
@@ -1218,9 +1274,13 @@ fn on_branch(git: Fs) -> Str {
 }
 
 // A submodule that is at another commit than the index has, or was changed.
-fn module(mut self: Repo, f: Known) -> Option[Change] {
+fn module(mut self: Repo, f: Known, unseen: Str) -> Option[Change] {
     let there = { change(Modified, f.path, (f.id, f.mode), ("", f.mode)) with on_disk: true }
-    if !self.work.is_dir(f.path) { return Some({ there with how: Deleted, new_mode: 0 }) }
+    if !self.work.exists(f.path) { return Some({ there with how: Deleted, new_mode: 0 }) }
+    if !self.work.is_dir(f.path) {
+        let stamp = self.work.info(f.path).map(|i| i.modified_ms.value()) ?? 0
+        return Some({ there with new_mode: 33188, stamp: stamp })
+    }
     // one that was never fetched is as it should be
     if !self.work.exists("{f.path}/.git") { return None }
     let known = self.modules.get(f.path)
@@ -1235,22 +1295,27 @@ fn module(mut self: Repo, f: Known) -> Option[Change] {
     let s = r.status()
     self.modules[f.path] = r
     let Ok(s) = s else { return None }
-    let dirty = s.staged.len() + s.changed.len() > 0
+    let fresh = s.changed.count(|c| c.how == Untracked)
+    let dirty = match unseen {
+        "dirty" => false,
+        "untracked" => s.staged.len() + s.changed.len() > fresh,
+        _ => s.staged.len() + s.changed.len() > 0 || s.inner,
+    }
     if s.head.commit == "" || s.head.commit == f.id && !dirty { return None }
     Some({ there with new: "{s.head.commit}{if dirty { "-dirty" } else { "" }}" })
 }
 
 // Files git does not know of and was not told to ignore.
-fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool]) -> List[Str] {
+fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool], mut inner: Bool) -> List[Str] {
     let mut out: List[Str] = []
-    look_in(work, "", rules, known, mut out)
+    look_in(work, "", rules, known, mut out, mut inner)
     out
 }
 
 // So many new files are enough to show.
 fn enough() -> Int { 5000 }
 
-fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str]) {
+fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str], mut inner: Bool) {
     let names = work.list(under) ?? []
     let mut rules = rules
     if names.contains(".gitignore") {
@@ -1265,8 +1330,10 @@ fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut
         if rules.ignores(path, folder) { continue }
         if !folder {
             out.push(path)
-        } else if !work.exists("{path}/.git") {
-            look_in(work, "{path}/", rules, known, mut out)
+        } else if work.exists("{path}/.git") {
+            inner = true
+        } else {
+            look_in(work, "{path}/", rules, known, mut out, mut inner)
         }
     }
 }
@@ -1274,11 +1341,17 @@ fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut
 // Every file of a folder that is no repository, but for the ignored ones.
 pub fn files(work: Fs) -> List[Str] {
     let mut out: List[Str] = []
-    look_in(work.read_only(), "", ignore.none(), map(), mut out)
+    let mut inner = false
+    look_in(work.read_only(), "", ignore.none(), map(), mut out, mut inner)
     out
 }
 
 // ---------- tests ----------
+
+test "git's settings" {
+    let all = settings("[core]\n\tbare = false\n\tworkTree = ../../../a b\n# x = y\n[submodule \"the lib\"]\n path = \"libs/lib\"\n")
+    assert_eq(all, [("core", "bare", "false"), ("core", "worktree", "../../../a b"), ("submodule.the lib", "path", "libs/lib")])
+}
 
 test "which folder to ask for" {
     assert_eq(asked("/r/main/.git/worktrees/x"), "/r/main")
@@ -1312,5 +1385,5 @@ test "children come before their parents, whatever their times" {
 pub fn made_up(how: How, path: Str) -> Change { change(how, path, ("", 0), ("", 0)) }
 
 pub fn nothing() -> Status {
-    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [] }
+    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false }
 }
