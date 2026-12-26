@@ -1344,7 +1344,7 @@ fn status(a: App) -> Str {
         return if what == Proposal { "The first line is the title. ⌘S creates the pull request" } else { "⌘S when it is done" }
     }
     if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
-    let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
+    let i = if t.sections.is_empty() { 0 } else { section_of(a, t) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if let Some(c) = caret_commit(a) { return c.map(|c| "{c.author}, {day(c)}: {c.title}") ?? "This line is not committed yet" }
     if s.mark == "" {
@@ -1550,7 +1550,7 @@ fn this_file(a: App) -> Str {
     match t.of {
         Work(path, _) | PartOf(_, path) | Plain(path) | Torn(path) => path,
         Talk(..) | Pull(_) => "",
-        _ => if t.sections.is_empty() { "" } else { t.sections[t.rows.section_at(top_row(a, t))].path },
+        _ => if t.sections.is_empty() { "" } else { t.sections[section_of(a, t)].path },
     }
 }
 
@@ -1867,6 +1867,15 @@ fn caret_commit(a: App) -> Option[Option[git.Commit]] {
     let line = t.rows.line(t.sections, (t.selected?).to.0, false)?
     let id = w.of((t.sections.get(0)?).runs, line.at)?
     Some(w.commits.get(id))
+}
+
+// The file that is looked at: the caret's while that is in sight, or else the
+// one at the top.
+fn section_of(a: App, t: Tab) -> Int {
+    let f = frame(a, t)
+    let top = (t.top / f.tall).to_int()
+    let row = t.selected.map(|s| s.to.0) ?? -1
+    t.rows.section_at(if row >= top && row.to_float() * f.tall < t.top + f.height { row } else { top })
 }
 
 fn top_row(a: App, t: Tab) -> Int {
@@ -3257,7 +3266,7 @@ fn visit(mut a: App, path: Str, at: Option[(Int, Int, Int)]) {
 fn go_wanted(mut a: App, place: (Int, Int, Int)) {
     let t = a.tabs[a.at]
     if t.sections.is_empty() { return }
-    let section = t.sections.with_index().find(|s| s.1.path == t.inside).map(|s| s.0) ?? t.rows.section_at(top_row(a, t))
+    let section = t.sections.with_index().find(|s| s.1.path == t.inside).map(|s| s.0) ?? section_of(a, t)
     a.tabs[a.at].inside = ""
     let lines = t.sections[section].new.lines
     if lines.is_empty() { return }
@@ -5462,6 +5471,7 @@ test "who changed each line" {
     give(mut t, [doc.section("a", "a", "A", bytes([]), "1\n2\n".to_bytes()), doc.section("was", "was", "A", bytes([]), "0\n1\n".to_bytes())])
     let now = t.state.tabs.last() ?? panic("no tab")
     assert_eq(now.selected.flat_map(|s| now.rows.line(now.sections, s.to.0, false)).map(|l| (l.section, l.at)), Some((1, 1)))
+    assert(status(t.state).starts_with("was, file 2 of 2"))
     // another commit is checked out
     t.tell(Go(2))
     t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abd" }, files: [path] }))
