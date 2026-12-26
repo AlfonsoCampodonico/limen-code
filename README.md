@@ -9,6 +9,8 @@ Apple silicon comes first.
 
 ![The same commit in one column, in the dark](docs/one-column-dark.png)
 
+![The git graph, with a commit unfolded](docs/git-graph.png)
+
 - **Diffs** side by side or in one column, with the words that changed marked
   in their lines and code coloured for about 40 kinds of file. All of a
   commit's files are in one scroll, with unchanged lines folded away.
