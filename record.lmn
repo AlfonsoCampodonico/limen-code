@@ -10,6 +10,7 @@ use hash
 use ignore
 use path
 use time
+use turn
 use write
 
 // What it works on.
@@ -559,17 +560,17 @@ fn why_not(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> 
 // Gives what is to be said about it.
 pub fn add_tree(mut r: git.Repo, p: Place, branch: Str, path: Str) -> Result[Str, Str] {
     let w = where(p, r)?
-    let yes = |s: Option[Str]| ["true", "yes", "on", "1"].contains((s ?? "").to_lower())
     if yes(r.set("core", "sparsecheckout")) { return Err("this repository has only some of its files in worktrees, which is for git to do") }
     if r.data().exists("config.worktree") { return Err("this worktree has settings of its own, which git would copy and this app does not") }
     let mut said: List[Str] = []
     let mut from = r.at_ref("refs/heads/{branch}")
     let fresh = from == ""
+    let mut along = ""
     if fresh {
         // as git, from where a fetch has seen it
         if let Some(n) = r.refs().find(|n| n.kind == git.Named.Remote && n.name.slice((n.name.index_of("/") ?? -1) + 1, n.name.len()) == branch) {
             from = n.commit
-            said.push("{branch} starts at {n.name}, and is not set to follow it")
+            along = "refs/remotes/{n.name}"
         } else {
             from = (r.head()?).commit
         }
@@ -608,9 +609,148 @@ pub fn add_tree(mut r: git.Repo, p: Place, branch: Str, path: Str) -> Result[Str
         let _ = beside.remove(name)
         return Err(e)
     }
-    let hooks = r.set("core", "hookspath") ?? "hooks"
-    if [r.shared(), r.work].any(|fs| fs.exists("{hooks}/post-checkout")) { said.push("the hook post-checkout was not run") }
+    follow(r, w, branch, along)?
+    if has_hook(r) { said.push("the hook post-checkout was not run") }
     Ok(said.join("; "))
+}
+
+// ---------- branches ----------
+
+pub enum Move {
+    Moved,
+    // files that would lose something, and whether git knows them
+    Held(List[Str], Bool),
+    // git itself has to do it, because it "has the hook `x`"
+    ForGit(Str),
+}
+
+fn yes(s: Option[Str]) -> Bool { ["true", "yes", "on", "1"].contains((s ?? "").to_lower()) }
+
+fn has_hook(r: git.Repo) -> Bool {
+    let hooks = r.set("core", "hookspath") ?? "hooks"
+    // a path of its own can be anywhere
+    hooks.starts_with("/") || hooks.starts_with("~") || [r.shared(), r.work].any(|fs| fs.exists("{hooks}/post-checkout"))
+}
+
+fn there(some: List[Option[write.File]]) -> List[write.File] {
+    let mut out: List[write.File] = []
+    for f in some {
+        if let Some(f) = f { out.push(f) }
+    }
+    out
+}
+
+// Has a new branch follow the one of a remote that it was made from.
+fn follow(r: git.Repo, w: write.Where, name: Str, from: Str) -> Result[(), Str] {
+    if !from.starts_with("refs/remotes/") || (r.set("branch", "autosetupmerge") ?? "").to_lower() == "false" { return Ok(()) }
+    let at = from.slice(13, from.len())
+    let Some(remote) = r.remotes().filter(|x| at.starts_with("{x}/")).sort_by(|x| -x.len()).first() else { return Ok(()) }
+    write.follow(w, name, remote, "refs/heads/{at.slice(remote.len() + 1, at.len())}")
+}
+
+// Goes to a branch. With `from` it is made first: from "HEAD", a commit, or a
+// branch of a remote by its whole name.
+pub fn switch(mut r: git.Repo, p: Place, name: Str, from: Str) -> Result[Move, Str] {
+    let w = where(p, r)?
+    if let Some(what) = write.unfinished(w).find(|x| x != "bisect") { return Err("a {what} is not finished: finish or abort it first") }
+    let full = "refs/heads/{name}"
+    let was = write.head(w)?
+    if from == "" {
+        if was.branch == full { return Ok(Moved) }
+        if r.at_ref(full) == "" { return Err("there is no branch {name}") }
+        let at = write.tree_on(w, name)
+        if at != "" { return Err("{name} is open in the worktree {at}, and a branch can only be in one") }
+    } else {
+        if !write.is_branch(name) { return Err("no branch can be called `{name}`") }
+        if r.at_ref(full) != "" { return Err("there is a branch {name} already") }
+    }
+    let to = if from == "HEAD" { was.id } else {
+        let id = if from == "" { r.at_ref(full) } else if from.starts_with("refs/") { r.at_ref(from) } else { from }
+        if id == "" { return Err("there is no {from} any more") }
+        Some(r.id_of(id)?)
+    }
+    if yes(r.set("core", "sparsecheckout")) { return Ok(ForGit("it has only some of its files here")) }
+    if has_hook(r) { return Ok(ForGit("it has the hook `post-checkout`")) }
+    if to != was.id && let Some(id) = to {
+        let old = match was.id {
+            Some(now) => r.id_of((r.commit(hash.hex(now))?).tree)?,
+            None => bytes([]),
+        }
+        let new = r.id_of((r.commit(hash.hex(id))?).tree)?
+        let read = r.reader()
+        let steps = turn.steps(w, old, new, read)?
+        // what is said of files there, which can differ from what is said here
+        let mut marks = marks_of(r)
+        let own = marks_of(r)
+        for f in write.files(w, new, read)? {
+            if f.path == ".gitattributes" || f.path.ends_with("/.gitattributes") {
+                marks.read[f.path.slice(0, f.path.len() - 14)] = ((read([f.id])?).get(0) ?? bytes([])).to_str()
+            }
+        }
+        for s in steps {
+            // one that is not there must not be looked for on the disk
+            if s.path.ends_with(".gitattributes") && s.new.is_none() { marks.read[s.path.slice(0, s.path.len() - 14)] = "" }
+        }
+        if let Err(why) = marks.can_write_all(there(steps.map(|s| s.new)), read) { return Ok(ForGit(why)) }
+        let mut before = own
+        before.read[""] = r.work.read(".gitattributes") ?? ""
+        if let Err(why) = before.can_write_all(there(steps.map(|s| s.old)), read) { return Ok(ForGit(why)) }
+        let t = turn.Tree {
+            to: p.work,
+            read: read,
+            ignored: r.ignoring(),
+            link: Some(|fs: Fs, at: Str, to: Str| link_to(fs, at, to).map_error(|e| "{at}: {e.message()}")),
+            modes: r.sees_runs(),
+            here: "",
+            why_not: |_| "",
+            clean: |path, b| {
+                let mut m = own
+                m.cleaned(path, b, bytes([]))
+            },
+            smudge: |_, b| Ok(b),
+        }
+        let look = turn.look(w, t, steps)?
+        if look.changed.len() > 0 { return Ok(Held(look.changed, true)) }
+        if look.unknown.len() > 0 { return Ok(Held(look.unknown, false)) }
+        turn.turn(w, t, steps)?
+    }
+    let who = me(r, p, "")
+    if from != "" && let Some(id) = to { write.branch(w, name, id, who, "branch: Created from {from}")? }
+    let left = if was.branch == "" { hash.hex(was.id ?? bytes([])) } else { was.branch.slice(11, was.branch.len()) }
+    write.go(w, full, to, was, who, "checkout: moving from {left} to {name}")?
+    follow(r, w, name, from)?
+    Ok(Moved)
+}
+
+pub fn rename(r: git.Repo, p: Place, old: Str, new: Str) -> Result[(), Str] {
+    let w = where(p, r)?
+    let was = write.head(w)?
+    if old == new { return Ok(()) }
+    if was.id.is_none() && was.branch == "refs/heads/{old}" {
+        // it is only a name yet
+        if !write.is_branch(new) || r.at_ref("refs/heads/{new}") != "" { return Err("it cannot be called {new}") }
+        return write.go(w, "refs/heads/{new}", None, was, me(r, p, ""), "")
+    }
+    write.rename_branch(w, old, new, me(r, p, ""))
+}
+
+// Removes a branch, and gives 0; or how many commits only it has, and leaves
+// it, unless it is to go anyway. They are held against the branch it follows,
+// or else the one that is open.
+pub fn drop_branch(mut r: git.Repo, p: Place, name: Str, anyway: Bool) -> Result[Int, Str] {
+    let w = where(p, r)?
+    let id = r.at_ref("refs/heads/{name}")
+    if id == "" { return Err("there is no branch {name}") }
+    if !anyway {
+        let up = r.up(git.Head { branch: name, commit: id })
+        let only = match up {
+            Some(u) if !u.gone => u.ahead,
+            _ => r.apart(id, (r.head()?).commit).0,
+        }
+        if only > 0 { return Ok(only) }
+    }
+    write.drop_branch(w, name, r.id_of(id)?)?
+    Ok(0)
 }
 
 // Whoever it is known to be, for what only a log says.

@@ -90,6 +90,13 @@ fn main(root: Root) -> Result[(), Str] {
             let (left, right) = r.apart(args[1], args[2])
             out.print("{left}\t{right}")
         },
+        "switch" => match record.switch(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.get(2) ?? "")? {
+            Moved => out.print("moved"),
+            Held(files, known) => out.print("held {known} {files.join(" ")}"),
+            ForGit(why) => out.print("for git: {why}"),
+        },
+        "rename" => record.rename(r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2])?,
+        "drop-branch" => out.print("only {record.drop_branch(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.contains("--anyway"))?}"),
         "keep" => record.keep(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2] == "ours")?,
         "add-tree" => out.print(record.add_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2])?),
         "drop-tree" => out.print("lost {record.drop_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.contains("--anyway"))?}"),

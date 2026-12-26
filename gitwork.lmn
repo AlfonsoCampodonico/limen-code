@@ -49,6 +49,11 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
             if to.starts_with("-") { return Err("`{to}` is no remote") }
             done(run(exec, at, if to == "" { ["push"] } else { ["push", "--set-upstream", to, "HEAD"] })?)
         },
+        "switch" => {
+            let (to, from) = (text(ask, "to"), text(ask, "from"))
+            if to == "" || to.starts_with("-") || from.starts_with("-") { return Err("`{to}` is no branch") }
+            done(run(exec, at, if from == "" { ["switch", "--quiet", to] } else { ["switch", "--quiet", "--create", to, from] })?)
+        },
         "continue" | "abort" => {
             let of = text(ask, "of")
             if !["merge", "rebase", "cherry-pick", "revert"].contains(of) { return Err("`{of}` is not known here") }

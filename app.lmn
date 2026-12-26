@@ -28,6 +28,8 @@ pub struct App {
     message: Str,
     up: Option[git.Up],
     remotes: List[Str],
+    // what there is to switch to, as it was when it was last asked for
+    branches: List[git.Ref],
     // what git itself does now
     doing: Str,
     // its worktrees and submodules
@@ -177,6 +179,12 @@ enum What {
     Who(Commit),
     // the branch of a new worktree
     Branch,
+    // a branch to go to, or to delete
+    Which(Bool),
+    // the name of a new branch, and what it is made from
+    Fresh(Str),
+    // another name for the branch
+    Called,
     // what to say to an agent
     Answer(agents.Kind, Str),
 }
@@ -304,6 +312,13 @@ pub enum Ask {
     Sync(Str, Str),
     // a branch, and where its files go
     AddTree(Str, Str),
+    // every branch, to pick one
+    Branches,
+    // to a branch, made from what comes second if that is not ""
+    Switch(Str, Str),
+    Rename(Str, Str),
+    // deletes a branch, also when only it has some commits
+    Lose(Str, Bool),
     // one that is there, also with changes that would be lost
     DropTree(Str, Bool),
     // an agent's folder, for the user to let the app into
@@ -384,6 +399,9 @@ pub enum Msg {
     ToPush,
     ToSync,
     NewTree(Str, Str),
+    GoTo(Str, Str),
+    NameIt(Str),
+    LoseIt(Str, Bool),
     DropIt(Str, Bool),
     // one after the other
     All(List[Msg]),
@@ -445,6 +463,12 @@ pub enum Msg {
     Halted(Str, Str),
     // what git said when it did not make it
     Refused(Commit, Str),
+    Branched(List[git.Ref]),
+    // files that a switch would lose something in, and whether git knows them
+    InTheWay(Str, List[Str], Bool),
+    // commits that only a branch has, and that it is gone
+    Unmerged(Str, Int),
+    Lost(Str),
     // how much would be lost with a worktree
     Dirty(Str, Int),
     Trouble(Str),
@@ -459,6 +483,7 @@ pub fn first() -> App {
         message: "",
         up: None,
         remotes: [],
+        branches: [],
         doing: "",
         near: [],
         entering: None,
@@ -1016,6 +1041,7 @@ fn commit_menu(a: App, id: Str) -> List[ui.Entry[Msg]] {
     let Some(c) = commit_of(a, id) else { return [] }
     [
         ui.Item("Open Changes", "", Reveal(Made(c.id))),
+        ui.Item("New Branch from Here…", "", Field(Fresh(c.id))),
         ui.Line,
         ui.Item("Copy Commit ID", "", Put(c.id)),
         ui.Item("Copy Commit Message", "", Put(c.message)),
@@ -1268,6 +1294,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Abort{over}…", "", a.helped && a.busy != "", Question("Abort the {a.busy}? What you settled in it is lost", [("Cancel", All([])), ("Abort the {a.busy}", Do("abort", a.busy))])),
             line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
+            c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
+            c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
+            c("Rename Branch…", "", a.head.branch != "", Field(Called)),
+            c("Delete Branch…", "", a.is_repo && a.head.commit != "", Field(Which(true))),
+            line,
             c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
             c("New Worktree…", "", a.head.commit != "", Field(Branch)),
         ]),
@@ -2025,6 +2056,17 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             } else { [] }
             [if line == "" { said("Type what to say to {agents.called(kind)} in {base(x.at)}") } else { one("Send to {agents.called(kind)} in {base(x.at)}", Say(kind, id, line)) }] + how
         },
+        Which(gone) => branch_picks(a, line, gone),
+        Fresh(from) => {
+            if line == "" { return [said("Type a name for the new branch, from {if from == "HEAD" { branch_name(a) } else { short_ref(from) }}")] }
+            if !is_branch(line) { return [said("No branch can be called so")] }
+            [one("Create {line} and switch to it", GoTo(line, from))]
+        },
+        Called => {
+            if line == a.head.branch || line == "" { return [said("Type another name for {a.head.branch}")] }
+            if !is_branch(line) { return [said("No branch can be called so")] }
+            [one("Rename {a.head.branch} to {line}", NameIt(line))]
+        },
         Branch => {
             let path = tree_path(a, line)
             if line == "" { return [said("Type the branch for the new worktree, there already or new")] }
@@ -2032,6 +2074,43 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             [Choice { text: short(path, 40), marked: [], note: "new worktree", does: Some(NewTree(line, path)) }]
         },
     }
+}
+
+// What a branch can be made from, for a person to read.
+fn short_ref(from: Str) -> Str {
+    if from.starts_with("refs/remotes/") { from.slice(13, from.len()) } else { from.slice(0, 7) }
+}
+
+// The branches to go to, or to delete, that have what was typed in their names.
+fn branch_picks(a: App, line: Str, gone: Bool) -> List[Choice] {
+    let q = line.to_lower()
+    let mine = a.branches.filter(|n| n.kind == git.Named.Local)
+    let one = |text: Str, note: Str, does: Option[Msg]| Choice { text: text, marked: [], note: note, does: does }
+    let mut out: List[Choice] = []
+    for n in mine {
+        if !has(n.name, q) { continue }
+        let tree = a.near.find(|t| t.how == git.Relation.Linked && !t.here && t.branch == n.name)
+        out.push(if n.name == a.head.branch { one(n.name, "open", None) } else if let Some(t) = tree {
+            one(n.name, "in the worktree {base(t.path)}", if gone { None } else { Some(GoIn(t.path)) })
+        } else {
+            one(n.name, "", Some(if gone { LoseIt(n.name, false) } else { GoTo(n.name, "") }))
+        })
+    }
+    if gone {
+        return if out.is_empty() { [one("No such branch", "", None)] } else { out }
+    }
+    let names = map(mine.map(|n| (n.name, true)))
+    for n in a.branches {
+        if n.kind != git.Named.Remote || !has(n.name, q) { continue }
+        let Some(remote) = a.remotes.filter(|r| n.name.starts_with("{r}/")).sort_by(|r| -r.len()).first() else { continue }
+        let name = n.name.slice(remote.len() + 1, n.name.len())
+        if !names.contains(name) { out.push(one(n.name, "new branch {name}", Some(GoTo(name, "refs/remotes/{n.name}")))) }
+    }
+    // the open one is no way to go
+    out = out.filter(|c| c.does.is_some()) + out.filter(|c| c.does.is_none())
+    let make = if line == "" { [one("New Branch…", "", Some(Field(Fresh("HEAD"))))] } else if is_branch(line) && !names.contains(line) { [one("Create {line}", "from {branch_name(a)}", Some(GoTo(line, "HEAD")))] } else { [] }
+    // one that was typed is more likely to be there than to be made
+    if line == "" { make + out } else { out + make }
 }
 
 fn ask_for(mut a: App, what: What, text: Str) {
@@ -3137,7 +3216,9 @@ fn hear(mut a: App, what: ui.Input) {
         }
     }
     if let ui.Down(x, y, _, _) = what && y >= a.area.1 {
-        if x < 12.0 + branch_name(a).len().to_float() * 6.6 { return act_on(mut a, Show(Source)) }
+        if x < 12.0 + branch_name(a).len().to_float() * 6.6 {
+            return act_on(mut a, if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) })
+        }
         if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
             act_on(mut a, p.3)
         } else if a.helped && a.doing == "" && a.up.map(|u| !u.gone) == Some(true) && x < (branch_words(a).chars().len() + 3).to_float() * 6.6 {
@@ -3438,7 +3519,8 @@ fn act_on(mut a: App, m: Msg) {
         },
         Field(what) => {
             a.trouble = ""
-            ask_for(mut a, what, "")
+            if let Which(_) = what { a.asks.push(Branches) }
+            ask_for(mut a, what, if what == Called { a.head.branch } else { "" })
         },
         Write(amend) => {
             let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { a.message }
@@ -3501,6 +3583,7 @@ fn act_on(mut a: App, m: Msg) {
             a.said = match what {
                 "fetch" => "Fetched{a.up.map(|u| if u.behind > 0 { ": {many(u.behind, "commit")} to pull" } else { ": nothing to pull" }) ?? ""}",
                 "pull" => "Pulled from {to}",
+                "switch" => "Switched to {branch_name(a)}",
                 "push" => "Pushed {a.head.branch} to {to}",
                 "continue" => "Done",
                 _ => "Aborted",
@@ -3523,6 +3606,23 @@ fn act_on(mut a: App, m: Msg) {
             a.said = "Committing…"
             a.asks.push(Make(c))
         },
+        GoTo(name, from) => if from != "HEAD" && a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", GoTo(name, from)) } else {
+            a.said = "Switching to {name}…"
+            a.asks.push(Switch(name, from))
+        },
+        NameIt(name) => a.asks.push(Rename(a.head.branch, name)),
+        LoseIt(name, anyway) => a.asks.push(Lose(name, anyway)),
+        Branched(refs) => {
+            a.branches = refs
+            if let Some(o) = a.over && let Which(_) = o.what && o.title == "" { a.over = Some({ o with list: answers(a, o.what, o.text) }) }
+        },
+        InTheWay(name, files, known) => {
+            a.said = ""
+            let title = if known { "Not switched to {name}: changes would be lost. Commit or discard them first" } else { "Not switched to {name}: it would write over files that are not in git" }
+            a.over = Some(question(title, [("Close", All([]))] + files.take(12).map(|f| (f, Visit(f, -1, 0, 0)))))
+        },
+        Unmerged(name, only) => { a.over = Some(question("{name} has {many(only, "commit")} that would be lost with it", [("Keep it", All([])), ("Delete it anyway", LoseIt(name, true))])) },
+        Lost(name) => { a.said = "Deleted the branch {name}" },
         NewTree(branch, path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", NewTree(branch, path)) } else { enter(mut a, AddTree(branch, path)) },
         DropIt(path, all) => a.asks.push(DropTree(path, all)),
         Committed(id, title) => {
@@ -4309,6 +4409,37 @@ test "what git does with other computers" {
     hears(mut t, ui.Pressed("Down", no_keys()))
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Sync("pull", "merge")))
+}
+
+test "branches" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    t.tell(Found({ git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files, remotes: ["origin"] }))
+    assert(t.menu("Switch Branch…"))
+    assert_eq(t.state.asks.last(), Some(Branches))
+    let one = |name: Str, kind: git.Named| git.Ref { name: name, kind: kind, commit: "abc" }
+    t.tell(Branched([one("main", Local), one("origin/fix/a", Remote), one("origin/main", Remote), one("topic", Local), one("v1", git.Named.Label)]))
+    let list = |s: App| s.over.map(|o| o.list.map(|c| c.text)) ?? []
+    assert_eq(list(t.state), ["New Branch…", "topic", "origin/fix/a", "main"])
+    hears(mut t, ui.Edited("fix", 3, 3))
+    assert_eq(list(t.state), ["origin/fix/a", "Create fix"])
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Switch("fix/a", "refs/remotes/origin/fix/a")))
+    t.tell(InTheWay("fix/a", ["src/a.go"], true))
+    assert_eq(list(t.state), ["Close", "src/a.go"])
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert(t.menu("Delete Branch…"))
+    assert_eq(list(t.state), ["main", "topic"])
+    t.tell(LoseIt("topic", false))
+    t.tell(Unmerged("topic", 2))
+    assert_eq(list(t.state), ["Keep it", "Delete it anyway"])
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Lose("topic", true)))
+    assert(t.menu("Rename Branch…"))
+    hears(mut t, ui.Edited("main2", 5, 5))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Ask.Rename("main", "main2")))
 }
 
 test "nothing is thrown away without a yes" {

@@ -1133,11 +1133,12 @@ fn tree_cache(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[S
 }
 
 // What is staged, what changed since, and what is new.
-fn remotes(self: Repo) -> List[Str] {
+pub fn remotes(self: Repo) -> List[Str] {
     settings(self.common.read("config") ?? "").filter(|s| s.0.starts_with("remote.") && s.1 == "url").map(|s| s.0.slice(7, s.0.len())).distinct()
 }
 
-fn up(mut self: Repo, head: Head) -> Option[Up] {
+// Where a branch is beside the one it follows.
+pub fn up(mut self: Repo, head: Head) -> Option[Up] {
     if head.branch == "" { return None }
     let remote = self.set("branch.{head.branch}", "remote")?
     let there = self.set("branch.{head.branch}", "merge")?
@@ -1566,6 +1567,29 @@ fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool], mut inner: Bo
 pub fn enough() -> Int { 5000 }
 
 // `known` are the files git knows, true for a repository of its own.
+// Whether a path is one to leave alone, for one after the other: a folder's
+// ends in a slash.
+pub fn ignoring(self: Repo) -> fn(Str) -> Bool {
+    let work = self.work
+    let wide = ignore.none().with_file("", self.own_says.map(|o| o.ignore) ?? "").with_file("", self.common.read("info/exclude") ?? "")
+    |path: Str| {
+        let is_folder = path.ends_with("/")
+        let parts = if is_folder { path.slice(0, path.len() - 1) } else { path }.split("/")
+        let mut rules = wide
+        let mut out = false
+        for n in 0..<parts.len() {
+            let under = parts.take(n).map(|x| "{x}/").join("")
+            if let Ok(text) = work.read("{under}.gitignore") { rules = rules.with_file(under, text) }
+            // what is in an ignored folder is ignored
+            if rules.ignores("{under}{parts[n]}", n + 1 < parts.len() || is_folder) {
+                out = true
+                break
+            }
+        }
+        out
+    }
+}
+
 fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str], mut inner: Bool) {
     let names = work.list(under) ?? []
     let mut rules = rules

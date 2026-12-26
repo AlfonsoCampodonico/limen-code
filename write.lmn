@@ -34,13 +34,19 @@ pub fn link_mode() -> Int { 40960 }
 
 pub fn module_mode() -> Int { 57344 }
 
-fn name_of(w: Where, data: Bytes) -> Bytes {
+pub fn name_of(w: Where, data: Bytes) -> Bytes {
     if w.wide == 32 { hash.sha256(data) } else { hash.sha1(data) }
 }
 
-fn told[T](r: Result[T, IoError], path: Str) -> Result[T, Str] { r.map_error(|e| "{path}: {e.message()}") }
+pub fn told[T](r: Result[T, IoError], path: Str) -> Result[T, Str] { r.map_error(|e| "{path}: {e.message()}") }
 
 // ---------- objects ----------
+
+// The name of a file with this in it.
+// The tree of a commit without files.
+pub fn empty_tree(w: Where) -> Bytes { named(w, "tree", bytes([])).0 }
+
+pub fn blob_name(w: Where, data: Bytes) -> Bytes { named(w, "blob", data).0 }
 
 // Keeps a `blob`, `tree` or `commit`, and gives its name.
 pub fn object(w: Where, kind: Str, data: Bytes) -> Result[Bytes, Str] {
@@ -62,10 +68,13 @@ fn keep(w: Where, id: Bytes, whole: Bytes) -> Result[(), Str] {
     let folder = "objects/{text.slice(0, 2)}"
     let path = "{folder}/{text.slice(2, text.len())}"
     if w.shared.exists(path) || (w.has)(id) { return Ok(()) }
-    if !w.shared.is_dir(folder) && let Err(e) = w.shared.make_dir(folder) && !w.shared.is_dir(folder) { return Err("{folder}: {e.message()}") }
     // git clears away what is left behind under such a name
     let beside = "{folder}/tmp_obj_{text.slice(2, 12)}{w.tag}"
-    put_file(w.shared, beside, path, compress.zlib(whole, 1).to_str())
+    let small = compress.zlib(whole, 1).to_str()
+    // the folder is mostly there
+    if put_file(w.shared, beside, path, small).is_ok() { return Ok(()) }
+    if !w.shared.is_dir(folder) && let Err(e) = w.shared.make_dir(folder) && !w.shared.is_dir(folder) { return Err("{folder}: {e.message()}") }
+    put_file(w.shared, beside, path, small)
 }
 
 // Writes a file under one name and moves it to another.
@@ -159,6 +168,74 @@ pub fn open(w: Where) -> Result[Stage, Str] {
 // Whether nothing is in it.
 pub fn is_empty(self: Stage) -> Bool { self.files.is_empty() }
 
+// What the index says of a file: one, or up to three sides of a conflict.
+pub struct Kept {
+    pub path: Str,
+    pub mode: Int,
+    pub id: Bytes,
+    // 0, or 1 for what both sides began with, 2 for ours and 3 for theirs
+    pub side: Int,
+    // how it was on the disk; a size of 0 means that is not known
+    pub size: Int,
+    pub modified_ms: Int,
+}
+
+fn kept(self: Entry, w: Where) -> Kept {
+    Kept {
+        path: self.path,
+        mode: self.mode_of(),
+        id: self.id_of(w),
+        side: self.stage_of(w),
+        size: self.head.u32_be(36).to_int(),
+        modified_ms: self.head.u32_be(8).to_int() * 1000 + self.head.u32_be(12).to_int() / 1000000,
+    }
+}
+
+pub fn at(self: Stage, path: Str) -> List[Kept] {
+    let mut out: List[Kept] = []
+    let mut i = self.first(path)
+    while i < self.files.len() && self.files[i].path == path {
+        out.push(self.files[i].kept(self.w))
+        i = i + 1
+    }
+    out
+}
+
+// All of a folder, "" for everything or a path that ends in a slash.
+pub fn below(self: Stage, under: Str) -> List[Kept] {
+    let mut out: List[Kept] = []
+    let mut i = self.first(under)
+    while i < self.files.len() && self.files[i].path.starts_with(under) {
+        out.push(self.files[i].kept(self.w))
+        i = i + 1
+    }
+    out
+}
+
+// The index as it is, not to be saved.
+pub fn peek(w: Where) -> Result[Stage, Str] { read_index(w) }
+
+// Whether there are files in conflict.
+pub fn torn(self: Stage) -> Bool { self.files.any(|e| e.stage_of(self.w) != 0) }
+
+// Has the sides of conflicts at these paths, in place of what is there.
+pub fn tear(mut self: Stage, sides: List[Kept]) {
+    let mut out: Map[Int, Bool] = map()
+    for s in sides { self.leave(s.path, mut out) }
+    let mut files: List[Entry] = []
+    for (i, f) in self.files.with_index() {
+        if !out.contains(i) { files.push(f) }
+    }
+    for s in sides {
+        let mut e = entry(self.w, Put { path: s.path, mode: s.mode, id: s.id, seen: unseen() })
+        let at = 40 + self.w.wide
+        e.head[at] = e.head[at] | s.side << 4
+        files.push(e)
+    }
+    let w = self.w
+    self.files = files.sort_by(|f| (f.path, f.stage_of(w)))
+}
+
 pub fn abandon(self: Stage) { unlock(self.w.git, "index") }
 
 pub fn save(self: Stage) -> Result[(), Str] {
@@ -166,6 +243,140 @@ pub fn save(self: Stage) -> Result[(), Str] {
     let done = put_file(git, "index.lock/new", "index", self.text().to_str())
     unlock(git, "index")
     done
+}
+
+// Has these in the index and not those, as `change` and `save` do: the way to
+// go for a few files, which leaves the rest of a large index as it is.
+pub fn put(w: Where, puts: List[Put], drops: List[Str]) -> Result[(), Str] {
+    if drops.is_empty() && puts.len() <= 64 {
+        lock(w.git, "index")?
+        let text = swapped(w, puts)
+        if let Some(b) = text {
+            let done = put_file(w.git, "index.lock/new", "index", b.to_str())
+            unlock(w.git, "index")
+            return done
+        }
+        unlock(w.git, "index")
+    }
+    let mut s = open(w)?
+    if let Err(e) = s.change(puts, drops) {
+        s.abandon()
+        return Err(e)
+    }
+    s.save()
+}
+
+// The index with some files put in it, `None` when that takes more than to
+// have their entries where they belong.
+fn swapped(w: Where, puts: List[Put]) -> Option[Bytes] {
+    let Ok(info) = w.git.info("index") else { return None }
+    let Ok(text) = w.git.read("index") else { return None }
+    let mut b = text.to_bytes()
+    let wide = w.wide
+    let end = b.len() - wide
+    if end < 12 || b.u32_be(0).to_int() != 0x44495243 { return None }
+    let sum = b.slice(end, b.len())
+    if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return None }
+    let version = b.u32_be(4).to_int()
+    if version != 2 && version != 3 { return None }
+    let written = info.modified_ms.value()
+    // where each entry starts
+    let mut at: List[Int] = []
+    let mut i = 12
+    for _ in 0..<b.u32_be(8).to_int() {
+        if i + 44 + wide > end { return None }
+        let flags = b.u16_be(i + 40 + wide).to_int()
+        if flags & 0x3000 != 0 || b.u32_be(i + 24).to_int() == 16384 { return None }
+        // see `read_index`
+        if b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000 >= written { b.put_u32_be(i + 36, 0.to_uint32()) }
+        at.push(i)
+        let from = i + 42 + wide + (flags >> 14 & 1) * 2
+        let to = if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(b, from) }
+        i = i + (to - i + 8) / 8 * 8
+    }
+    let after = i
+    if after > end { return None }
+    let path_of = |i: Int| {
+        let from = i + 42 + wide + (b.u16_be(i + 40 + wide).to_int() >> 14 & 1) * 2
+        b.slice(from, zero(b, from)).to_str()
+    }
+    let first = |path: Str| at.partition_point(|i| path_of(i) < path)
+    let mut out = b.slice(0, 12)
+    let mut done = 12
+    let mut more = 0
+    let mut stale: Map[Str, Bool] = map([("", true)])
+    let mut last = ""
+    for p in puts.sort_by(|p| p.path) {
+        if !is_path(p.path) || p.id.len() != wide || p.path == last || last != "" && p.path.starts_with("{last}/") { return None }
+        last = p.path
+        for (k, _) in ends(p.path) {
+            let up = p.path.slice(0, k)
+            let j = first(up)
+            if j < at.len() && path_of(at[j]) == up { return None }
+            stale["{up}/"] = true
+        }
+        let k = first(p.path)
+        let here = if k < at.len() { at[k] } else { after }
+        let next = if k + 1 < at.len() { at[k + 1] } else { after }
+        let there = k < at.len() && path_of(here) == p.path
+        if !there {
+            let under = "{p.path}/"
+            let j = first(under)
+            if j < at.len() && path_of(at[j]).starts_with(under) { return None }
+            more = more + 1
+        }
+        out.push_all(b.slice(done, here))
+        let from = out.len()
+        let e = entry(w, p)
+        out.push_all(e.head)
+        out.push_all(p.path.to_bytes())
+        out.push_all(bytes_of(0, 8 - (out.len() - from) % 8))
+        done = if there { next } else { here }
+    }
+    out.push_all(b.slice(done, after))
+    out.put_u32_be(8, (at.len() + more).to_uint32())
+    i = after
+    while i + 8 <= end {
+        let name = b.slice(i, i + 4).to_str()
+        let size = b.u32_be(i + 4).to_int()
+        if i + 8 + size > end || name >= "a" { return None }
+        if name == "TREE" {
+            let mut trees = bytes([])
+            let _ = without(b, i + 8, i + 8 + size, wide, "", stale, mut trees)
+            out.push_all("TREE".to_bytes())
+            push_u32(mut out, trees.len())
+            out.push_all(trees)
+        }
+        if name == "REUC" { out.push_all(b.slice(i, i + 8 + size)) }
+        i = i + 8 + size
+    }
+    out.push_all(name_of(w, out))
+    Some(out)
+}
+
+// What is known of trees, but not of the folders in `stale`.
+fn without(b: Bytes, at: Int, end: Int, wide: Int, under: Str, stale: Map[Str, Bool], mut out: Bytes) -> Int {
+    let to = zero(b, at)
+    let mut i = to + 1
+    while i < end && b[i] != 10 { i = i + 1 }
+    if i >= end { return end }
+    let counts = b.slice(to + 1, i).to_str().split(" ")
+    let inner = (counts.get(1) ?? "").parse_int() ?? 0
+    let known = !(counts.get(0) ?? "-1").starts_with("-")
+    let next = i + 1 + if known { wide } else { 0 }
+    let here = if to == at { under } else { "{under}{b.slice(at, to).to_str()}/" }
+    if stale.contains(here) {
+        out.push_all(b.slice(at, to + 1))
+        out.push_all("-1 {inner}\n".to_bytes())
+    } else {
+        out.push_all(b.slice(at, next))
+    }
+    i = next
+    for _ in 0..<inner {
+        if i >= end { break }
+        i = without(b, i, end, wide, here, stale, mut out)
+    }
+    i
 }
 
 fn read_index(w: Where) -> Result[Stage, Str] {
@@ -236,7 +447,7 @@ fn read_index(w: Where) -> Result[Stage, Str] {
     Ok(s)
 }
 
-fn zero(b: Bytes, at: Int) -> Int {
+pub fn zero(b: Bytes, at: Int) -> Int {
     let mut i = at
     while i < b.len() && b[i] != 0 { i = i + 1 }
     i
@@ -321,7 +532,7 @@ pub fn change(mut self: Stage, puts: List[Put], drops: List[Str]) -> Result[(), 
 }
 
 // Where each folder of a path ends, without its slash, and what it is.
-fn ends(path: Str) -> List[(Int, Str)] {
+pub fn ends(path: Str) -> List[(Int, Str)] {
     let mut out: List[(Int, Str)] = []
     let mut at = 0
     for p in path.split("/") {
@@ -655,6 +866,169 @@ pub fn branch(w: Where, name: Str, at: Bytes, who: Person, note: Str) -> Result[
     move_ref(w, w.shared, full, None, at, who, note)
 }
 
+// Has HEAD be on a branch, `refs/heads/main`, or with "" on none but at a
+// commit. `now` is what it is at then, `None` for a branch without commits.
+pub fn go(w: Where, to: Str, now: Option[Bytes], was: Head, who: Person, note: Str) -> Result[(), Str] {
+    let text = if to != "" { "ref: {to}\n" } else if let Some(id) = now { "{hex.encode(id)}\n" } else { return Err("HEAD has to be at something") }
+    lock(w.git, "HEAD")?
+    let done = put_file(w.git, "HEAD.lock/new", "HEAD", text)
+    unlock(w.git, "HEAD")
+    done?
+    if let Some(id) = now { add_log(w, w.git, "HEAD", was.id, id, who, note)? }
+    Ok(())
+}
+
+// Moves a branch from where it was to another commit.
+pub fn move_branch(w: Where, name: Str, was: Option[Bytes], to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    move_ref(w, w.shared, "refs/heads/{name}", was, to, who, note)
+}
+
+// Moves HEAD to another commit, and the branch it is on with it.
+pub fn advance(w: Where, was: Head, to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if (head(w)?).branch != was.branch { return Err("HEAD was moved by someone else meanwhile") }
+    if was.branch == "" { return move_ref(w, w.git, "HEAD", was.id, to, who, note) }
+    move_ref(w, w.shared, was.branch, was.id, to, who, note)?
+    add_log(w, w.git, "HEAD", was.id, to, who, note)
+}
+
+// Removes a branch that is at `was`, its history and its settings. Whether
+// its commits are anywhere else is for the caller to look at.
+pub fn drop_branch(w: Where, name: Str, was: Bytes) -> Result[(), Str] {
+    let at = tree_on(w, name)
+    if at != "" { return Err("{name} is what the worktree {at} is on") }
+    drop_ref(w, "refs/heads/{name}", was)?
+    let _ = w.shared.remove("logs/refs/heads/{name}")
+    tidy_folders(w.shared, "logs/refs/heads/{name}", "logs/refs/heads")
+    edit_config(w, |text| section(text, "branch", name, None))
+}
+
+fn drop_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
+    make_folders(w.shared, full)?
+    lock(w.shared, full)?
+    let done = drop_locked(w, full, was)
+    unlock(w.shared, full)
+    done?
+    tidy_folders(w.shared, full, "refs/heads")
+    Ok(())
+}
+
+fn drop_locked(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
+    if value(w, full)? != Some(was) { return Err("{full} was moved by someone else meanwhile, and is left as it is") }
+    // first where all of them are together: from there it would come back
+    if "\n{w.shared.read("packed-refs") ?? ""}".contains(" {full}\n") {
+        lock(w.shared, "packed-refs")?
+        let mut out = ""
+        let mut skip = false
+        for l in split_inclusive_lines(w.shared.read("packed-refs") ?? "") {
+            // what a tag leads to is on the line after it
+            if skip && l.starts_with("^") { continue }
+            skip = l.trim().ends_with(" {full}")
+            if !skip { out = out + l }
+        }
+        let done = put_file(w.shared, "packed-refs.lock/new", "packed-refs", out)
+        unlock(w.shared, "packed-refs")
+        done?
+    }
+    if w.shared.exists(full) && !w.shared.is_dir(full) { told(w.shared.remove(full), full) } else { Ok(()) }
+}
+
+fn split_inclusive_lines(text: Str) -> List[Str] {
+    let mut parts = text.split("\n")
+    let last = parts.pop() ?? ""
+    let mut out = parts.map(|l| "{l}\n")
+    if last != "" { out.push(last) }
+    out
+}
+
+// Removes the folders a path was in that are empty now, up to one that stays.
+pub fn tidy_folders(fs: Fs, path: Str, stay: Str) {
+    let mut at = path
+    while let Some(k) = at.last_index_of("/") {
+        at = at.slice(0, k)
+        if at.len() <= stay.len() || !(fs.list(at).map(|l| l.is_empty()) ?? false) || fs.remove(at).is_err() { break }
+    }
+}
+
+// Gives a branch another name, with its history and its settings, and has the
+// worktrees on it follow.
+pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), Str] {
+    let (from, to) = ("refs/heads/{old}", "refs/heads/{new}")
+    let Some(id) = value(w, from)? else { return Err("there is no branch {old}") }
+    if !is_branch(new) { return Err("`{new}` cannot be the name of a branch") }
+    if (value(w, to)?).is_some() { return Err("there is a branch {new} already") }
+    let past = w.shared.read("logs/{from}")
+    let note = "Branch: renamed {from} to {to}"
+    // one can be a folder where the other is
+    drop_ref(w, from, id)?
+    let _ = w.shared.remove("logs/{from}")
+    tidy_folders(w.shared, "logs/{from}", "logs/refs/heads")
+    if let Err(e) = branch(w, new, id, who, note) {
+        // as it was
+        let _ = move_ref({ w with log: false }, w.shared, from, None, id, who, note)
+        if let Ok(text) = past {
+            let _ = w.shared.write("logs/{from}", text)
+        }
+        return Err(e)
+    }
+    if let Ok(text) = past {
+        told(w.shared.write("logs/{to}", text), "logs/{to}")?
+        add_log(w, w.shared, to, Some(id), id, who, note)?
+    }
+    let mut all = [w.shared]
+    for name in w.shared.list("worktrees") ?? [] { all.push(w.shared.under("worktrees/{name}")) }
+    for git in all {
+        if (git.read("HEAD") ?? "").trim() == "ref: {from}" {
+            let there = { w with git: git }
+            // as git tells it: gone from the one, and back at the other
+            add_log(there, git, "HEAD", Some(id), bytes_of(0, w.wide), who, note)?
+            go(there, to, Some(id), Head { branch: from, id: None }, who, note)?
+        }
+    }
+    edit_config(w, |text| section(text, "branch", old, Some(new)))
+}
+
+// Has a branch follow one of a remote: what git pulls into it.
+pub fn follow(w: Where, name: Str, remote: Str, theirs: Str) -> Result[(), Str] {
+    edit_config(w, |text| {
+        let rest = section(text, "branch", name, None)
+        "{rest}{if rest == "" || rest.ends_with("\n") { "" } else { "\n" }}[branch \"{escaped(name)}\"]\n\tremote = {remote}\n\tmerge = {theirs}\n"
+    })
+}
+
+fn escaped(name: Str) -> Str { name.replace("\\", "\\\\").replace("\"", "\\\"") }
+
+fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
+    let text = w.shared.read("config") ?? ""
+    if change(text) == text { return Ok(()) }
+    lock(w.shared, "config")?
+    let done = match w.shared.read("config") {
+        // in its place, for it to stay readable to no more people than it was
+        Ok(text) => told(w.shared.write("config", change(text)), "config"),
+        Err(e) => Err("config: {e.message()}"),
+    }
+    unlock(w.shared, "config")
+    done
+}
+
+// The settings with a part `[kind "name"]` called something else, or gone.
+fn section(text: Str, kind: Str, name: Str, new: Option[Str]) -> Str {
+    let head = "[{kind} \"{escaped(name)}\"]"
+    let mut out = ""
+    let mut inside = false
+    for l in split_inclusive_lines(text) {
+        let t = l.trim()
+        if t.starts_with("[") {
+            inside = t.starts_with(head)
+            if inside && let Some(to) = new {
+                out = out + l.replace(head, "[{kind} \"{escaped(to)}\"]")
+                continue
+            }
+        }
+        if !inside || new.is_some() { out = out + l }
+    }
+    out
+}
+
 // As `git check-ref-format --branch`.
 pub fn is_branch(name: Str) -> Bool {
     if name == "" || name == "@" || name == "HEAD" || name.starts_with("-") || name.ends_with(".") || name.contains("..") || name.contains("@\{") { return false }
@@ -668,6 +1042,8 @@ fn move_ref(w: Where, fs: Fs, name: Str, was: Option[Bytes], to: Bytes, who: Per
     let done = move_locked(w, fs, name, was, to)
     unlock(fs, name)
     done?
+    // git tells nothing of a branch that stays where it is
+    if was == Some(to) { return Ok(()) }
     add_log(w, fs, name, was, to, who, note)
 }
 
@@ -690,7 +1066,7 @@ fn clear(fs: Fs, path: Str) -> Bool {
 }
 
 // Makes the folders that a file needs.
-fn make_folders(fs: Fs, path: Str) -> Result[(), Str] {
+pub fn make_folders(fs: Fs, path: Str) -> Result[(), Str] {
     for (k, _) in ends(path) {
         let at = path.slice(0, k)
         if !fs.is_dir(at) && let Err(e) = fs.make_dir(at) && !fs.is_dir(at) {
@@ -721,6 +1097,26 @@ pub struct File {
     pub id: Bytes,
 }
 
+// What a tree says is in a folder, folders too, with mode 16384.
+pub fn entries(w: Where, under: Str, b: Bytes) -> Result[List[File], Str] {
+    let mut out: List[File] = []
+    let mut i = 0
+    while i < b.len() {
+        let mut mode = 0
+        while i < b.len() && b[i] != 32 {
+            mode = mode << 3 | b[i] & 7
+            i = i + 1
+        }
+        let end = zero(b, i)
+        if end + 1 + w.wide > b.len() { return Err("the tree of {if under == "" { "this commit" } else { under }} is damaged") }
+        let path = "{under}{b.slice(i + 1, end).to_str()}"
+        if !is_path(path) { return Err("this commit has a file called {path}, which must not be made") }
+        out.push(File { path: path, mode: if mode >> 12 == 8 { file_mode(mode & 64 != 0) } else { mode }, id: b.slice(end + 1, end + 1 + w.wide) })
+        i = end + 1 + w.wide
+    }
+    Ok(out)
+}
+
 // All the files of a tree, in the order of paths. `read` gives what is in
 // some objects, in the order they are asked for.
 pub fn files(w: Where, tree: Bytes, read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[File], Str] {
@@ -730,23 +1126,8 @@ pub fn files(w: Where, tree: Bytes, read: fn(List[Bytes]) -> Result[List[Bytes],
         let data = read(folders.map(|f| f.1))?
         let mut next: List[(Str, Bytes)] = []
         for (k, (under, _)) in folders.with_index() {
-            let b = data[k]
-            let mut i = 0
-            while i < b.len() {
-                let mut mode = 0
-                while i < b.len() && b[i] != 32 {
-                    mode = mode << 3 | b[i] & 7
-                    i = i + 1
-                }
-                let end = zero(b, i)
-                if end + 1 + w.wide > b.len() { return Err("the tree of {if under == "" { "this commit" } else { under }} is damaged") }
-                let path = "{under}{b.slice(i + 1, end).to_str()}"
-                let id = b.slice(end + 1, end + 1 + w.wide)
-                i = end + 1 + w.wide
-                if !is_path(path) { return Err("this commit has a file called {path}, which must not be made") }
-                if mode == 16384 { next.push(("{path}/", id)) } else {
-                    out.push(File { path: path, mode: if mode >> 12 == 8 { file_mode(mode & 64 != 0) } else { mode }, id: id })
-                }
+            for f in entries(w, under, data[k])? {
+                if f.mode == 16384 { next.push(("{f.path}/", f.id)) } else { out.push(f) }
             }
         }
         folders = next
@@ -855,7 +1236,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
         if f.mode == module_mode() { make_folders(p.to, "{f.path}/x")? }
     }
     let done = group g {
-        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(64) { g.go(|| fill(p.to, piece, read)) }
+        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p.to, piece, read)) }
     }
     let mut puts: List[Put] = []
     for part in done { puts = puts + part? }
@@ -898,8 +1279,9 @@ fn fill(to: Fs, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], 
 
 // Removes the worktree in the folder `to`, with all that is in it, and what
 // the repository has of it. The folder itself is left, empty. Whether anything
-// in it is not committed is for the caller to look at first. One that is
-// locked stays, unless `locked_too`.
+// in it is not committed is for the caller to look at first, and so is whether
+// its `.git` leads to `w.shared` at all: another repository can have a worktree
+// of the same name there. One that is locked stays, unless `locked_too`.
 pub fn remove_tree(w: Where, to: Fs, locked_too: Bool = false) -> Result[(), Str] {
     let text = (to.read(".git") ?? "").trim()
     let at = text.last_index_of("/worktrees/") ?? -1
@@ -937,7 +1319,7 @@ pub fn forget_tree(w: Where, path: Str) -> Result[(), Str] {
 
 // Removes all that is at a path, "" for all in the folder. A link goes, and
 // what it leads to stays.
-fn wipe(fs: Fs, path: Str, deep: Int = 0) -> Result[(), Str] {
+pub fn wipe(fs: Fs, path: Str, deep: Int = 0) -> Result[(), Str] {
     if path == "" || fs.read_link(path).is_err() && fs.is_dir(path) {
         wipe_all(fs, if path == "" { "" } else { "{path}/" }, told(fs.list(path), path)?, deep)?
     }
@@ -981,10 +1363,16 @@ pub fn stops(w: Where, hooks: Str, sign: Bool) -> List[Stop] {
         }
     }
     if sign { out.push(Stop { kind: "sign", what: "commit.gpgsign" }) }
-    for (file, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
-        if w.git.exists(file) { out.push(Stop { kind: "unfinished", what: what }) }
+    for what in unfinished(w) {
+        // git commits in the others, and goes on with them after that
+        if what != "rebase" && what != "bisect" { out.push(Stop { kind: "unfinished", what: what }) }
     }
     out
+}
+
+// What was begun in this worktree and is not finished.
+pub fn unfinished(w: Where) -> List[Str] {
+    [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert"), ("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("BISECT_LOG", "bisect")].filter(|x| w.git.exists(x.0)).map(|x| x.1)
 }
 
 // ---------- tests ----------

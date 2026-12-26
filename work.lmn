@@ -49,6 +49,8 @@ enum Task {
     Commit(app.Commit),
     // "fetch", "pull", "push", "continue" or "abort", and how or where
     Other(Str, Str),
+    // to a branch, and what it is made from if it is new
+    Turn(Str, Str),
 }
 
 // What to send for it (gitwork.lmn).
@@ -62,6 +64,7 @@ pub fn sent(j: Job) -> json.Value {
             "pull" => "how",
             _ => "of",
         }, how)],
+        Turn(name, from) => [s("what", "switch"), s("to", name), s("from", from)],
         Commit(c) => {
             let cut = c.who.index_of("<") ?? c.who.len()
             [s("what", "commit"), s("message", c.message), b("amend", c.amend), b("anyway", c.anyway), s("name", c.who.slice(0, cut).trim()), s("mail", c.who.slice(cut, c.who.len()).replace("<", "").replace(">", "").trim())]
@@ -71,7 +74,13 @@ pub fn sent(j: Job) -> json.Value {
 
 // Takes what came of it.
 pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.Msg]) {
-    if let Other(what, _) = j.what {
+    let other = match j.what {
+        Other(what, _) => what,
+        Turn(..) => "switch",
+        _ => "",
+    }
+    if other != "" {
+        let what = other
         // the folder can be another by now
         if d.at != j.at {
             if let Err(e) = came { inbox.send(app.Msg.Trouble("Git did not {what} in {j.at}: {e.lines().last() ?? ""}")) }
@@ -86,7 +95,7 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
         return
     }
     match j.what {
-        Other(..) => {},
+        Other(..) | Turn(..) => {},
         Learn => {
             // the folder can be another by now
             if d.at != j.at { return }
@@ -512,6 +521,26 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             },
         }
     }
+    if ask == app.Ask.Branches {
+        inbox.send(app.Msg.Branched(r.refs()))
+        d.repo = Some(r)
+        return Ok(())
+    }
+    if let Switch(name, from) = ask {
+        let done = record.switch(mut r, place, name, from)
+        d.repo = Some(r)
+        if let Ok(ForGit(why)) = done {
+            if !d.helped { return Err("Not switched to {name}: {why}, so use git for it") }
+            d.jobs.push(Job { at: d.at, what: Turn(name, from) })
+            return Ok(())
+        }
+        answer(mut d, app.Ask.Look, inbox)?
+        inbox.send(match done.map_error(|e| "Not switched to {name}: {e}")? {
+            Held(files, known) => app.Msg.InTheWay(name, files, known),
+            _ => app.Msg.Worked("switch"),
+        })
+        return Ok(())
+    }
     if let Some(done) = change(mut r, place, ask, inbox) {
         d.repo = Some(r)
         // it shows what is so now, and then what went wrong
@@ -564,6 +593,11 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
             if lost > 0 { inbox.send(app.Msg.Dirty(path, lost)) }
             ""
         })),
+        Rename(old, new) => Some(record.rename(r, p, old, new).map(|_| "").map_error(|e| "Not renamed: {e}")),
+        Lose(name, anyway) => Some(record.drop_branch(mut r, p, name, anyway).map(|only| {
+            inbox.send(if only > 0 { app.Msg.Unmerged(name, only) } else { app.Msg.Lost(name) })
+            ""
+        }).map_error(|e| "{name} is not deleted: {e}")),
         Make(c) => Some(match record.commit(mut r, p, record.Order { message: c.message, all: c.all, amend: c.amend, who: c.who, anyway: c.anyway }) {
             Ok(Made(id)) => {
                 inbox.send(app.Msg.Committed(id.slice(0, 7), c.message.trim().split("\n")[0]))

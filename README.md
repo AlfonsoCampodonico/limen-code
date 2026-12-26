@@ -38,8 +38,12 @@ Apple silicon comes first.
   end a merge. What git has no copy of is only thrown away after a yes.
 - **Ahead and behind**: the status bar says how many commits the branch has that
   its remote one had not when it was last fetched, and the other way round.
+- **Branches**: a press on the branch in the status bar (⌥⌘B) goes to another one,
+  also one that only a remote has, or makes a new one. The Git menu renames and
+  deletes them too. A switch that would lose something names the files and
+  changes nothing.
 - **Fetch, pull, push** and publish a branch, from the Git menu or a press on the
-  branch in the status bar. When both sides have commits, a pull asks whether to
+  arrows beside the branch. When both sides have commits, a pull asks whether to
   merge or to rebase. A rebase, cherry-pick or revert that stopped goes on, or is
   aborted, from there too.
 - **As git does it**: your `~/.gitconfig` and global gitignore count, and a commit
@@ -57,7 +61,7 @@ Apple silicon comes first.
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It does not switch branches yet, and has no terminal and no extensions.
+It has no terminal and no extensions.
 
 ## What it may do
 
@@ -144,6 +148,7 @@ With `:ro` after the path it can write nothing.
 | ⌘E | whole files or only what is near a change |
 | ⌥⌘K, ⌥⇧⌘K | stage a file, and unstage it |
 | ⇧⌘C | commit |
+| ⌥⌘B | go to another branch, or make one |
 | ⌘S, ⌥⌘S | save, and save all |
 | ⌘Z, ⇧⌘Z | undo and redo |
 | ⌘/, ⇧⌘K | comment lines, and delete them |
@@ -170,11 +175,13 @@ previous change, `]` and `[` to files, and space scrolls.
   from a helper with its own window or from an agent, as there is no terminal to
   ask in. Without the second program, as in `limen run`, only the repository's own
   settings count, and it asks before it commits past a hook or without a signature.
+- Switch branches where a hook is to run after it, where files go through a
+  filter or a change of line ends, or where only some files are checked out: the
+  second program has `git` do it.
 - Run filters: files under Git LFS are refused.
 - Discard a change to a submodule.
 - Make a worktree of a commit with files under filters, or remove one that is
-  locked, has submodules checked out, or is at a commit that no branch has. A branch that is only on a remote is made from there, but is
-  not set to follow it.
+  locked, has submodules checked out, or is at a commit that no branch has.
 
 ## Work on it
 
@@ -186,6 +193,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `git.lmn`, `ignore.lmn` | reads repositories |
 | `record.lmn` | stages, discards and commits |
 | `write.lmn` | writes objects, the index and branches; shared with [limen-git](https://github.com/AlfonsoCampodonico/limen-git) |
+| `turn.lmn` | takes the files from one commit to another; shared too |
 | `agents.lmn` | the sessions of agents, and what was said in them |
 | `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
 | `replies.lmn` | says something to an agent |

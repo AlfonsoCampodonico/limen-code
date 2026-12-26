@@ -1,0 +1,360 @@
+// Takes a worktree and its index from one commit's files to another's, as
+// `git switch` and a merge do: what differs between the two is written, and
+// all else, changed or not, stays as it is. Nothing is written when that would
+// lose something. It uses only Limen's library and write.lmn, so another
+// program can take both files as they are.
+use path
+use write
+
+// A worktree, and what its caller knows of it.
+pub struct Tree {
+    // the folder of its files
+    pub to: Fs,
+    // gives what is in some objects, in the order they are asked for
+    pub read: fn(List[Bytes]) -> Result[List[Bytes], Str],
+    // whether the rules in .gitignore say to leave a path alone: a folder's
+    // ends in a slash
+    pub ignored: fn(Str) -> Bool,
+    // makes a symbolic link in a folder, if that can be done
+    pub link: Option[fn(Fs, Str, Str) -> Result[(), Str]],
+    // whether the disk says which files are executable, `core.fileMode`
+    pub modes: Bool,
+    // the folder it is done from, which stays though it be empty
+    pub here: Str,
+    // why a file cannot be written here, or ""
+    pub why_not: fn(Str) -> Str,
+    // a file as git keeps it from how it is on the disk, and the other way
+    pub clean: fn(Str, Bytes) -> Result[Bytes, Str],
+    pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
+}
+
+// The way of a file from one commit to another: `None` where it is not.
+pub struct Step {
+    pub path: Str,
+    pub old: Option[write.File],
+    pub new: Option[write.File],
+    // what to have on the disk and in the index of a file in conflict, in
+    // place of `new`
+    pub torn: Option[Torn],
+}
+
+pub struct Torn {
+    pub sides: List[write.Kept],
+    // `None` for no file at all
+    pub text: Option[Bytes],
+    pub mode: Int,
+}
+
+// What a turn comes to.
+pub struct Turn {
+    pub steps: List[Step],
+    // files with changes that would be lost, and files git does not know that
+    // are in the way
+    pub changed: List[Str],
+    pub unknown: List[Str],
+    // files that cannot be written, and why
+    pub refused: List[(Str, Str)],
+}
+
+pub fn can_go(self: Turn) -> Bool { self.changed.is_empty() && self.unknown.is_empty() && self.refused.is_empty() }
+
+// Why it cannot go, in words.
+pub fn why(self: Turn) -> Str {
+    if !self.changed.is_empty() { return "these files have changes that would be lost; commit them first: {some_of(self.changed)}" }
+    if !self.unknown.is_empty() { return "these files are not in git and would be overwritten; move or remove them first: {some_of(self.unknown)}" }
+    match self.refused.get(0) {
+        Some((path, why)) => "{path} {why}",
+        None => "",
+    }
+}
+
+fn some_of(all: List[Str]) -> Str {
+    let shown = all.take(10).join(", ")
+    if all.len() > 10 { "{shown} and {all.len() - 10} more" } else { shown }
+}
+
+// What differs between two trees, by path. Either can be empty, for none.
+pub fn steps(w: write.Where, from: Bytes, to: Bytes, read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[Step], Str] {
+    let mut out: List[Step] = []
+    let mut folders = [("", from, to)]
+    while !folders.is_empty() {
+        folders = folders.filter(|f| f.1 != f.2)
+        let mut ids: List[Bytes] = []
+        for (_, a, b) in folders {
+            if !a.is_empty() { ids.push(a) }
+            if !b.is_empty() { ids.push(b) }
+        }
+        let data = read(ids)?
+        let mut next: List[(Str, Bytes, Bytes)] = []
+        let mut at = 0
+        for (under, a, b) in folders {
+            let mut old: Map[Str, write.File] = map()
+            if !a.is_empty() {
+                for f in write.entries(w, under, data[at])? { old[f.path] = f }
+                at = at + 1
+            }
+            let mut new: List[write.File] = []
+            if !b.is_empty() {
+                new = write.entries(w, under, data[at])?
+                at = at + 1
+            }
+            let none = bytes([])
+            for f in new {
+                let was = old.get(f.path)
+                old.remove(f.path)
+                if let Some(o) = was && o.id == f.id && o.mode == f.mode { continue }
+                let was_folder = was.map(|o| o.mode == 16384) ?? false
+                let is_folder = f.mode == 16384
+                if was_folder || is_folder {
+                    next.push(("{f.path}/", if was_folder { was.map(|o| o.id) ?? none } else { none }, if is_folder { f.id } else { none }))
+                }
+                let was_file = if was_folder { None } else { was }
+                if was_file.is_some() || !is_folder {
+                    out.push(Step { path: f.path, old: was_file, new: if is_folder { None } else { Some(f) }, torn: None })
+                }
+            }
+            for o in old.values() {
+                if o.mode == 16384 { next.push(("{o.path}/", o.id, none)) } else { out.push(Step { path: o.path, old: Some(o), new: None, torn: None }) }
+            }
+        }
+        folders = next
+    }
+    Ok(out.sort_by(|s| s.path))
+}
+
+// What it would come to, without writing anything.
+pub fn look(w: write.Where, t: Tree, steps: List[Step]) -> Result[Turn, Str] { look_at(write.peek(w)?, w, t, steps) }
+
+// Whether there is to be a file at the end.
+fn is_there(self: Step) -> Bool { self.torn.map(|c| c.text.is_some()) ?? self.new.is_some() }
+
+fn is_same(k: write.Kept, f: Option[write.File]) -> Bool { f.map(|f| f.id == k.id && f.mode == k.mode) ?? false }
+
+fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result[Turn, Str] {
+    if s.torn() { return Err("the index has files that were not merged: put them right and add them first") }
+    let mut out = Turn { steps: [], changed: [], unknown: [], refused: [] }
+    let mut check: List[write.Kept] = []
+    // what goes from the disk, by its path in small letters as well: on some
+    // disks `A` and `a` are one
+    let mut going: Map[Str, Bool] = map()
+    for x in steps {
+        let here = s.at(x.path).get(0)
+        match here {
+            // staged already, just as it is to be
+            Some(k) if x.torn.is_none() && is_same(k, x.new) => { continue },
+            Some(k) if is_same(k, x.old) => {
+                check.push(k)
+                going[x.path] = true
+                going[x.path.to_lower()] = true
+            },
+            Some(_) => {
+                out.changed.push(x.path)
+                continue
+            },
+            None => {
+                if x.old.is_some() {
+                    // it was taken out of the index: gone for good, or not
+                    if x.new.is_some() || x.torn.is_some() { out.changed.push(x.path) }
+                    continue
+                }
+            },
+        }
+        out.steps.push(x)
+        if x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
+        if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
+            let why = (t.why_not)(x.path)
+            if why != "" { out.refused.push((x.path, why)) }
+        }
+        if let Some(f) = x.new && f.mode == write.link_mode() && t.link.is_none() { out.refused.push((x.path, "is a symbolic link, which cannot be made here")) }
+    }
+    let found = group g {
+        for piece in check.chunks((check.len() / 16).max(64)) { g.go(|| changed_of(w, t, piece)) }
+    }
+    for part in found { out.changed = out.changed + part? }
+    out.changed = out.changed.sort()
+    let mut met: Map[Str, Bool] = map()
+    for x in out.steps {
+        if x.is_there() { in_the_way(s, t, going, x.path, mut met) }
+    }
+    out.unknown = met.keys().sort()
+    Ok(out)
+}
+
+// The files that are not as the index says.
+fn changed_of(w: write.Where, t: Tree, all: List[write.Kept]) -> Result[List[Str], Str] {
+    let mut out: List[Str] = []
+    let mut at = 0
+    while at < all.len() {
+        let up = all[at].path.slice(0, (all[at].path.last_index_of("/") ?? -1) + 1)
+        let mut here: List[write.Kept] = []
+        while at < all.len() && all[at].path.starts_with(up) && !all[at].path.slice(up.len(), all[at].path.len()).contains("/") {
+            // a submodule's own files are its own affair
+            if all[at].mode != write.module_mode() { here.push(all[at]) }
+            at = at + 1
+        }
+        // behind a link is another file, and what is gone has no changes
+        if here.is_empty() || write.ends(here[0].path).any(|e| t.to.read_link(here[0].path.slice(0, e.0)).is_ok()) { continue }
+        let mut items: Map[Str, path.Item] = map()
+        for item in path.items(t.to, up, only: Some(here.map(|k| k.path.slice(up.len(), k.path.len())))) ?? [] { items["{up}{item.name}"] = item }
+        for k in here {
+            if let Some(item) = items.get(k.path) && is_changed(w, t, k, item) { out.push(k.path) }
+        }
+    }
+    Ok(out)
+}
+
+fn is_changed(w: write.Where, t: Tree, k: write.Kept, item: path.Item) -> Bool {
+    if item.is_link { return k.mode != write.link_mode() || t.to.read_link(k.path).map(|to| write.blob_name(w, to.to_bytes()) != k.id) ?? true }
+    if !item.is_file || k.mode == write.link_mode() || t.modes && item.is_executable != (k.mode == write.file_mode(true)) { return true }
+    if k.size != 0 && k.size == item.size & 0xffff_ffff && k.modified_ms == item.modified_ms.value() { return false }
+    let Ok(text) = t.to.read(k.path) else { return true }
+    let raw = text.to_bytes()
+    if write.blob_name(w, raw) == k.id { return false }
+    (t.clean)(k.path, raw).map(|b| write.blob_name(w, b) != k.id) ?? true
+}
+
+// Adds what is not in git where a new file is to be.
+fn in_the_way(s: write.Stage, t: Tree, going: Map[Str, Bool], path: Str, mut met: Map[Str, Bool]) {
+    for (k, _) in write.ends(path) {
+        let up = path.slice(0, k)
+        let file = t.to.read_link(up).is_ok() || t.to.exists(up) && !t.to.is_dir(up)
+        if file {
+            if !going.contains(up.to_lower()) && !(t.ignored)(up) { met[up] = true }
+            return
+        }
+    }
+    if t.to.read_link(path).is_ok() || t.to.exists(path) && !t.to.is_dir(path) {
+        if !going.contains(path.to_lower()) && !(t.ignored)(path) { met[path] = true }
+        return
+    }
+    if t.to.is_dir(path) { strangers(s, t, "{path}/", mut met) }
+}
+
+// Adds the files in a folder that are neither in git nor to be ignored.
+fn strangers(s: write.Stage, t: Tree, under: Str, mut met: Map[Str, Bool]) {
+    for name in t.to.list(under.slice(0, under.len() - 1)) ?? [] {
+        let path = "{under}{name}"
+        if name == ".git" {
+            met[path] = true
+            continue
+        }
+        if !s.at(path).is_empty() { continue }
+        if t.to.read_link(path).is_err() && t.to.is_dir(path) {
+            if !(t.ignored)("{path}/") { strangers(s, t, "{path}/", mut met) }
+        } else if !(t.ignored)(path) {
+            met[path] = true
+        }
+    }
+}
+
+// Does it, or gives why not before anything is written.
+pub fn turn(w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
+    let mut s = write.open(w)?
+    let done = turn_locked(mut s, w, t, steps)
+    if done.is_err() {
+        s.abandon()
+        return done
+    }
+    s.save()
+}
+
+fn turn_locked(mut s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
+    let plan = look_at(s, w, t, steps)?
+    if !plan.can_go() { return Err(plan.why()) }
+    if plan.steps.is_empty() { return Ok(()) }
+    // read before anything goes
+    let mut make: List[(write.File, Option[Bytes])] = []
+    let mut drops: List[Str] = []
+    let mut sides: List[write.Kept] = []
+    let mut puts: List[write.Put] = []
+    for x in plan.steps {
+        if let Some(torn) = x.torn {
+            sides = sides + torn.sides
+            if let Some(b) = torn.text { make.push((write.File { path: x.path, mode: torn.mode, id: bytes([]) }, Some(b))) }
+        } else if let Some(f) = x.new {
+            make.push((f, None))
+        } else {
+            drops.push(x.path)
+        }
+    }
+    // a submodule is an empty folder until it is fetched
+    for x in plan.steps {
+        let was_module = x.old.map(|f| f.mode == write.module_mode()) ?? false
+        let is_module = x.new.map(|f| f.mode == write.module_mode()) ?? false
+        if was_module {
+            if !is_module {
+                let _ = t.to.remove(x.path)
+            }
+            continue
+        }
+        if x.old.is_some() { take_away(t, x)? }
+    }
+    for x in plan.steps {
+        if x.is_there() { make_way(t, x.path)? }
+    }
+    let mut last = ""
+    for (f, _) in make {
+        let up = f.path.slice(0, (f.path.last_index_of("/") ?? -1) + 1)
+        if up != last { write.make_folders(t.to, f.path)? }
+        last = up
+        if f.mode == write.module_mode() { write.make_folders(t.to, "{f.path}/x")? }
+    }
+    let plain = make.filter(|m| m.0.mode >> 12 == 8)
+    let done = group g {
+        for piece in plain.chunks(256) { g.go(|| fill(t, piece)) }
+    }
+    for part in done { puts = puts + part? }
+    for (f, text) in make {
+        if f.mode >> 12 == 8 { continue }
+        if f.mode == write.link_mode() && let Some(link) = t.link {
+            let to = text ?? (t.read)([f.id])?[0]
+            link(t.to, f.path, to.to_str())?
+        }
+        if text.is_none() { puts.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.unseen() }) }
+    }
+    s.change(puts.filter(|p| !p.id.is_empty()), drops)?
+    if !sides.is_empty() { s.tear(sides) } else {
+        let _ = s.tree()?
+    }
+    Ok(())
+}
+
+// Removes a file, and the folders that are empty without it.
+fn take_away(t: Tree, x: Step) -> Result[(), Str] {
+    // behind a link there is nothing of this worktree
+    if write.ends(x.path).any(|e| t.to.read_link(x.path.slice(0, e.0)).is_ok()) { return Ok(()) }
+    if t.to.read_link(x.path).is_ok() || t.to.exists(x.path) && !t.to.is_dir(x.path) { write.told(t.to.remove(x.path), x.path)? }
+    if !x.is_there() {
+        write.tidy_folders(t.to, x.path, if x.path.starts_with("{t.here}/") { t.here } else { "" })
+    }
+    Ok(())
+}
+
+// Removes what is where a file is to be: by now only what is to be ignored.
+fn make_way(t: Tree, path: Str) -> Result[(), Str] {
+    for (k, _) in write.ends(path) {
+        let up = path.slice(0, k)
+        if t.to.read_link(up).is_ok() || t.to.exists(up) && !t.to.is_dir(up) { return write.told(t.to.remove(up), up) }
+    }
+    if t.to.read_link(path).is_ok() || t.to.exists(path) { write.wipe(t.to, path) } else { Ok(()) }
+}
+
+fn fill(t: Tree, all: List[(write.File, Option[Bytes])]) -> Result[List[write.Put], Str] {
+    let data = (t.read)(all.filter(|m| m.1.is_none()).map(|m| m.0.id))?
+    let mut out: List[write.Put] = []
+    let mut k = 0
+    for (f, own) in all {
+        let text = match own {
+            Some(b) => b,
+            None => {
+                k = k + 1
+                (t.smudge)(f.path, data[k - 1])?
+            },
+        }
+        write.told(t.to.write(f.path, text.to_str()), f.path)?
+        if f.mode == write.file_mode(true) { write.told(t.to.set_executable(f.path, true), f.path)? }
+        let info = write.told(t.to.info(f.path), f.path)?
+        out.push(write.Put { path: f.path, mode: f.mode, id: f.id, seen: write.Seen { size: info.size, modified_ms: info.modified_ms.value(), fresh: false } })
+    }
+    Ok(out)
+}

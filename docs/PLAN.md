@@ -51,11 +51,12 @@ to the reader of `.git`.
     one waits, and to reply to.
 13. Conflicts side by side.
 14. The user's own settings, hooks, signing, fetch, pull and push, through git.
+15. Making, switching, renaming and deleting branches.
 
 ## Next
 
 1. Compare two branches or commits.
-2. Make and switch branches, and pull requests.
+2. Pull requests.
 3. A history of one file, and blame.
 4. Rename and delete files in the explorer.
 5. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

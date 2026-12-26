@@ -57,6 +57,7 @@ def state(repo):
         "commit": commit,
         "commits": git(repo, "rev-list", "--count", "HEAD", ok=False),
         "files": files(repo),
+        "branches": git(repo, "for-each-ref", "--format=%(refname) %(tree) %(HEAD) %(upstream)"),
         "locks": [f for f in os.listdir(git(repo, "rev-parse", "--absolute-git-dir").strip()) if f.endswith(".lock")],
         "history": [l.split("\t")[-1] for l in git(repo, "reflog", "--format=x%x09%gs", ok=False).splitlines() if "\treset:" not in l],
     }
@@ -119,7 +120,7 @@ def run(seed):
     for step in range(12):
         if r.random() < 0.8:
             shake(r, (one, two))
-        what = r.choice(["stage", "stage", "stage all", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "git gc"])
+        what = r.choice(["stage", "stage", "stage all", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "branch", "switch", "switch", "switch", "rename", "drop", "git gc"])
         changed = [l[3:].strip('"') for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()]
         staged = [l for l in git(two, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0") if l]
         some = r.sample(changed, r.randint(1, len(changed))) if changed else []
@@ -171,6 +172,25 @@ def run(seed):
                 if not (what == "amend" and b"would make" in did.stderr + did.stdout):
                     return seed, log, "committed by one", did, said
                 return seed, [], None, None, count
+        elif what in ("branch", "switch", "rename", "drop") and born:
+            names = git(one, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+            here = git(one, "branch", "--show-current").strip()
+            to = r.choice([n for n in names if n != here] or [here])
+            new = r.choice(["topic", "x/one", "x/two", "x", "ü-1"])
+            theirs, ours = {
+                "branch": (["switch", "-q", "-c", new], ["switch", new, "HEAD"]),
+                "switch": (["switch", "-q", to], ["switch", to]),
+                "rename": (["branch", "-m", here, new], ["rename", here, new]),
+                "drop": (["branch", "-q", "-d", to], ["drop-branch", to]),
+            }[what]
+            log.append(theirs)
+            if what == "switch" and to == here or what == "rename" and new == here:
+                continue
+            did = subprocess.run([GIT, "-C", one, *theirs], capture_output=True, env=env)
+            said = app(two, *ours, ok=False)
+            went = said in ("moved\n", "only 0\n", "")
+            if (did.returncode == 0) != went:
+                return seed, log, "done by one", did, said
         elif what == "git gc":
             git(one, "gc", "-q")
             git(two, "gc", "-q")
@@ -330,7 +350,7 @@ def hard():
     want("there already", "there already" in app(trees, "add-tree", "y", ours, ok=False))
     want("on another", "only be in one" in app(trees, "add-tree", "x/ours", trees + "-y", ok=False) and not os.path.exists(trees + "-y") and len(os.listdir(trees + "/.git/worktrees")) == 2)
     # a branch that was fetched, and one that is there
-    want("fetched", "starts at origin/side" in app(trees, "add-tree", "side", trees + "-side") and git(trees + "-side", "rev-parse", "HEAD") == git(repo, "rev-parse", "side"))
+    want("fetched", app(trees, "add-tree", "side", trees + "-side") == "\n" and git(trees, "rev-parse", "--abbrev-ref", "side@{upstream}") == "origin/side\n" and git(trees + "-side", "rev-parse", "HEAD") == git(repo, "rev-parse", "side"))
     git(trees, "branch", "old", "HEAD~2")
     app(trees, "add-tree", "old", trees + "-old")
     want("old", git(trees + "-old", "rev-parse", "HEAD") == git(trees, "rev-parse", "HEAD~2") and git(trees + "-old", "status", "--porcelain") == "")
@@ -369,6 +389,39 @@ def hard():
     git(trees, "add", ".")
     git(trees, "commit", "-qm", "lfs")
     want("filter in a tree", "filter `lfs`" in app(trees, "add-tree", "z", trees + "-z", ok=False) and not os.path.exists(trees + "-z") and git(trees, "branch", "--list", "z") == "")
+    # branches
+    turns = top + "/turns"
+    git(top, "clone", "-q", "--no-local", trees, turns)
+    for k, v in [("user.name", "Ada L"), ("user.email", "ada@example.com")]:
+        git(turns, "config", k, v)
+    git(turns, "reset", "-q", "--hard", "origin/x/theirs")
+    want("to a fetched one", app(turns, "switch", "old", "refs/remotes/origin/old") == "moved\n" and git(turns, "rev-parse", "--abbrev-ref", "old@{upstream}") == "origin/old\n" and git(turns, "status", "--porcelain") == "")
+    want("there is one", "already" in app(turns, "switch", "old", "HEAD", ok=False))
+    want("and back", app(turns, "switch", "main") == "moved\n" and git(turns, "status", "--porcelain") == "" and git(turns, "log", "-1", "--format=%s") == "many\n")
+    put(turns, "own.txt", "mine\n")
+    git(turns, "switch", "-qc", "own")
+    git(turns, "add", ".")
+    git(turns, "commit", "-qm", "own")
+    want("only it has one", app(turns, "switch", "main") == "moved\n" and app(turns, "drop-branch", "own") == "only 1\n")
+    put(turns, "own.txt", "other\n")
+    want("in the way", app(turns, "switch", "own") == "held false own.txt\n" and open(turns + "/own.txt").read() == "other\n")
+    put(turns, ".git/info/exclude", "own.*\n")
+    want("ignored", app(turns, "switch", "own") == "moved\n" and open(turns + "/own.txt").read() == "mine\n")
+    put(turns, "own.txt", "changed\n")
+    want("changed", app(turns, "switch", "main") == "held true own.txt\n" and open(turns + "/own.txt").read() == "changed\n")
+    git(turns, "checkout", "-q", "--", ".")
+    put(turns, ".git/hooks/post-checkout", "#!/bin/sh\n")
+    want("a hook at a switch", app(turns, "switch", "main").startswith("for git") and git(turns, "branch", "--show-current") == "own\n")
+    os.remove(turns + "/.git/hooks/post-checkout")
+    git(turns, "worktree", "add", "-q", turns + "-main", "main")
+    want("open elsewhere", "only be in one" in app(turns, "switch", "main", ok=False))
+    put(turns, ".gitattributes", "*.big filter=lfs\n")
+    put(turns, "x.big", "big\n")
+    git(turns, "add", ".")
+    git(turns, "commit", "-qm", "big")
+    want("away from a filter", app(turns, "switch", "old").startswith("for git"))
+    want("deleted all the same", app(turns, "switch", "new", "HEAD") == "moved\n" and app(turns, "drop-branch", "own", "--anyway") == "only 0\n")
+    git(turns, "fsck", "--strict", "--no-dangling")
     want("nothing left", "prunable" not in git(trees, "worktree", "list", "--porcelain") and git(trees, "worktree", "prune", "-n", "-v") == "")
     for at in (repo, linked, sub, trees):
         git(at, "fsck", "--strict", "--no-dangling")
