@@ -93,6 +93,48 @@ pub struct Note {
     // from 1
     pub line: Int,
     pub body: Str,
+    // the commit it was written at
+    pub sha: Str,
+}
+
+// What a new pull request begins with.
+pub struct Start {
+    pub base: Str,
+    pub bases: List[Str],
+    pub head: Str,
+    // the remote its branch goes to
+    pub to: Str,
+    pub title: Str,
+    pub body: Str,
+    pub commits: Int,
+    // whether that is where it is to be merged, too
+    pub same: Bool,
+    // one that is open for the branch, or 0
+    pub there: Int,
+}
+
+pub fn start(v: json.Value) -> Start {
+    Start {
+        base: text(v, "base"),
+        bases: many(v, "bases").map(|x| x.as_str() ?? ""),
+        head: text(v, "head"),
+        to: text(v, "to"),
+        title: text(v, "title"),
+        body: text(v, "body").replace("\r\n", "\n"),
+        commits: number(v, "commits"),
+        same: yes(v, "same"),
+        there: number(v, "there"),
+    }
+}
+
+// Notes as they are kept on the disk, and sent.
+pub fn notes_to(all: List[Note]) -> json.Value {
+    let s = |key: Str, of: Str| json.field(key, json.Value.Str(of))
+    json.Value.Arr(all.map(|n| json.Value.Obj([s("path", n.path), s("side", if n.old { "LEFT" } else { "RIGHT" }), json.field("line", json.Value.Int(n.line)), s("body", n.body), s("sha", n.sha)])))
+}
+
+pub fn notes_from(v: json.Value) -> List[Note] {
+    (v.as_list() ?? []).map(|n| Note { path: text(n, "path"), old: text(n, "side") == "LEFT", line: number(n, "line"), body: text(n, "body"), sha: text(n, "sha") }).filter(|n| n.path != "" && n.line > 0)
 }
 
 // ---------- reading ----------
@@ -325,10 +367,10 @@ pub fn beside(path: Str, was: Str, threads: List[Thread], notes: List[Note], now
     for t in threads {
         if t.line == 0 || t.path != path && t.path != was { continue }
         let words = t.words.map(|x| ("{x.author}, {ago(now, x.at)}", unfenced(x.body)))
-        out.push(doc.Talk { id: t.words[0].id, old: t.old, line: t.line - 1, shut: t.settled, words: words })
+        out.push(doc.Talk { id: t.words[0].id, old: t.old, line: t.line - 1, shut: t.settled, words: words, foot: "Reply…" })
     }
     for (i, n) in notes.with_index() {
-        if n.path == path { out.push(doc.Talk { id: -1 - i, old: n.old, line: n.line - 1, shut: false, words: [("Not sent yet", n.body)] }) }
+        if n.path == path { out.push(doc.Talk { id: -1 - i, old: n.old, line: n.line - 1, shut: false, words: [("Not sent yet", n.body)], foot: "Change…\tDelete" }) }
     }
     out
 }
@@ -357,10 +399,12 @@ test "one, with what was said about its lines" {
     assert_eq((w.tip, w.ways, w.pull.checks), ("bb", ["squash", "rebase"], Checks.Failed))
     assert_eq(w.threads.map(|t| (t.line, t.settled, t.words.len())), [(3, false, 2), (0, true, 1)])
     let now = time.date(2026, 1, 2).value() + 7200000
-    assert_eq(beside("f", "f", w.threads, [Note { path: "f", old: true, line: 1, body: "n" }], now), [
-        doc.Talk { id: 5, old: false, line: 2, shut: false, words: [("bob, 2 h ago", "why\nx"), ("ana, 1 h ago", "so")] },
-        doc.Talk { id: -1, old: true, line: 0, shut: false, words: [("Not sent yet", "n")] },
+    assert_eq(beside("f", "f", w.threads, [Note { path: "f", old: true, line: 1, body: "n", sha: "" }], now), [
+        doc.Talk { id: 5, old: false, line: 2, shut: false, words: [("bob, 2 h ago", "why\nx"), ("ana, 1 h ago", "so")], foot: "Reply…" },
+        doc.Talk { id: -1, old: true, line: 0, shut: false, words: [("Not sent yet", "n")], foot: "Change…\tDelete" },
     ])
+    let n = [Note { path: "f", old: true, line: 4, body: "x\ny", sha: "a" }]
+    assert_eq(notes_from(notes_to(n)), n)
     let s = page(w, now)
     for part in ["# T #7", "`c/b:x` into `main`", "1 failed, 1 running, 1 passed", "- ✗ v\n- … u", "**bob** approved", "\na\nc\n", "`f` line 9, which is another by now, resolved", "```diff\n+x\n```"] {
         assert(s.contains(part))

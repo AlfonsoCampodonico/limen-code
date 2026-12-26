@@ -35,6 +35,8 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
         },
         // a pull request's commits, and where its branch left its base
         "bring" => bring(exec, at, ask, say),
+        // a pull request's branch, to work on
+        "part" => part(exec, at, ask, say),
         "pull" => {
             say("Pulling…")
             // how, when both sides have commits of their own and git is not
@@ -87,6 +89,19 @@ fn bring(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Valu
     if r.good { Ok(json.Value.Str(r.out.trim())) } else {
         Err(if r.said == "" { "Its branch and {base} have no commit in common here" } else { r.said })
     }
+}
+
+// Makes a branch for a pull request, or brings up the one that is there, and
+// gives its name. One that is in the same repository is followed as any other.
+fn part(exec: Exec, at: Str, ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
+    let (remote, head) = (text(ask, "remote"), text(ask, "head"))
+    let n = ask.get("id").flat_map(|v| v.as_int()) ?? 0
+    if remote == "" || remote.starts_with("-") || head == "" || n <= 0 { return Err("`{remote}` has no pull request {n}") }
+    say("Fetching pull request {n}…")
+    let name = if yes(ask, "same") { head } else { "pull-{n}" }
+    let to = if yes(ask, "same") { "+refs/heads/{head}:refs/remotes/{remote}/{head}" } else { "refs/pull/{n}/head:refs/heads/{name}" }
+    let r = run(exec, at, ["fetch", "--quiet", "--no-tags", remote, to])?
+    if r.good { Ok(json.Value.Str(name)) } else { Err(r.said) }
 }
 
 // ---------- settings ----------

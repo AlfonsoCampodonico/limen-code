@@ -83,6 +83,9 @@ pub fn mark_ink(mark: Str) -> ui.Ink {
     }
 }
 
+// How far one thing to do under a conversation is from the next.
+pub fn foot(self: Frame) -> Float { self.letter * 12.0 }
+
 // How many rows a picture has.
 pub fn batch() -> Int { 32 }
 
@@ -129,12 +132,18 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
             out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Purple, 0.12)))
             for (x, text, _) in choices(f, sections[i], k) { out.push(ui.Words(x, middle, text, f.size - 1.0, ui.Beside, ui.Accent)) }
         },
-        Remark(_, _, old, named, text) => {
+        Remark(_, _, old, part, text) => {
             // under the side it is about, or under both where they are one
             let (at, wide) = f.pane(old)
-            out.push(ui.Box(at - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Teal, if named { 0.16 } else { 0.08 })))
+            out.push(ui.Box(at - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Teal, if part == doc.Part.Who { 0.16 } else { 0.08 })))
             out.push(ui.Box(at - f.letter, y, 2.0, f.tall, ui.Teal))
-            out.push(ui.Within(at, y, wide - f.letter, f.tall, [ui.Words(at, middle, text, f.size - 0.5, ui.Beside, if named { ui.Teal } else { ui.Plain })]))
+            let ink = match part {
+                Who => ui.Teal,
+                What => ui.Plain,
+                Foot => ui.Accent,
+            }
+            let words = if part == doc.Part.Foot { text.split("\t") } else { [text] }
+            out.push(ui.Within(at, y, wide - f.letter, f.tall, words.with_index().map(|w| ui.Words(at + w.0.to_float() * f.foot(), middle, w.1, f.size - 0.5, ui.Beside, ink))))
         },
         Same(i, a, b) => {
             let s = sections[i]

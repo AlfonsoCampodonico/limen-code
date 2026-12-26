@@ -130,6 +130,11 @@ pub struct App {
     pulls: Option[Result[pulls.List_, Str]],
     reads: Map[Int, (pulls.Whole, Int)],
     followed: (Bool, Int),
+    // what is written about each and not sent, what a new one is to be, and
+    // what is on its way to GitHub
+    notes: Map[Int, List[pulls.Note]],
+    start: Option[pulls.Start],
+    sending: Option[(What, Str)],
     // what changed is to be shown: a folder was asked for to do that, and it
     // is there
     seeking: Bool,
@@ -194,6 +199,15 @@ enum What {
     Called,
     // what to say to an agent
     Answer(agents.Kind, Str),
+    // a new pull request's text, its title first, and the branch it is for
+    Proposal,
+    Toward,
+    // a comment on a line, with what it said until now, for a review
+    Remarking(Int, pulls.Note),
+    // to a conversation by its number, or 0 for the pull request as a whole
+    Replying(Int, Int),
+    // what a review ends with: "APPROVE", "REQUEST_CHANGES" or "COMMENT"
+    Verdict(Int, Str),
 }
 
 struct Choice {
@@ -239,6 +253,8 @@ pub enum Target {
     // what a pull request says. Its files are those of `Made` and `PartOf`,
     // with its number after a "#" for the commit
     Pull(Int),
+    // a text that is being written, which is no file
+    Letter(What),
 }
 
 struct Tab {
@@ -346,6 +362,10 @@ pub enum Ask {
     // whether the list of pull requests shows, which one does, or 0, and
     // whether to ask for them even if they were just asked for
     Follow(Bool, Int, Bool),
+    // keeps what is written about a pull request and not sent yet
+    Jot(Int, List[pulls.Note]),
+    // a branch of a pull request, for a worktree
+    Apart(pulls.Whole),
     // something to do on GitHub, about a pull request, and what goes with it
     Hub(Str, Int, List[(Str, json.Value)]),
 }
@@ -459,6 +479,28 @@ pub enum Msg {
     Pulls(Result[pulls.List_, Str]),
     PullRead(pulls.Whole, Int),
     Unread(Int, Str),
+    // what a new one begins with, a branch for one, and what was written about
+    // one before
+    Started(pulls.Start),
+    Parted(Str),
+    Noted(Int, List[pulls.Note]),
+    // to a new one, also as a draft
+    ToPropose,
+    Propose(Bool),
+    Onto(Str),
+    // a text written in a tab of its own, and that it is done
+    Compose(What, Str),
+    Finish,
+    // words for the bar
+    Say_(Str),
+    // done with what was written in a field or such a tab
+    Post(What, Str),
+    Forego(Int, pulls.Note),
+    // the ways to end a review, and to merge
+    ToReview(Int),
+    ToMerge(Int),
+    MergeIt(Int, Str),
+    InOwnTree(Int),
     Asked(Str, Int),
     Opened(Str, Bool),
     Away(Str),
@@ -568,6 +610,9 @@ pub fn first() -> App {
         pulls: None,
         reads: map(),
         followed: (false, 0),
+        notes: map(),
+        start: None,
+        sending: None,
         seeking: false,
         reveal: false,
         asks: [],
@@ -1018,6 +1063,7 @@ fn title(a: App, t: Target) -> Str {
         Work(path, staged) => "{base(path)} ({if staged { "Index" } else { "Working Tree" }})",
         AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
         Made(id) => if id.starts_with("#") { "{id} (Files)" } else { id.slice(0, 7) },
+        Letter(what) => letter_name(what),
         Pull(n) => "#{n}{a.reads.get(n).map(|r| " {r.0.pull.title}") ?? ""}",
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
         Torn(path) => "{base(path)} (Conflicts)",
@@ -1033,6 +1079,7 @@ fn icon(t: Target) -> ui.Icon {
         Tree => ui.Link,
         Talk(..) => ui.Terminal,
         Pull(_) => ui.Web,
+        Letter(_) => ui.Pencil,
         AllWork(_) => ui.Copies,
         _ => ui.Document,
     }
@@ -1053,7 +1100,9 @@ pub fn view(a: App) -> ui.Node[Msg] {
     let page = if a.name == "" && a.tabs.is_empty() {
         ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i))
     } else {
-        let menu = if in_tree(a) {
+        let menu = if line_here(a).is_some() {
+            pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
+        } else if in_tree(a) {
             commit_menu(a, a.picked)
         } else if shown.is_some() {
             [
@@ -1103,6 +1152,7 @@ fn changes_or_file(a: App) -> ui.Tool[Msg] {
     let path = this_file(a)
     match a.tabs.get(a.at).map(|t| t.of) {
         Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
+        Some(Letter(what)) => ui.Action(ui.Compose, if what == Proposal { "Create" } else { "Done" }, Finish),
         Some(Pull(n)) => ui.Action(ui.Copies, "Open Changes", Reveal(Made("#{n}"))),
         Some(Plain(_)) | Some(Tree) | Some(Talk(..)) | None => ui.NoAction(ui.Copies, "Open Changes"),
         _ => ui.Action(ui.Document, "Open File", OpenFile),
@@ -1188,6 +1238,20 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
     }
 }
 
+fn send(mut a: App, how: Str, n: Int, what: What, text: Str, fields: List[(Str, json.Value)]) {
+    if a.doing != "" { return }
+    a.doing = how
+    a.sending = Some((what, text))
+    a.said = "Sending…"
+    a.asks.push(Hub(how, n, fields))
+}
+
+// A title is one line, also when it was written as a heading.
+fn title_in(text: Str) -> Str {
+    let first = text.split("\n")[0].trim()
+    if first.starts_with("# ") { first.slice(2, first.len()).trim() } else { first }
+}
+
 fn pull_menu(a: App, n: Int) -> List[ui.Entry[Msg]] {
     let known = if let Some(Ok(l)) = a.pulls { l.all.find(|p| p.number == n) } else { None }
     let Some(p) = if known.is_some() { known } else { a.reads.get(n).map(|r| r.0.pull) } else { return [] }
@@ -1258,6 +1322,9 @@ fn status(a: App) -> Str {
     if let Talk(kind, _) = t.of {
         return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
     }
+    if let Letter(what) = t.of {
+        return if what == Proposal { "The first line is the title. ⌘S creates the pull request" } else { "⌘S when it is done" }
+    }
     if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
     let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
@@ -1314,8 +1381,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Open Folder…", "O", true, Pick),
             c("Go to File…", "P", a.files.len() > 0, Quick("")),
             line,
-            c("Save", "S", shown.map(|t| unsaved(a, t).len() > 0) ?? false, SaveThis),
-            c("Save All", "alt+S", a.has_unsaved(), SaveAll),
+            c("Save", "S", shown.map(|t| unsaved(a, t).len() > 0 || t.of == Letter(Proposal)) ?? false, SaveThis),
+            c("Save All", "alt+S", dirty_files(a).len() > 0, SaveAll),
             c("Revert File", "", is_dirty(a, path), Discard([path])),
             line,
             c("Open File", "", tab, OpenFile),
@@ -1395,6 +1462,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Continue{over}", "", a.helped && a.busy != "" && a.busy != "merge", Do("continue", a.busy)),
             c("Abort{over}…", "", a.helped && a.busy != "", Question("Abort the {a.busy}? What you settled in it is lost", [("Cancel", All([])), ("Abort the {a.busy}", Do("abort", a.busy))])),
             line,
+            c("Create Pull Request…", "", away && a.head.branch != "" && a.head.commit != "" && a.busy == "", ToPropose),
+            line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
             c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
@@ -1404,6 +1473,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
             c("New Worktree…", "", a.head.commit != "", Field(Branch)),
         ]),
+        ("Pull Request", pull_commands(a)),
         ("Agent", [
             c("Reply…", "alt+R", a.helped && talk.is_some(), if let Some(x) = talk { Reply(x.kind, x.id) } else { Show(Side.Agents) }),
             c("Next One That Waits", "alt+W", a.agents.any(|x| x.state == agents.State.Waiting), NextWaiting),
@@ -1468,7 +1538,7 @@ fn this_file(a: App) -> Str {
 // Whether a tab is of one text, with no older one beside it.
 fn is_single(of: Target) -> Bool {
     match of {
-        Plain(_) | Talk(..) | Pull(_) => true,
+        Plain(_) | Talk(..) | Pull(_) | Letter(_) => true,
         _ => false,
     }
 }
@@ -1479,7 +1549,7 @@ fn is_split(a: App, t: Tab) -> Bool { !is_single(t.of) && a.split }
 fn is_read(t: Tab) -> Bool {
     let has = match t.of {
         Plain(path) => sheet.is_markdown(path),
-        Talk(..) | Pull(_) => true,
+        Talk(..) | Pull(_) | Letter(_) => true,
         _ => false,
     }
     has && t.loaded && t.sections.len() == 1 && t.sections[0].note == ""
@@ -1561,6 +1631,7 @@ fn prepare_sheet(mut a: App) {
         Plain(path) => path,
         Talk(kind, id) => "{kind}:{id}",
         Pull(n) => "#{n}",
+        Letter(what) => letter_path(what),
         _ => { return },
     }
     if paged(a) == Text && a.aim == "" || !is_read(t) { return }
@@ -2166,6 +2237,33 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             } else { [] }
             [if line == "" { said("Type what to say to {agents.called(kind)} in {base(x.at)}") } else { one("Send to {agents.called(kind)} in {base(x.at)}", Say(kind, id, line)) }] + how
         },
+        Proposal => [],
+        Toward => {
+            let all = a.start.map(|s| s.bases) ?? []
+            let some = all.filter(|b| has(b, line.to_lower())).take(50)
+            if some.is_empty() { [said("No branch there is called so")] } else { some.map(|b| one(b, Onto(b))) }
+        },
+        Remarking(n, note) => {
+            let more = one("Write more than a line…", Compose(what, text))
+            if line == "" { [said("Type a comment on {base(note.path)} line {note.line}, for your review of #{n}"), more] } else { [one("Add it to your review of #{n}", Post(what, line)), more] }
+        },
+        Replying(n, _) => {
+            let more = one("Write more than a line…", Compose(what, text))
+            if line == "" { [said("Type your reply in #{n}"), more] } else { [one("Send it now", Post(what, line)), more] }
+        },
+        Verdict(n, event) => {
+            let more = one("Write more than a line…", Compose(what, text))
+            let notes = a.notes.get(n).map(|x| x.len()) ?? 0
+            let with = if notes == 0 { "" } else { ", with {many(notes, "comment")}" }
+            let (does, bare) = match event {
+                "APPROVE" => ("Approve #{n}{with}", true),
+                "REQUEST_CHANGES" => ("Ask for changes in #{n}{with}", false),
+                _ => ("Send your comments on #{n}{with}", notes > 0),
+            }
+            if line == "" && !bare { [said("Type what it is about"), more] } else {
+                [one(does, Post(what, line)), more] + (if line == "" { [said("Or type something to say with it")] } else { [] })
+            }
+        },
         Which(gone) => branch_picks(a, line, gone),
         Fresh(from) => {
             if line == "" { return [said("Type a name for the new branch, from {if from == "HEAD" { branch_name(a) } else { short_ref(from) }}")] }
@@ -2386,6 +2484,14 @@ fn told(title: Str, answers: List[(Str, Msg)], why: Str) -> Over {
 }
 
 fn ask_to_save(mut a: App, paths: List[Str], what: Str, then: Msg) {
+    // what is no file can't be saved. Files come first, and then this again
+    let letters = paths.filter(|p| is_letter(p))
+    if letters.len() == paths.len() && paths.len() > 0 {
+        let name = base(letters[0])
+        a.over = Some(question("{name.slice(0, name.len() - 3)} is not sent yet", [("Go on with it", All([])), ("{what}, and throw it away", All([Discard(letters), then]))]))
+        return
+    }
+    let paths = paths.filter(|p| !is_letter(p))
     let name = if paths.len() == 1 { base(paths[0]) } else { many(paths.len(), "file") }
     a.over = Some(question("{name} {if paths.len() == 1 { "is" } else { "are" }} not saved", [
         ("Save, and {what.to_lower()}", All(paths.map(|p| SaveOne(p)) + [After(paths, then)])),
@@ -2399,6 +2505,9 @@ fn is_dirty(a: App, path: Str) -> Bool { a.drafts.get(path).map(|d| d.is_dirty()
 fn dirty(a: App) -> List[Str] { a.drafts.keys().filter(|p| is_dirty(a, p)) }
 
 pub fn has_unsaved(self: App) -> Bool { dirty(self).len() > 0 }
+
+// What is written in a tab of its own is in nobody's way.
+fn dirty_files(a: App) -> List[Str] { dirty(a).filter(|p| !is_letter(p)) }
 
 // The files a tab shows that are changed and not saved.
 fn unsaved(a: App, t: Tab) -> List[Str] {
@@ -2880,6 +2989,7 @@ fn go_to(mut a: App, of: Target) {
             Graph(tree_page())
         },
         Talk(kind, id) => Listen(kind, id),
+        Letter(_) => { return },
         // these come by themselves once they are followed
         Pull(n) => Follow(a.followed.0, n, false),
         Made(id) if a.touched.contains(id) => Load(of, a.touched[id]),
@@ -2900,7 +3010,134 @@ fn show_pull(mut a: App, n: Int) {
 // The sections of a pull request's files with what was said about their lines.
 fn with_talks(a: App, n: Int, some: List[doc.Section]) -> List[doc.Section] {
     let Some((w, now)) = a.reads.get(n) else { return some }
-    some.map(|s| { s with talks: pulls.beside(s.path, s.was, w.threads, [], now) })
+    some.map(|s| { s with talks: pulls.beside(s.path, s.was, w.threads, a.notes.get(n) ?? [], now) })
+}
+
+// What was said about its lines is another by now.
+fn talks_again(mut a: App, n: Int) {
+    for (i, t) in a.tabs.with_index() {
+        if !t.loaded || pull_of(t.of) != n || t.of == Pull(n) { continue }
+        let some = with_talks(a, n, t.sections)
+        if some.map(|s| s.talks) != t.sections.map(|s| s.talks) {
+            a.tabs[i].sections = some
+            refit(mut a, i, t)
+        }
+    }
+}
+
+// ---------- texts that are no files ----------
+
+fn letter_name(what: What) -> Str {
+    match what {
+        Proposal => "New Pull Request",
+        Remarking(n, note) => "Comment on {base(note.path)} line {note.line}, #{n}",
+        Replying(n, _) => "Reply in #{n}",
+        Verdict(n, _) => "Review of #{n}",
+        _ => "",
+    }
+}
+
+// Where its text is among the drafts. No path of a folder begins like this.
+fn letter_path(what: What) -> Str { "~/{letter_name(what)}.md" }
+
+fn is_letter(path: Str) -> Bool { path.starts_with("~/") }
+
+fn compose(mut a: App, what: What, first: Str, text: Str) {
+    let of = Letter(what)
+    let path = letter_path(what)
+    if !a.tabs.any(|t| t.of == of) {
+        // no tab gives way to it, nor it to another
+        for i in 0..<a.tabs.len() { a.tabs[i].kept = true }
+        open(mut a, of, Look)
+        a.tabs[a.at].kept = true
+        a.drafts.remove(path)
+        loaded(mut a, of, [], [doc.live(path, path, "", first.to_bytes(), first.to_bytes())])
+        if text != first {
+            let mut d = edit.draft(first.split("\n"))
+            let last = d.lines.len() - 1
+            d.to = (last, d.lines[last].len())
+            d.write(text)
+            a.drafts[path] = d
+            shows_text(mut a, path, d.lines)
+        }
+        if paged(a) == Page { as_page(mut a, false) }
+    } else {
+        open(mut a, of, Look)
+    }
+}
+
+// Closes it, with what was written.
+fn posted(mut a: App, what: What) {
+    a.drafts.remove(letter_path(what))
+    if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Letter(what)) {
+        close(mut a, p.0)
+        a.closed = a.closed.filter(|c| c != Letter(what))
+    }
+}
+
+fn letter_text(a: App, what: What) -> Str {
+    let path = letter_path(what)
+    if let Some(d) = a.drafts.get(path) { return d.text() }
+    a.tabs.find(|t| t.of == Letter(what)).flat_map(|t| t.sections.first()).map(|s| s.new.lines.join("\n")) ?? ""
+}
+
+// ---------- reviews ----------
+
+// The line the caret is on, for a comment. GitHub takes one only on a line that
+// changed or is near one that did.
+fn line_here(a: App) -> Option[(Int, Result[pulls.Note, Str])] {
+    let t = a.tabs.get(a.at)?
+    let n = pull_of(t.of)
+    if n == 0 || t.of == Pull(n) { return None }
+    let s = t.selected?
+    let row = t.rows.rows.get(s.to.0)?
+    let (i, old, at) = match row {
+        Same(i, _, b) => (i, false, b),
+        Changed(..) => {
+            let side = t.rows.line(t.sections, s.to.0, s.old).map(|l| (l.section, s.old, l.at))
+            if side.is_some() { side? } else { t.rows.line(t.sections, s.to.0, !s.old).map(|l| (l.section, !s.old, l.at))? }
+        },
+        _ => { return None },
+    }
+    let x = t.sections[i]
+    let near = x.runs.any(|r| !r.same && (if old { at >= r.a && at < r.a + r.n } else { at >= r.b - 3 && at < r.b + r.m + 3 }))
+    if !near { return Some((n, Err("GitHub takes comments only within three lines of a change"))) }
+    Some((n, Ok(pulls.Note { path: x.path, old: old, line: at + 1, body: "", sha: a.reads.get(n).map(|r| r.0.pull.sha) ?? "" })))
+}
+
+// What is under the caret's line and can be answered.
+fn thread_here(a: App) -> Option[(Int, Int, Str)] {
+    let (n, note) = line_here(a)?
+    let note = note.ok()?
+    let t = (a.reads.get(n)?).0.threads.find(|t| t.path == note.path && t.old == note.old && t.line == note.line)?
+    Some((n, t.words[0].id, t.words[0].author))
+}
+
+// The commands and the menu for the pull request in sight.
+fn pull_commands(a: App) -> List[Command] {
+    let c = |title: Str, keys: Str, on: Bool, does: Msg| Command { title: title, keys: keys, on: on, ticked: None, does: Some(does) }
+    let line = Command { title: "", keys: "", on: false, ticked: None, does: None }
+    let n = a.tabs.get(a.at).map(|t| pull_of(t.of)) ?? 0
+    let w = a.reads.get(n).map(|r| r.0)
+    let open = w.map(|x| x.pull.open) == Some(true) && a.doing == "" && a.helped
+    let here = line_here(a)
+    [
+        c("Comment on Line…", "alt+M", here.is_some() && open, match here {
+            Some((m, Ok(note))) => Field(Remarking(m, note)),
+            Some((_, Err(why))) => Say_(why),
+            None => All([]),
+        }),
+        match thread_here(a) {
+            Some((m, id, who)) => c("Reply to {who}…", "", open, Field(Replying(m, id))),
+            None => c("Reply…", "", w.is_some() && a.doing == "", Field(Replying(n, 0))),
+        },
+        c("Finish Review…", "", open, ToReview(n)),
+        line,
+        c("Merge…", "", open, ToMerge(n)),
+        c("Open in New Worktree", "", w.is_some() && a.doing == "", InOwnTree(n)),
+        line,
+        c("Copy Link", "", w.is_some(), Put(w.map(|x| x.pull.url) ?? "")),
+    ]
 }
 
 fn open_commit(mut a: App, c: git.Commit) {
@@ -3081,7 +3318,15 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
                 settle(mut a, t.sections[s], what)
             }
         },
-        Some(Remark(s, k, _, true, _)) => {
+        Some(Remark(s, k, side, Foot, _)) => {
+            let id = t.sections[s].talks[k].id
+            let n = pull_of(t.of)
+            if id > 0 { return act_on(mut a, Field(Replying(n, id))) }
+            let Some(note) = (a.notes.get(n) ?? []).get(-1 - id) else { return }
+            if x - f.pane(side).0 < f.foot() { act_on(mut a, Field(Remarking(n, note))) } else { act_on(mut a, Forego(n, note)) }
+        },
+        Some(Remark(_, _, _, What, _)) => {},
+        Some(Remark(s, k, _, Who, _)) => {
             let id = t.sections[s].talks[k].id
             if t.look.turned.contains(id) { a.tabs[a.at].look.turned.remove(id) } else { a.tabs[a.at].look.turned[id] = true }
             again(mut a, a.at)
@@ -3679,8 +3924,8 @@ fn act_on(mut a: App, m: Msg) {
             let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { a.message }
             let end = last.index_of("\n") ?? last.len()
             let does = Title(last.slice(end, last.len()).trim(), amend)
-            if a.has_unsaved() {
-                ask_to_save(mut a, dirty(a), "Commit", Write(amend))
+            if dirty_files(a).len() > 0 {
+                ask_to_save(mut a, dirty_files(a), "Commit", Write(amend))
                 // what is not saved can also stay out of it
                 a.over = a.over.map(|o| { o with list: [o.list[0], Choice { text: "Commit without what is not saved", marked: [], note: "", does: Some(All([Field(does)])) }, o.list[2]] })
             } else {
@@ -3752,14 +3997,17 @@ fn act_on(mut a: App, m: Msg) {
                 "push" => [("Fetch, to see what is new there", Do("fetch", ""))],
                 _ => [],
             }
-            let title = if what == "pull" && both { "{a.head.branch} and {name} both have commits of their own" } else if a.busy != "" { "The {a.busy} stopped: settle what is left, and go on" } else { "Git did not {what}" }
+            // what was written is not lost with it
+            if let Some((x, text)) = a.sending { compose(mut a, x, "", text) }
+            a.sending = None
+            let title = if ["start", "create", "review", "reply", "merge"].contains(what) { "GitHub did not take it" } else if what == "pull" && both { "{a.head.branch} and {name} both have commits of their own" } else if a.busy != "" { "The {a.busy} stopped: settle what is left, and go on" } else { "Git did not {what}" }
             a.over = Some(told(title, [("Close", All([]))] + ways, why))
         },
         MakeIt(c) => {
             a.said = "Committing…"
             a.asks.push(Make(c))
         },
-        GoTo(name, from) => if from != "HEAD" && a.has_unsaved() { ask_to_save(mut a, dirty(a), "Switch", GoTo(name, from)) } else {
+        GoTo(name, from) => if from != "HEAD" && dirty_files(a).len() > 0 { ask_to_save(mut a, dirty_files(a), "Switch", GoTo(name, from)) } else {
             a.said = "Switching to {name}…"
             a.asks.push(Switch(name, from))
         },
@@ -3850,10 +4098,11 @@ fn act_on(mut a: App, m: Msg) {
         MoveLines(by) => changing(mut a, |mut d: edit.Draft| d.shift(by)),
         CopyLines(by) => changing(mut a, |mut d: edit.Draft| d.double(by)),
         SaveThis => if let Some(t) = a.tabs.get(a.at) {
+            if let Letter(_) = t.of { return act_on(mut a, Finish) }
             for path in unsaved(a, t) { save(mut a, path, false) }
         },
         SaveAll => {
-            for path in dirty(a) { save(mut a, path, false) }
+            for path in dirty_files(a) { save(mut a, path, false) }
         },
         SaveOne(path) => save(mut a, path, false),
         Overwrite(path) => save(mut a, path, true),
@@ -3975,20 +4224,152 @@ fn act_on(mut a: App, m: Msg) {
             let n = w.pull.number
             a.reads[n] = (w, now)
             show_pull(mut a, n)
-            for (i, t) in a.tabs.with_index() {
-                if !t.loaded || pull_of(t.of) != n || t.of == Pull(n) { continue }
-                let some = with_talks(a, n, t.sections)
-                if some.map(|s| s.talks) != t.sections.map(|s| s.talks) {
-                    a.tabs[i].sections = some
-                    refit(mut a, i, t)
-                }
-            }
+            talks_again(mut a, n)
         },
         Unread(n, why) => {
             let (why, more) = (why.lines().first() ?? "", why.lines().get(1).map(|s| ": {s}") ?? "")
             if a.reads.contains(n) { a.said = why } else { loaded(mut a, Pull(n), [], [doc.said("#{n}", "#{n}", "", "{why}{more}")]) }
         },
-        Asked(..) => {},
+        Noted(n, notes) => {
+            a.notes[n] = notes
+            talks_again(mut a, n)
+        },
+        Say_(s) => { a.said = s },
+        ToPropose => if a.tabs.any(|t| t.of == Letter(Proposal)) { compose(mut a, Proposal, "", "") } else if a.doing == "" {
+            a.trouble = ""
+            a.doing = "start"
+            a.said = "Looking what {a.head.branch} has…"
+            a.asks.push(Hub("start", 0, []))
+        },
+        Started(s) => {
+            a.doing = ""
+            a.said = ""
+            if s.there > 0 {
+                go_to(mut a, Pull(s.there))
+                a.said = "{s.head} has a pull request already"
+            } else if s.same && s.head == s.base {
+                a.over = Some(question("{s.base} is where pull requests go: its commits need a branch of their own", [("New Branch…", Field(Fresh("HEAD"))), ("Cancel", All([]))]))
+            } else if s.commits == 0 {
+                a.said = "{s.head} has no commits that {s.base} has not"
+            } else {
+                a.start = Some(s)
+                let text = "{s.title}\n\n{s.body}\n"
+                compose(mut a, Proposal, text, text)
+            }
+        },
+        Onto(name) => {
+            a.start = a.start.map(|s| { s with base: name })
+            act_on(mut a, Finish)
+        },
+        Compose(what, text) => compose(mut a, what, "", text),
+        Finish => if let Some(t) = a.tabs.get(a.at) && let Letter(what) = t.of {
+            let text = letter_text(a, what).trim()
+            if text == "" {
+                a.said = "There is nothing in it yet"
+            } else if what != Proposal {
+                act_on(mut a, Post(what, text))
+            } else if let Some(s) = a.start {
+                a.over = Some(told("Create a pull request into {s.base}?", [("Create it", Propose(false)), ("Create it as a draft", Propose(true))] + (if s.bases.len() > 1 { [("Into another branch…", Field(Toward))] } else { [] }) + [("Cancel", All([]))], "{title_in(text)}\n{s.head} goes to {s.to} first, with {many(s.commits, "commit")}"))
+            }
+        },
+        Propose(draft) => if let Some(s) = a.start && a.doing == "" {
+            let text = letter_text(a, Proposal).trim()
+            let end = text.index_of("\n") ?? text.len()
+            a.doing = "create"
+            a.said = "Creating a pull request…"
+            a.asks.push(Hub("create", 0, [("title", json.Value.Str(title_in(text))), ("body", json.Value.Str(text.slice(end, text.len()).trim())), ("base", json.Value.Str(s.base)), ("draft", json.Value.Bool(draft))]))
+        },
+        Post(what, text) => match what {
+            Remarking(n, note) => {
+                // in place of what it said before
+                let others = (a.notes.get(n) ?? []).filter(|x| x != note || note.body == "")
+                a.notes[n] = others + [{ note with body: text }]
+                a.asks.push(Jot(n, a.notes[n]))
+                posted(mut a, what)
+                talks_again(mut a, n)
+                a.said = "{many(others.len() + 1, "comment")} in your review of #{n}, to be sent with Finish Review"
+            },
+            Replying(n, id) => send(mut a, "reply", n, what, text, [("to", json.Value.Int(id)), ("body", json.Value.Str(text))]),
+            Verdict(n, event) => {
+                let notes = a.notes.get(n) ?? []
+                let now = a.reads.get(n).map(|r| r.0.pull.sha) ?? ""
+                // about the commit they were written at, while that is one
+                let sha = if notes.len() > 0 && notes.all(|x| x.sha == notes[0].sha && x.sha != "") { notes[0].sha } else { now }
+                send(mut a, "review", n, what, text, [("event", json.Value.Str(event)), ("body", json.Value.Str(text)), ("sha", json.Value.Str(sha)), ("comments", pulls.notes_to(notes))])
+            },
+            _ => {},
+        },
+        Forego(n, note) => {
+            a.notes[n] = (a.notes.get(n) ?? []).filter(|x| x != note)
+            a.asks.push(Jot(n, a.notes[n]))
+            talks_again(mut a, n)
+        },
+        ToReview(n) => if let Some((w, _)) = a.reads.get(n) {
+            let notes = a.notes.get(n).map(|x| x.len()) ?? 0
+            let comment = ("Only comment…", Field(Verdict(n, "COMMENT")))
+            // nobody can approve their own
+            let ways = if w.pull.author == w.me { [comment] } else { [("Approve…", Field(Verdict(n, "APPROVE"))), ("Ask for changes…", Field(Verdict(n, "REQUEST_CHANGES"))), comment] }
+            a.over = Some(question("Your review of #{n}{if notes == 0 { "" } else { ", with {many(notes, "comment")}" }}", ways + [("Cancel", All([]))]))
+        },
+        ToMerge(n) => if let Some((w, _)) = a.reads.get(n) {
+            let p = w.pull
+            let why = if p.draft { "It is a draft, which GitHub does not merge" } else if w.state == "dirty" { "It has conflicts with {p.base}: merge that into {p.head} first" } else if w.ways.is_empty() { "You can't merge in {w.repo}" } else { "" }
+            if why != "" {
+                a.over = Some(told("#{n} can't be merged now", [("Close", All([]))], why))
+                return
+            }
+            let way = |w_: Str| match w_ {
+                "squash" => "Squash {if w.commits == 1 { "its commit" } else { "its {w.commits} commits into one" }} on {p.base}",
+                "rebase" => "Put {many(w.commits, "commit")} on top of {p.base}",
+                _ => "Merge, with a merge commit in {p.base}",
+            }
+            let more = ["{p.title}"] + (match p.checks {
+                Failed => ["Some of its checks failed"],
+                Running => ["Its checks are still running"],
+                _ => [],
+            }) + (if w.state == "blocked" { ["GitHub says that something is still missing, such as a review"] } else if w.state == "behind" { ["It is behind {p.base}"] } else { [] })
+            a.over = Some(told("Merge #{n} into {p.base} of {w.repo}?", [("Cancel", All([]))] + w.ways.map(|x| (way(x), MergeIt(n, x))), more.join("\n")))
+        },
+        MergeIt(n, how) => if let Some((w, _)) = a.reads.get(n) {
+            a.doing = "merge"
+            a.said = "Merging #{n}…"
+            a.asks.push(Hub("merge", n, [("how", json.Value.Str(how)), ("sha", json.Value.Str(w.pull.sha))]))
+        },
+        InOwnTree(n) => if let Some((w, _)) = a.reads.get(n) {
+            a.doing = "fetch"
+            a.said = "Fetching #{n}…"
+            a.asks.push(Apart(w))
+        },
+        Parted(name) => {
+            a.doing = ""
+            a.said = ""
+            match a.near.find(|x| x.branch == name && !x.gone) {
+                Some(x) => if !x.here { act_on(mut a, GoIn(x.path)) } else { a.said = "{name} is what is open" },
+                None => act_on(mut a, NewTree(name, tree_path(a, name))),
+            }
+        },
+        Asked(what, n) => {
+            a.doing = ""
+            if let Some((x, _)) = a.sending { posted(mut a, x) }
+            a.sending = None
+            a.said = match what {
+                "create" => {
+                    posted(mut a, Proposal)
+                    a.start = None
+                    a.open[requests_key()] = true
+                    go_to(mut a, Pull(n))
+                    "Created #{n}"
+                },
+                "review" => {
+                    a.notes.remove(n)
+                    a.asks.push(Jot(n, []))
+                    talks_again(mut a, n)
+                    "Your review of #{n} is sent"
+                },
+                "merge" => "Merged #{n}{a.reads.get(n).map(|r| " into {r.0.pull.base}") ?? ""}",
+                _ => "Sent",
+            }
+        },
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
         Trouble(s) => {
             // a folder that was asked for did not open
@@ -4834,3 +5215,124 @@ test "pull requests: the list, one of them, and its files" {
     t.tell(Unread(7, "no network"))
     assert_eq(status(t.state), "no network")
 }
+
+// A window with #7, which was read, and one line of it changed.
+fn reading(author: Str, state: Str) -> (ui.Trial[App, Msg], pulls.Whole) {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "topic", commit: "c" }, remotes: ["origin"] }))
+    t.tell(Show(Source))
+    assert(t.choose("Pull Requests"))
+    let one = pulls.made_up(7, "Faster", author, "topic")
+    t.tell(Pulls(Ok(pulls.List_ { me: "ana", repo: "a/b", all: [one] })))
+    assert(t.choose("#7 Faster"))
+    let whole = pulls.Whole { pull: one, me: "ana", repo: "a/b", remote: "origin", body: "Why it is", commits: 2, came: 1, gone: 1, state: state, tip: "", ways: ["merge", "squash"], talk: [], reviews: [], threads: [], runs: [] }
+    t.tell(PullRead(whole, 0))
+    t.tell(Touched("#7", [changed("x.go", Modified)]))
+    assert(t.choose("x.go"))
+    give(mut t, [doc.section("x.go", "x.go", "M", "a\nb\n".to_bytes(), "a\nc\n".to_bytes())])
+    (t, whole)
+}
+
+test "a pull request is created" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "topic", commit: "c" }, remotes: ["origin"] }))
+    t.tell(ToPropose)
+    assert_eq(t.state.asks.last(), Some(Hub("start", 0, [])))
+    let s = pulls.Start { base: "main", bases: ["main", "old"], head: "topic", to: "origin", title: "Topic", body: "- One", commits: 2, same: true, there: 0 }
+    // nothing to propose
+    t.tell(Started({ s with commits: 0 }))
+    assert_eq(status(t.state), "topic has no commits that main has not")
+    t.tell(Started({ s with head: "main" }))
+    assert(question_of(t).contains("a branch of their own"))
+    t.tell(All([]))
+    t.tell(Started(s))
+    assert_eq(t.state.tabs.last().map(|x| x.of), Some(Letter(Proposal)))
+    assert_eq(letter_text(t.state, Proposal), "Topic\n\n- One\n")
+    // asked first, and into another branch
+    let before = t.state.asks.len()
+    t.tell(SaveThis)
+    assert(question_of(t).contains("Create a pull request into main?"))
+    assert_eq(t.state.asks.len(), before)
+    t.tell(Onto("old"))
+    assert(question_of(t).contains("into old?"))
+    t.tell(Propose(true))
+    assert_eq(t.state.asks.last(), Some(Hub("create", 0, [("title", json.Value.Str("Topic")), ("body", json.Value.Str("- One")), ("base", json.Value.Str("old")), ("draft", json.Value.Bool(true))])))
+    // what was written stays when it fails
+    t.tell(Halted("create", "no network"))
+    assert(t.state.tabs.any(|x| x.of == Letter(Proposal)))
+    t.tell(Propose(false))
+    t.tell(Asked("create", 9))
+    assert(!t.state.tabs.any(|x| x.of == Letter(Proposal)))
+    assert_eq(t.state.tabs.last().map(|x| x.of), Some(Pull(9)))
+}
+
+test "a review: comments that wait, and are sent together" {
+    let (first, _) = reading("bob", "clean")
+    let mut t = first
+    let note = pulls.Note { path: "x.go", old: false, line: 2, body: "", sha: "777" }
+    t.tell(Post(Remarking(7, note), "why c?"))
+    let wrote = { note with body: "why c?" }
+    assert_eq(t.state.asks.last(), Some(Jot(7, [wrote])))
+    assert("{board(t.state)}".contains("why c?"))
+    assert("{board(t.state)}".contains("Not sent yet"))
+    // changed, not added to
+    t.tell(Post(Remarking(7, wrote), "why not b?"))
+    assert_eq(t.state.notes.get(7).map(|n| n.map(|x| x.body)), Some(["why not b?"]))
+    t.tell(ToReview(7))
+    let q = question_of(t)
+    assert(q.contains("with 1 comment") && q.contains("Approve") && q.contains("Ask for changes"))
+    t.tell(Post(Verdict(7, "APPROVE"), "Good"))
+    assert_eq(t.state.asks.last(), Some(Hub("review", 7, [("event", json.Value.Str("APPROVE")), ("body", json.Value.Str("Good")), ("sha", json.Value.Str("777")), ("comments", pulls.notes_to([{ note with body: "why not b?" }]))])))
+    // it failed: all of it is still there
+    t.tell(Halted("review", "no network"))
+    assert_eq(t.state.notes.get(7).map(|n| n.len()), Some(1))
+    assert("{t.state.tabs.map(|x| x.of)}{question_of(t)}".contains("Verdict"))
+    t.tell(Post(Verdict(7, "APPROVE"), "Good"))
+    t.tell(Asked("review", 7))
+    assert_eq(t.state.notes.get(7), None)
+    assert(t.state.asks.contains(Jot(7, [])))
+    assert(!"{board(t.state)}".contains("Not sent yet"))
+    // one taken back
+    t.tell(Noted(7, [wrote]))
+    assert("{board(t.state)}".contains("why c?"))
+    t.tell(Forego(7, wrote))
+    assert(!"{board(t.state)}".contains("why c?"))
+    // nobody approves their own
+    let (own, _) = reading("ana", "clean")
+    let mut o = own
+    o.tell(ToReview(7))
+    assert(!question_of(o).contains("Approve"))
+}
+
+test "a pull request is merged only after a yes" {
+    let (first, whole) = reading("bob", "clean")
+    let mut t = first
+    let merges = |a: App| a.asks.filter(|k| "{k}".starts_with("Hub(\"merge\"")).len()
+    t.tell(ToMerge(7))
+    let q = question_of(t)
+    assert(q.contains("Merge #7 into main of a/b?") && q.contains("its 2 commits into one"))
+    assert_eq(merges(t.state), 0)
+    // Return alone takes no step that cannot be undone
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((merges(t.state), t.state.over.is_none()), (0, true))
+    t.tell(ToMerge(7))
+    t.tell(MergeIt(7, "squash"))
+    assert_eq(t.state.asks.last(), Some(Hub("merge", 7, [("how", json.Value.Str("squash")), ("sha", json.Value.Str(whole.pull.sha))])))
+    t.tell(Asked("merge", 7))
+    assert_eq(status(t.state), "Merged #7 into main")
+    for (w, why) in [({ whole with state: "dirty" }, "conflicts with main"), ({ whole with pull: { whole.pull with draft: true } }, "draft"), ({ whole with ways: [] }, "can't merge in a/b")] {
+        t.tell(PullRead(w, 0))
+        t.tell(ToMerge(7))
+        assert(question_of(t).contains(why))
+        assert(!question_of(t).contains("MergeIt"))
+        t.tell(All([]))
+    }
+    t.tell(InOwnTree(7))
+    assert("{t.state.asks.last()}".contains("Apart("))
+    t.tell(Parted("topic"))
+    assert_eq(t.state.doing == "fetch", false)
+}
+
+fn question_of(t: ui.Trial[App, Msg]) -> Str { "{t.state.over}" }

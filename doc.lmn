@@ -39,6 +39,8 @@ pub struct Talk {
     pub shut: Bool,
     // who said it and when, and what
     pub words: List[(Str, Str)],
+    // what can be done about it, each after the other with a tab between
+    pub foot: Str,
 }
 
 fn longest() -> Int { 20 * 1024 * 1024 }
@@ -206,8 +208,15 @@ pub enum Row {
     // for the file as a whole
     Choose(Int, Int),
     // a line of a conversation: its section, which of the section's it is, on
-    // which side, and the text, which is a name where it begins
-    Remark(Int, Int, Bool, Bool, Str),
+    // which side, and the text
+    Remark(Int, Int, Bool, Part, Str),
+}
+
+// Of a conversation: who says something, what, and what can be done about it.
+pub enum Part {
+    Who,
+    What,
+    Foot,
 }
 
 pub struct Layout {
@@ -324,16 +333,17 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
 
 // The rows of a conversation.
 fn say(i: Int, t: Int, x: Talk, look: Look, mut rows: List[Row]) {
-    let add = |named: Bool, text: Str, mut rows: List[Row]| rows.push(Remark(i, t, x.old, named, text))
+    let add = |part: Part, text: Str, mut rows: List[Row]| rows.push(Remark(i, t, x.old, part, text))
     if x.shut != look.turned.contains(x.id) {
         let (who, text) = x.words[0]
-        add(true, "▸ {who}: {fold(text, look.room).first() ?? ""}{if x.words.len() > 1 { " (and {x.words.len() - 1} more)" } else { "" }}", mut rows)
+        add(Who, "▸ {who}: {fold(text, look.room).first() ?? ""}{if x.words.len() > 1 { " (and {x.words.len() - 1} more)" } else { "" }}", mut rows)
         return
     }
     for (who, text) in x.words {
-        add(true, who, mut rows)
-        for line in fold(text, look.room) { add(false, line, mut rows) }
+        add(Who, who, mut rows)
+        for line in fold(text, look.room) { add(What, line, mut rows) }
     }
+    if x.foot != "" { add(Foot, x.foot, mut rows) }
 }
 
 // A text in lines of so many letters, broken between words where it can be.
@@ -499,13 +509,13 @@ test "a file that is written in" {
 }
 
 test "what is said about lines" {
-    let talk = |id: Int, old: Bool, line: Int, shut: Bool| Talk { id: id, old: old, line: line, shut: shut, words: [("ana", "one two"), ("bob", "x\ny")] }
+    let talk = |id: Int, old: Bool, line: Int, shut: Bool| Talk { id: id, old: old, line: line, shut: shut, words: [("ana", "one two"), ("bob", "x\ny")], foot: "Reply…" }
     let s = section("a.txt", "a.txt", "M", some_lines(20, -1), some_lines(20, 10))
     let l = layout([{ s with talks: [talk(1, true, 10, false), talk(2, false, 9, true)] }], plain(true))
     // the head, a gap, three lines, the shut one, the change, the open one
     assert_eq(l.rows[4], Same(0, 9, 9))
-    assert_eq(l.rows[5], Remark(0, 1, false, true, "▸ ana: one two (and 1 more)"))
-    assert_eq(l.rows.skip(7).take(5), [Remark(0, 0, true, true, "ana"), Remark(0, 0, true, false, "one two"), Remark(0, 0, true, true, "bob"), Remark(0, 0, true, false, "x"), Remark(0, 0, true, false, "y")])
+    assert_eq(l.rows[5], Remark(0, 1, false, Who, "▸ ana: one two (and 1 more)"))
+    assert_eq(l.rows.skip(7).take(6), [Remark(0, 0, true, Who, "ana"), Remark(0, 0, true, What, "one two"), Remark(0, 0, true, Who, "bob"), Remark(0, 0, true, What, "x"), Remark(0, 0, true, What, "y"), Remark(0, 0, true, Foot, "Reply…")])
     // one that is far from the changes has its lines shown
     let far = layout([{ s with talks: [talk(1, false, 2, false)] }], plain(true))
     assert(!far.rows.take(10).any(|r| match r {

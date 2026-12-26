@@ -65,8 +65,9 @@ enum Task {
     Turn(Str, Str),
     // something of GitHub, about the pull request with this number
     Ask(Str, Int, List[(Str, json.Value)]),
-    // a pull request's commits
+    // a pull request's commits, and a branch for it
     Bring(pulls.Whole),
+    Part(pulls.Whole),
 }
 
 // What does it: git, or what asks GitHub.
@@ -87,6 +88,7 @@ pub fn sent(j: Job) -> json.Value {
         }, how)],
         Turn(name, from) => [s("what", "switch"), s("to", name), s("from", from)],
         Ask(what, n, more) => [s("what", what), json.field("id", json.Value.Int(n))] + more.map(|f| json.field(f.0, f.1)),
+        Part(w) => [s("what", "part"), json.field("id", json.Value.Int(w.pull.number)), s("remote", w.remote), s("head", w.pull.head), b("same", w.pull.from == w.repo)],
         Bring(w) => [s("what", "bring"), json.field("id", json.Value.Int(w.pull.number)), s("remote", w.remote), s("base", w.pull.base), s("head", w.pull.sha), s("tip", w.tip)],
         Commit(c) => {
             let cut = c.who.index_of("<") ?? c.who.len()
@@ -120,6 +122,15 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
     match j.what {
         Other(..) | Turn(..) => {},
         Ask(what, n, _) => { return told_by_hub(mut d, j, what, n, came, inbox) },
+        Part(_) => {
+            if d.at == j.at {
+                inbox.send(match came {
+                    Ok(v) => app.Msg.Parted(v.as_str() ?? ""),
+                    Err(e) => app.Msg.Halted("fetch", e),
+                })
+            }
+            return
+        },
         Bring(w) => { return brought(mut d, j, w, came, inbox) },
         Learn => {
             // the folder can be another by now
@@ -152,9 +163,12 @@ fn told_by_hub(mut d: Desk, j: Job, what: Str, n: Int, came: Result[json.Value, 
         ("read", Ok(v)) => if here {
             let w = pulls.whole(v)
             if d.hub.brought.get(n) != Some((w.pull.sha, w.tip)) { d.jobs.push(Job { at: d.at, what: Bring(w) }) }
+            // what was written about it and not sent is on the disk
+            if d.hub.brought.get(n).is_none() && let Some(r) = d.repo && let Ok(s) = r.shared().read(notes_at(n)) && let Ok(x) = json.parse(s) { inbox.send(app.Msg.Noted(n, pulls.notes_from(x))) }
             inbox.send(app.Msg.PullRead(w, d.clock.now_ms().value()))
         },
         ("read", Err(e)) => if here { inbox.send(app.Msg.Unread(n, e)) },
+        ("start", Ok(v)) => if here { inbox.send(app.Msg.Started(pulls.start(v))) },
         (_, Ok(v)) => {
             // it is another one now
             d.hub.asked = map()
@@ -193,6 +207,19 @@ fn tend(mut self: Desk) {
         self.hub.asked[n] = now
         self.jobs.push(Job { at: self.at, what: Ask(if n == 0 { "list" } else { "read" }, n, []) })
     }
+}
+
+// Where in git's folder a review waits until it is sent.
+fn notes_at(n: Int) -> Str { "limen-code/review-{n}.json" }
+
+fn jot(d: Desk, r: git.Repo, n: Int, notes: List[pulls.Note]) -> Result[(), Str] {
+    let w = r.place(d.held, "")?
+    let bad = |e: IoError| "Your comments are not kept: {e.message()}"
+    if notes.is_empty() {
+        return if w.shared.exists(notes_at(n)) { w.shared.remove(notes_at(n)).map_error(bad) } else { Ok(()) }
+    }
+    if !w.shared.is_dir("limen-code") { w.shared.make_dir("limen-code").map_error(bad)? }
+    w.shared.write(notes_at(n), json.stringify(pulls.notes_to(notes))).map_error(bad)
 }
 
 fn learn(mut self: Desk) {
@@ -565,6 +592,13 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         Hub(what, n, more) => {
             d.jobs.push(Job { at: d.at, what: Ask(what, n, more) })
             return Ok(())
+        },
+        Apart(w) => {
+            d.jobs.push(Job { at: d.at, what: Part(w) })
+            return Ok(())
+        },
+        Jot(n, notes) => {
+            return if let Some(r) = d.repo { jot(d, r, n, notes) } else { Ok(()) }
         },
         Look => d.tend(),
         _ => {},

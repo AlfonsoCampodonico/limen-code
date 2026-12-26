@@ -38,9 +38,13 @@ pub fn answer(exec: Exec, scratch: (Str, Fs), ask: json.Value, say: fn(Str)) -> 
     match text(ask, "what") {
         "list" => pulls(exec, home),
         "read" => read(exec, home, n),
+        "start" => start(exec, home, text(ask, "at")),
         "create" => {
+            // its branch goes there first, as it is here, and never by force
+            let (own, branch) = publish(exec, home, text(ask, "at"), say)?
             say("Creating a pull request…")
-            send("POST", "pulls", [s("title"), s("body"), s("head"), s("base"), json.field("draft", ask.get("draft") ?? json.Value.Bool(false))])
+            let head = if own.name == home.name { branch } else { "{own.name.split("/")[0]}:{branch}" }
+            send("POST", "pulls", [s("title"), s("body"), json.field("head", json.Value.Str(head)), s("base"), json.field("draft", ask.get("draft") ?? json.Value.Bool(false))])
         },
         // all of a review at once, about the commit that was read
         "review" => {
@@ -209,6 +213,86 @@ fn read(exec: Exec, home: Home, n: Int) -> Result[json.Value, Str] {
     Ok(json.Value.Obj(named(home) + [json.field("pull", pull)] + some))
 }
 
+// ---------- a new one ----------
+
+// Where the branch that is checked out goes, by its name: where git would push
+// it, and else where the folder was cloned from.
+fn own(exec: Exec, home: Home, at: Str) -> Result[(Home, Str), Str] {
+    let said = |args: List[Str]| gitwork.run(exec, at, args).map(|r| if r.good { r.out.trim() } else { "" }) ?? ""
+    let branch = said(["symbolic-ref", "--short", "--quiet", "HEAD"])
+    if branch == "" { return Err("No branch is checked out") }
+    let known = ["branch.{branch}.pushRemote", "remote.pushDefault", "branch.{branch}.remote"].map(|k| said(["config", "--get", k])) + ["origin", home.remote]
+    for remote in known {
+        if remote == "" || remote == "." || remote.starts_with("-") { continue }
+        if let Some((host, name)) = place(said(["remote", "get-url", "--push", remote])) {
+            if host == home.host { return Ok((Home { remote: remote, host: host, name: name }, branch)) }
+        }
+    }
+    Err("No remote of {branch} is on {home.host}")
+}
+
+fn publish(exec: Exec, home: Home, at: Str, say: fn(Str)) -> Result[(Home, Str), Str] {
+    let (to, branch) = own(exec, home, at)?
+    say("Pushing {branch}…")
+    let r = gitwork.run(exec, at, ["push", "--quiet", "--set-upstream", to.remote, "refs/heads/{branch}:refs/heads/{branch}"])?
+    if r.good { Ok((to, branch)) } else { Err("{branch} was not pushed to {to.remote}\n{r.said}") }
+}
+
+// What a new pull request can begin with: what it is for, and a text from the
+// repository's template or from the commits.
+fn start(exec: Exec, home: Home, at: Str) -> Result[json.Value, Str] {
+    let (to, branch) = own(exec, home, at)?
+    let git = |args: List[Str]| gitwork.run(exec, at, args).map(|r| if r.good { r.out } else { "" }) ?? ""
+    let owner = to.name.split("/")[0]
+    let some = together([
+        ("repo", || gh(exec, home, "", ["--jq", "\{base:.default_branch\}"])),
+        ("there", || gh(exec, home, "pulls?state=open&head={escaped("{owner}:{branch}")}", ["--jq", "[.[].number]"])),
+    ])?
+    let v = json.Value.Obj(some)
+    let base = v.get("repo").map(|r| text(r, "base")) ?? ""
+    let bases = git(["for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/{home.remote}/"]).lines().filter(|b| b != "" && b != "HEAD" && b != branch)
+    let log = git(["log", "--reverse", "--no-merges", "-n", "100", "--format=%s%x1f%b%x1e", "refs/remotes/{home.remote}/{base}..HEAD"])
+    let commits = log.split("\u{1e}").map(|c| c.trim()).filter(|c| c != "").map(|c| {
+        let p = c.split("\u{1f}")
+        (p[0].trim(), (p.get(1) ?? "").trim())
+    })
+    let is_template = |p: Str| {
+        let low = p.to_lower()
+        [".github/", "docs/", ""].any(|d| low == "{d}pull_request_template.md")
+    }
+    let template = match git(["ls-tree", "--name-only", "HEAD", "./", ".github/", "docs/"]).lines().find(|p| is_template(p)) {
+        Some(p) => git(["show", "HEAD:{p}"]).trim(),
+        None => "",
+    }
+    let (title, body) = first_words(branch, commits)
+    let s = |key: Str, of: Str| json.field(key, json.Value.Str(of))
+    Ok(json.Value.Obj([
+        s("base", base),
+        s("head", branch),
+        s("to", to.remote),
+        s("title", title),
+        s("body", if template != "" { template } else { body }),
+        json.field("bases", json.Value.Arr(bases.map(|b| json.Value.Str(b)))),
+        json.field("commits", json.Value.Int(commits.len())),
+        json.field("same", json.Value.Bool(to.name == home.name)),
+        json.field("there", json.Value.Int(v.get("there").flat_map(|x| x.at(0)).flat_map(|x| x.as_int()) ?? 0)),
+    ]))
+}
+
+// As `gh pr create --fill` has it: a commit's own words, or the branch's name
+// and a line for each commit.
+fn first_words(branch: Str, commits: List[(Str, Str)]) -> (Str, Str) {
+    if commits.len() == 1 { return commits[0] }
+    let words = branch.slice((branch.last_index_of("/") ?? -1) + 1, branch.len()).replace("-", " ").replace("_", " ")
+    let c = words.chars()
+    ("{c.take(1).join("").to_upper()}{c.skip(1).join("")}", commits.map(|x| "- {x.0}").join("\n"))
+}
+
+test "the first words of a new one" {
+    assert_eq(first_words("ana/fix-the-thing", [("One", "why"), ("Two", "")]), ("Fix the thing", "- One\n- Two"))
+    assert_eq(first_words("x", [("One", "why")]), ("One", "why"))
+}
+
 // A branch's name in an address.
 fn escaped(s: Str) -> Str {
     s.chars().map(|c| match c {
@@ -218,6 +302,7 @@ fn escaped(s: Str) -> Str {
         " " => "%20",
         "&" => "%26",
         "+" => "%2B",
+        ":" => "%3A",
         _ => c,
     }).join("")
 }

@@ -54,8 +54,12 @@ Apple silicon comes first.
 - **Pull requests** from GitHub, in Source Control: your branch's first, then those
   that wait for your review, your own and the others, with their checks. A press
   shows what one says as a page, and its files side by side against the commit
-  its branch started from, with what people said under the lines they mean. It
-  takes GitHub's [`gh`](https://cli.github.com), signed in.
+  its branch started from, with what people said under the lines they mean.
+  *Create Pull Request…* writes one from your branch's commits or the
+  repository's template, and pushes the branch. ⌥⌘M comments on a line: comments
+  wait until *Finish Review…* sends them together, with your yes or no. *Reply…*,
+  *Merge…*, which asks first, and *Open in New Worktree* are in the Pull Request
+  menu too. It takes GitHub's [`gh`](https://cli.github.com), signed in.
 - **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
   Mac under the worktree they are in, first where one waits for you, and then
   those of today. A press shows what was said as a page that follows along, with
@@ -89,8 +93,11 @@ start `git`, `gh`, `claude`, `codex`, `opencode` and what shows a notification, 
 nothing else, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
 [hubwork.lmn](hubwork.lmn) and [replies.lmn](replies.lmn) know, not for a command.
 GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
-is asked only while the list or a pull request shows, and then once a minute. An agent that you reply
-to goes on as it does in a terminal, with the permissions you gave it there.
+is asked only while the list or a pull request shows, and then once a minute, and
+told only what you send: a new pull request, a reply, a review or a merge.
+A branch is pushed for it as it is, never by force. Comments that you have not sent
+are kept in `.git/limen-code`, and nowhere else. An agent that you reply to goes
+on as it does in a terminal, with the permissions you gave it there.
 
 Of an agent the window reads the files of its sessions, and nothing before you pick
 the folder they are in: `~/.claude`, `~/.codex` or `~/.local/share/opencode`
