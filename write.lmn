@@ -77,6 +77,14 @@ fn keep(w: Where, id: Bytes, whole: Bytes) -> Result[(), Str] {
     put_file(w.shared, beside, path, small)
 }
 
+// Has a file of another program's, such as Git LFS, in the git data, unless it
+// is there.
+pub fn beside(w: Where, path: Str, data: Bytes) -> Result[(), Str] {
+    if w.shared.exists(path) { return Ok(()) }
+    make_folders(w.shared, path)?
+    put_file(w.shared, "{path}.{w.tag}", path, data.to_str())
+}
+
 // Writes a file under one name and moves it to another.
 fn put_file(fs: Fs, beside: Str, path: Str, text: Str) -> Result[(), Str] {
     if let Err(e) = fs.write(beside, text) {
@@ -166,6 +174,9 @@ pub fn open(w: Where) -> Result[Stage, Str] {
 }
 
 // Whether nothing is in it.
+// An index of its own, to make a tree with.
+pub fn blank(w: Where) -> Stage { Stage { w: w, version: 2, files: [], trees: map(), undo: bytes([]) } }
+
 pub fn is_empty(self: Stage) -> Bool { self.files.is_empty() }
 
 // What the index says of a file: one, or up to three sides of a conflict.
@@ -380,7 +391,7 @@ fn without(b: Bytes, at: Int, end: Int, wide: Int, under: Str, stale: Map[Str, B
 }
 
 fn read_index(w: Where) -> Result[Stage, Str] {
-    let mut s = Stage { w: w, version: 2, files: [], trees: map(), undo: bytes([]) }
+    let mut s = blank(w)
     if !w.git.exists("index") { return Ok(s) }
     let info = told(w.git.info("index"), "index")?
     let b = (told(w.git.read("index"), "index")?).to_bytes()
@@ -831,7 +842,7 @@ pub fn value(w: Where, name: Str) -> Result[Option[Bytes], Str] {
 // Keeps a commit and moves the branch to it, or HEAD when it is on none.
 // `was` is what `head` gave when the work began: when the branch is somewhere
 // else by now nothing is moved. To replace the last commit give its parents.
-pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head) -> Result[Bytes, Str] {
+pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, committer: Person, message: Str, was: Head, note: Str = "") -> Result[Bytes, Str] {
     if message.contains(bytes([0]).to_str()) { return Err("a message cannot have a zero byte in it") }
     for p in [author, committer] {
         if bare(p.name) == "" { return Err("a commit needs the name of who makes it") }
@@ -842,7 +853,7 @@ pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, commi
     let id = object(w, "commit", text.to_bytes())?
     let what = if was.id.is_none() { "commit (initial)" } else if parents.get(0) != was.id { "commit (amend)" } else { "commit" }
     let what = if parents.len() > 1 && what == "commit" { "commit (merge)" } else { what }
-    let note = "{what}: {message.lines().get(0) ?? ""}"
+    let note = if note != "" { note } else { "{what}: {message.lines().get(0) ?? ""}" }
     let now = head(w)?
     if now.branch != was.branch { return Err("HEAD was moved by someone else meanwhile; nothing was committed") }
     if was.branch == "" {
@@ -858,12 +869,53 @@ pub fn commit(w: Where, tree: Bytes, parents: List[Bytes], author: Person, commi
 // Makes a branch, which must not be there yet.
 pub fn branch(w: Where, name: Str, at: Bytes, who: Person, note: Str) -> Result[(), Str] {
     if !is_branch(name) { return Err("`{name}` cannot be the name of a branch") }
-    let full = "refs/heads/{name}"
+    room_for(w, "refs/heads/{name}")?
+    move_ref(w, w.shared, "refs/heads/{name}", None, at, who, note)
+}
+
+// Moves any ref, such as `refs/remotes/origin/main`, or makes it where `was`
+// is `None`. Of tags git keeps no history.
+pub fn set_ref(w: Where, full: Str, was: Option[Bytes], to: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if !is_ref(full) { return Err("`{full}` cannot be the name of a ref") }
+    if was.is_none() { room_for(w, full)? }
+    let logs = full.starts_with("refs/heads/") || full.starts_with("refs/remotes/") || full.starts_with("refs/notes/")
+    move_ref({ w with log: w.log && logs }, w.shared, full, was, to, who, note)
+}
+
+// Has one ref be what another is at, as `refs/remotes/origin/HEAD` is.
+pub fn point_ref(w: Where, full: Str, to: Str, was: Option[Bytes], id: Bytes, who: Person, note: Str) -> Result[(), Str] {
+    if !is_ref(full) || !is_ref(to) { return Err("`{full}` cannot be the name of a ref") }
+    room_for(w, full)?
+    make_folders(w.shared, full)?
+    lock(w.shared, full)?
+    let done = put_file(w.shared, "{full}.lock/new", full, "ref: {to}\n")
+    unlock(w.shared, full)
+    done?
+    add_log(w, w.shared, full, was, id, who, note)
+}
+
+// Removes any ref that is at `was`, and its history.
+pub fn unset_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
+    if !is_ref(full) { return Err("`{full}` cannot be the name of a ref") }
+    drop_ref(w, full, was)?
+    let _ = w.shared.remove("logs/{full}")
+    tidy_folders(w.shared, "logs/{full}", "logs/{top(full)}")
+    Ok(())
+}
+
+// `refs/heads` of `refs/heads/a/b`, which stays when it is empty.
+fn top(full: Str) -> Str { full.split("/").take(2).join("/") }
+
+pub fn is_ref(full: Str) -> Bool { full.starts_with("refs/") && full.split("/").len() > 2 && is_branch(full) }
+
+// Whether a ref can be made, as none can be a folder of others.
+fn room_for(w: Where, full: Str) -> Result[(), Str] {
+    let short = |name: Str| if name.starts_with("refs/heads/") { name.slice(11, name.len()) } else { name }
     for l in (w.shared.read("packed-refs") ?? "").lines() {
         let other = l.slice((l.index_of(" ") ?? -1) + 1, l.len())
-        if other.starts_with("{full}/") || full.starts_with("{other}/") { return Err("there is a branch {other.slice(11, other.len())}, so there cannot be one called {name}") }
+        if other.starts_with("{full}/") || full.starts_with("{other}/") { return Err("there is a branch {short(other)}, so there cannot be one called {short(full)}") }
     }
-    move_ref(w, w.shared, full, None, at, who, note)
+    Ok(())
 }
 
 // Has HEAD be on a branch, `refs/heads/main`, or with "" on none but at a
@@ -891,6 +943,31 @@ pub fn advance(w: Where, was: Head, to: Bytes, who: Person, note: Str) -> Result
     add_log(w, w.git, "HEAD", was.id, to, who, note)
 }
 
+// Says that a merge with these commits is on its way, for `git status` and for
+// the commit that ends it.
+pub fn begin_merge(w: Where, others: List[Bytes], message: Str, no_ff: Bool) -> Result[(), Str] {
+    put_file(w.git, "MERGE_MSG.lock{w.tag}", "MERGE_MSG", message)?
+    put_file(w.git, "MERGE_MODE.lock{w.tag}", "MERGE_MODE", if no_ff { "no-ff" } else { "" })?
+    put_file(w.git, "MERGE_HEAD.lock{w.tag}", "MERGE_HEAD", others.map(|id| "{hex.encode(id)}\n").join(""))
+}
+
+// The commits that a merge on its way is with.
+pub fn merging(w: Where) -> List[Bytes] {
+    (w.git.read("MERGE_HEAD") ?? "").lines().filter(|l| l != "").map(|l| hex.decode(l.trim()) ?? bytes([]))
+}
+
+pub fn end_merge(w: Where) {
+    // the one that says there is a merge goes first
+    for name in ["MERGE_HEAD", "MERGE_MODE", "MERGE_MSG", "AUTO_MERGE", "MERGE_RR", "SQUASH_MSG"] {
+        if w.git.exists(name) {
+            let _ = w.git.remove(name)
+        }
+    }
+}
+
+// Remembers where HEAD was, as git does before a merge.
+pub fn keep_head(w: Where, id: Bytes) -> Result[(), Str] { put_file(w.git, "ORIG_HEAD.lock{w.tag}", "ORIG_HEAD", "{hex.encode(id)}\n") }
+
 // Removes a branch that is at `was`, its history and its settings. Whether
 // its commits are anywhere else is for the caller to look at.
 pub fn drop_branch(w: Where, name: Str, was: Bytes) -> Result[(), Str] {
@@ -908,7 +985,7 @@ fn drop_ref(w: Where, full: Str, was: Bytes) -> Result[(), Str] {
     let done = drop_locked(w, full, was)
     unlock(w.shared, full)
     done?
-    tidy_folders(w.shared, full, "refs/heads")
+    tidy_folders(w.shared, full, top(full))
     Ok(())
 }
 
@@ -991,7 +1068,19 @@ pub fn rename_branch(w: Where, old: Str, new: Str, who: Person) -> Result[(), St
 pub fn follow(w: Where, name: Str, remote: Str, theirs: Str) -> Result[(), Str] {
     edit_config(w, |text| {
         let rest = section(text, "branch", name, None)
-        "{rest}{if rest == "" || rest.ends_with("\n") { "" } else { "\n" }}[branch \"{escaped(name)}\"]\n\tremote = {remote}\n\tmerge = {theirs}\n"
+        // what else is said of it stays
+        let mut own = ""
+        let mut inside = false
+        for l in text.lines() {
+            let t = l.trim()
+            if t.starts_with("[") {
+                inside = t == "[branch \"{escaped(name)}\"]"
+                continue
+            }
+            let key = t.slice(0, t.index_of("=") ?? t.len()).trim().to_lower()
+            if inside && t != "" && key != "remote" && key != "merge" { own = own + l + "\n" }
+        }
+        "{rest}{if rest == "" || rest.ends_with("\n") { "" } else { "\n" }}[branch \"{escaped(name)}\"]\n\tremote = {remote}\n\tmerge = {theirs}\n{own}"
     })
 }
 
@@ -1003,7 +1092,7 @@ fn edit_config(w: Where, change: fn(Str) -> Str) -> Result[(), Str] {
     lock(w.shared, "config")?
     let done = match w.shared.read("config") {
         // in its place, for it to stay readable to no more people than it was
-        Ok(text) => told(w.shared.write("config", change(text)), "config"),
+        Ok(whole) => told(w.shared.write("config", change(whole)), "config"),
         Err(e) => Err("config: {e.message()}"),
     }
     unlock(w.shared, "config")
@@ -1150,6 +1239,8 @@ pub struct Plan {
     pub files: List[File],
     // makes a symbolic link in a folder, if that can be done
     pub link: Option[fn(Fs, Str, Str) -> Result[(), Str]],
+    // a file as it is to be on the disk, from its path and its object
+    pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
     pub who: Person,
 }
 
@@ -1236,7 +1327,7 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
         if f.mode == module_mode() { make_folders(p.to, "{f.path}/x")? }
     }
     let done = group g {
-        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p.to, piece, read)) }
+        for piece in p.files.filter(|f| f.mode >> 12 == 8).chunks(256) { g.go(|| fill(p, piece, read)) }
     }
     let mut puts: List[Put] = []
     for part in done { puts = puts + part? }
@@ -1265,11 +1356,12 @@ fn fill_tree(w: Where, p: Plan, read: fn(List[Bytes]) -> Result[List[Bytes], Str
     told(git.remove("locked"), "locked")
 }
 
-fn fill(to: Fs, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[Put], Str] {
+fn fill(p: Plan, files: List[File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[List[Put], Str] {
+    let to = p.to
     let data = read(files.map(|f| f.id))?
     let mut out: List[Put] = []
     for (k, f) in files.with_index() {
-        told(to.write(f.path, data[k].to_str()), f.path)?
+        told(to.write(f.path, ((p.smudge)(f.path, data[k])?).to_str()), f.path)?
         if f.mode == file_mode(true) { told(to.set_executable(f.path, true), f.path)? }
         let info = told(to.info(f.path), f.path)?
         out.push(Put { path: f.path, mode: f.mode, id: f.id, seen: Seen { size: info.size, modified_ms: info.modified_ms.value(), fresh: false } })

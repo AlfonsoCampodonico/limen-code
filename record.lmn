@@ -602,6 +602,7 @@ pub fn add_tree(mut r: git.Repo, p: Place, branch: Str, path: Str) -> Result[Str
             files: files,
             link: Some(|fs: Fs, at: Str, to: Str| link_to(fs, at, to).map_error(|e| "{at}: {e.message()}")),
             who: me(r, p, ""),
+            smudge: |_, b| Ok(b),
         }, read),
         Err(e) => Err(e),
     }
@@ -702,10 +703,11 @@ pub fn switch(mut r: git.Repo, p: Place, name: Str, from: Str) -> Result[Move, S
             link: Some(|fs: Fs, at: Str, to: Str| link_to(fs, at, to).map_error(|e| "{at}: {e.message()}")),
             modes: r.sees_runs(),
             here: "",
-            why_not: |_| "",
-            clean: |path, b| {
+            why_not: |_, _| "",
+            clean: |path, b, id| {
                 let mut m = own
-                m.cleaned(path, b, bytes([]))
+                let was = if id.is_empty() { bytes([]) } else { (read([id])?).get(0) ?? bytes([]) }
+                m.cleaned(path, b, was)
             },
             smudge: |_, b| Ok(b),
         }

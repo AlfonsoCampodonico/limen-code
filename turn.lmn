@@ -21,10 +21,11 @@ pub struct Tree {
     pub modes: Bool,
     // the folder it is done from, which stays though it be empty
     pub here: Str,
-    // why a file cannot be written here, or ""
-    pub why_not: fn(Str) -> Str,
-    // a file as git keeps it from how it is on the disk, and the other way
-    pub clean: fn(Str, Bytes) -> Result[Bytes, Str],
+    // why a file cannot be written here, from its path and its object, or ""
+    pub why_not: fn(Str, Bytes) -> Str,
+    // a file as git keeps it, from its path, how it is on the disk and what the
+    // index has of it, and the other way
+    pub clean: fn(Str, Bytes, Bytes) -> Result[Bytes, Str],
     pub smudge: fn(Str, Bytes) -> Result[Bytes, Str],
 }
 
@@ -43,6 +44,8 @@ pub struct Torn {
     // `None` for no file at all
     pub text: Option[Bytes],
     pub mode: Int,
+    // the file is right as it is on the disk, whatever was done to it since
+    pub stays: Bool,
 }
 
 // What a turn comes to.
@@ -128,6 +131,8 @@ pub fn look(w: write.Where, t: Tree, steps: List[Step]) -> Result[Turn, Str] { l
 // Whether there is to be a file at the end.
 fn is_there(self: Step) -> Bool { self.torn.map(|c| c.text.is_some()) ?? self.new.is_some() }
 
+fn stays(self: Step) -> Bool { self.torn.map(|c| c.stays) ?? false }
+
 fn is_same(k: write.Kept, f: Option[write.File]) -> Bool { f.map(|f| f.id == k.id && f.mode == k.mode) ?? false }
 
 fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result[Turn, Str] {
@@ -142,6 +147,10 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
         match here {
             // staged already, just as it is to be
             Some(k) if x.torn.is_none() && is_same(k, x.new) => { continue },
+            Some(k) if is_same(k, x.old) && x.stays() => {
+                out.steps.push(x)
+                continue
+            },
             Some(k) if is_same(k, x.old) => {
                 check.push(k)
                 going[x.path] = true
@@ -162,7 +171,7 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
         out.steps.push(x)
         if x.is_there() && (t.here == x.path || t.here.starts_with("{x.path}/")) && x.new.map(|f| f.mode != write.module_mode()) ?? true { out.refused.push((x.path, "is to be a file, and is the folder this was started in")) }
         if x.torn.is_none() && let Some(f) = x.new && f.mode >> 12 == 8 {
-            let why = (t.why_not)(x.path)
+            let why = (t.why_not)(x.path, f.id)
             if why != "" { out.refused.push((x.path, why)) }
         }
         if let Some(f) = x.new && f.mode == write.link_mode() && t.link.is_none() { out.refused.push((x.path, "is a symbolic link, which cannot be made here")) }
@@ -174,7 +183,7 @@ fn look_at(s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result
     out.changed = out.changed.sort()
     let mut met: Map[Str, Bool] = map()
     for x in out.steps {
-        if x.is_there() { in_the_way(s, t, going, x.path, mut met) }
+        if x.is_there() && !x.stays() { in_the_way(s, t, going, x.path, mut met) }
     }
     out.unknown = met.keys().sort()
     Ok(out)
@@ -208,9 +217,9 @@ fn is_changed(w: write.Where, t: Tree, k: write.Kept, item: path.Item) -> Bool {
     if !item.is_file || k.mode == write.link_mode() || t.modes && item.is_executable != (k.mode == write.file_mode(true)) { return true }
     if k.size != 0 && k.size == item.size & 0xffff_ffff && k.modified_ms == item.modified_ms.value() { return false }
     let Ok(text) = t.to.read(k.path) else { return true }
-    let raw = text.to_bytes()
-    if write.blob_name(w, raw) == k.id { return false }
-    (t.clean)(k.path, raw).map(|b| write.blob_name(w, b) != k.id) ?? true
+    // git does not look further than another size
+    if k.size != 0 && k.size != item.size & 0xffff_ffff { return true }
+    (t.clean)(k.path, text.to_bytes(), k.id).map(|b| write.blob_name(w, b) != k.id) ?? true
 }
 
 // Adds what is not in git where a new file is to be.
@@ -261,6 +270,49 @@ pub fn turn(w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
 fn turn_locked(mut s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -> Result[(), Str] {
     let plan = look_at(s, w, t, steps)?
     if !plan.can_go() { return Err(plan.why()) }
+    do_it(mut s, t, plan)
+}
+
+// Takes a worktree with a merge that is not finished back to a commit's files.
+// What is in conflict is written over; other changes stay, or it does nothing.
+pub fn back(w: write.Where, t: Tree, tree: Bytes) -> Result[(), Str] {
+    let mut s = write.open(w)?
+    let done = back_locked(mut s, w, t, tree)
+    if done.is_err() {
+        s.abandon()
+        return done
+    }
+    s.save()
+}
+
+fn back_locked(mut s: write.Stage, w: write.Where, t: Tree, tree: Bytes) -> Result[(), Str] {
+    let all = s.below("")
+    let torn = all.filter(|k| k.side != 0).map(|k| k.path).distinct()
+    s.change([], torn)?
+    let mut has: Map[Str, write.File] = map()
+    for k in all {
+        if k.side == 0 { has[k.path] = write.File { path: k.path, mode: k.mode, id: k.id } }
+    }
+    let mut steps: List[Step] = []
+    for f in write.files(w, tree, t.read)? {
+        let old = has.get(f.path)
+        has.remove(f.path)
+        if let Some(o) = old && o.id == f.id && o.mode == f.mode { continue }
+        steps.push(Step { path: f.path, old: old, new: Some(f), torn: None })
+    }
+    for f in has.values() { steps.push(Step { path: f.path, old: Some(f), new: None, torn: None }) }
+    let mut plan = look_at(s, w, t, steps.sort_by(|x| x.path))?
+    plan.unknown = plan.unknown.filter(|p| !torn.contains(p))
+    if !plan.can_go() { return Err(plan.why()) }
+    for p in torn {
+        if write.ends(p).any(|e| t.to.read_link(p.slice(0, e.0)).is_ok()) { continue }
+        if t.to.read_link(p).is_ok() || t.to.exists(p) && !t.to.is_dir(p) { write.told(t.to.remove(p), p)? }
+        write.tidy_folders(t.to, p, if p.starts_with("{t.here}/") { t.here } else { "" })
+    }
+    do_it(mut s, t, plan)
+}
+
+fn do_it(mut s: write.Stage, t: Tree, plan: Turn) -> Result[(), Str] {
     if plan.steps.is_empty() { return Ok(()) }
     // read before anything goes
     let mut make: List[(write.File, Option[Bytes])] = []
@@ -270,7 +322,7 @@ fn turn_locked(mut s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -
     for x in plan.steps {
         if let Some(torn) = x.torn {
             sides = sides + torn.sides
-            if let Some(b) = torn.text { make.push((write.File { path: x.path, mode: torn.mode, id: bytes([]) }, Some(b))) }
+            if !torn.stays && let Some(b) = torn.text { make.push((write.File { path: x.path, mode: torn.mode, id: bytes([]) }, Some(b))) }
         } else if let Some(f) = x.new {
             make.push((f, None))
         } else {
@@ -287,10 +339,10 @@ fn turn_locked(mut s: write.Stage, w: write.Where, t: Tree, steps: List[Step]) -
             }
             continue
         }
-        if x.old.is_some() { take_away(t, x)? }
+        if x.old.is_some() && !x.stays() { take_away(t, x)? }
     }
     for x in plan.steps {
-        if x.is_there() { make_way(t, x.path)? }
+        if x.is_there() && !x.stays() { make_way(t, x.path)? }
     }
     let mut last = ""
     for (f, _) in make {
@@ -348,9 +400,10 @@ fn fill(t: Tree, all: List[(write.File, Option[Bytes])]) -> Result[List[write.Pu
             Some(b) => b,
             None => {
                 k = k + 1
-                (t.smudge)(f.path, data[k - 1])?
+                data[k - 1]
             },
         }
+        let text = (t.smudge)(f.path, text)?
         write.told(t.to.write(f.path, text.to_str()), f.path)?
         if f.mode == write.file_mode(true) { write.told(t.to.set_executable(f.path, true), f.path)? }
         let info = write.told(t.to.info(f.path), f.path)?
