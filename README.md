@@ -19,8 +19,9 @@ Apple silicon comes first.
   meanwhile is not written over without asking.
 - **Git graph**: every branch, tag and merge as a tree. A press on a commit
   unfolds its message and files.
-- **Explorer** with every file of the folder in git's colours. A file shows
-  marks beside the lines that changed, and a press on one opens the diff.
+- **Explorer**, which a folder opens on, with every file in git's colours. A
+  file shows marks beside the lines that changed, and a press on one opens the
+  diff. **Source Control** (⌥⌘G) lists what changed, by folder.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.

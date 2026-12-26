@@ -278,7 +278,7 @@ pub fn first() -> App {
         log: [],
         log_ended: false,
         touched: map(),
-        side: Source,
+        side: Explorer,
         hidden: false,
         open: map(),
         shut: map(),
@@ -344,7 +344,7 @@ fn base(path: Str) -> Str {
 // leaves the name its room, as the system cuts the name and not the folder.
 fn beside(path: Str) -> Str {
     let all = folder(path).chars()
-    let room = 24 - base(path).chars().len()
+    let room = 17 - base(path).chars().len()
     if all.len() <= room { return folder(path) }
     if room < 6 { return "" }
     "…" + (all.len() - room + 1..<all.len()).map(|i| all[i]).join("")
@@ -353,7 +353,7 @@ fn beside(path: Str) -> Str {
 test "a long folder makes way for the file's name" {
     assert_eq(beside("src/a.lmn"), "src")
     assert_eq(beside("a.lmn"), "")
-    assert_eq(beside("test/run/quic-path/quic-path.lmn"), "…/quic-path")
+    assert_eq(beside("test/run/quic-path/path.lmn"), "…uic-path")
     assert_eq(beside("src/a_name_that_is_very_long.lmn"), "")
 }
 
@@ -373,9 +373,33 @@ pub fn letter(h: git.How) -> Str {
     }
 }
 
-fn file_line(c: git.Change) -> ui.Place {
-    let mark = letter(c.how)
-    ui.WithMenu(ui.Inked(draw.mark_ink(mark), ui.Counted(ui.Letters(mark), base(c.path), beside(c.path))))
+// The files that changed, under the folders they are in, for a name to have
+// the sidebar's whole width.
+fn by_folder(a: App, some: List[git.Change], steps: Int, key: Str, of: fn(git.Change) -> Target, mut out: List[(ui.Place, Act)]) {
+    let all = some.map(|c| (folder(c.path), c.path, c)).sort_by(|x| (x.0, x.1))
+    let mut last = ""
+    for (dir, _, c) in all {
+        let fold = "{key}:{dir}"
+        if dir != last { out.push((ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2)))), Turn(fold))) }
+        last = dir
+        if dir != "" && a.shut.contains(fold) { continue }
+        let mark = letter(c.how)
+        let line = ui.Place(ui.Letters(mark), base(c.path))
+        out.push((ui.WithMenu(ui.Under(if dir == "" { steps } else { steps + 1 }, ui.Inked(draw.mark_ink(mark), line))), To(of(c))))
+    }
+}
+
+// The last folders of a path, as many as have room.
+fn short(dir: Str, room: Int) -> Str {
+    let mut rest = dir
+    while rest.chars().len() > room && let Some(i) = rest.index_of("/") { rest = rest.slice(i + 1, rest.len()) }
+    if rest == dir { dir } else { "…/{rest}" }
+}
+
+test "a path is cut to its last folders" {
+    assert_eq(short("web/node_modules/@pierre/trees", 18), "…/@pierre/trees")
+    assert_eq(short("src/std", 18), "src/std")
+    assert_eq(short("a/cleanup-terminating-namespaces", 18), "…/cleanup-terminating-namespaces")
 }
 
 fn places(a: App) -> List[(ui.Place, Act)] {
@@ -410,7 +434,7 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         out.push((ui.Fold(open, ui.Section("{title} ({some.len()})")), Turn(title)))
         if !open { continue }
         if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
-        for c in some { out.push((file_line(c), To(Work(c.path, staged)))) }
+        by_folder(a, some, 0, title, |c| Work(c.path, staged), mut out)
     }
     if out.is_empty() {
         out.push((ui.Section(if !a.is_repo { "Not a git repository" } else if q != "" { "No such changes" } else { "No changes" }), Stay))
@@ -430,7 +454,7 @@ fn history(a: App, mut out: List[(ui.Place, Act)]) {
         let unfolded = a.open.contains(c.id)
         out.push((ui.WithMenu(ui.Fold(unfolded, ui.Noted(c.title, "{c.author}, {day(c)}, {c.id.slice(0, 7)}"))), Commit(c)))
         if unfolded {
-            for f in a.touched.get(c.id) ?? [] { out.push((ui.Under(1, file_line(f)), To(PartOf(c.id, f.path)))) }
+            by_folder(a, a.touched.get(c.id) ?? [], 1, c.id, |f| PartOf(c.id, f.path), mut out)
         }
     }
     if !a.log_ended && a.log.len() > 0 {
@@ -2481,7 +2505,7 @@ fn act_on(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, side: if is_repo { Source } else { Explorer }, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size }
         },
         Found(s) => found(mut a, s),
         FoundFiles(files) => { a.files = files },
@@ -2541,7 +2565,14 @@ fn text(n: Int, but: Int) -> Bytes {
     (0..<n).map(|i| if i % 50 == but { "changed {i}\n" } else { "line {i}\n" }).join("").to_bytes()
 }
 
+// With what changed in the sidebar.
 fn began() -> ui.Trial[App, Msg] {
+    let mut t = opened()
+    assert(t.click("Source Control"))
+    t
+}
+
+fn opened() -> ui.Trial[App, Msg] {
     let mut t = ui.start(first(), view, step)
     t.tell(Opened("demo", true))
     t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abc" }, changed: [changed("src/a.go", Modified), changed("b.yaml", Untracked)], files: ["b.yaml", "src/a.go", "src/deep/c.go"] }))
@@ -2563,7 +2594,7 @@ fn lists(a: App, text: Str) -> Bool { places(a).any(|p| "{p.0}".contains("\"{tex
 
 fn no_keys() -> ui.Held { ui.held(false, false, false) }
 
-test "a folder opens on what changed in it" {
+test "a folder opens on its files, and shows what changed when asked" {
     let mut empty = ui.start(first(), view, step)
     assert(empty.hear("Start", ui.Sized(800.0, 600.0)))
     let (x, y, _, _) = button(empty.state)
@@ -2571,10 +2602,20 @@ test "a folder opens on what changed in it" {
     assert_eq(empty.state.asks, [])
     assert(empty.hear("Start", ui.Down(x + 5.0, y + 5.0, 1, no_keys())))
     assert_eq(empty.state.asks, [AskFolder])
-    let mut t = began()
-    assert(lists(t.state, "a.go"))
-    assert(lists(t.state, "Open All"))
+    let mut t = opened()
+    assert(lists(t.state, "src"))
+    assert(lists(t.state, "b.yaml"))
+    assert(!lists(t.state, "Open All"))
+    assert_eq(t.state.tabs.len(), 0)
     assert_eq(t.state.asks, [Log(200)])
+    // a file opens as it is, also one that changed
+    assert(t.choose("b.yaml"))
+    assert_eq(t.state.asks.last(), Some(Read("b.yaml")))
+    assert(t.click("Source Control"))
+    assert(lists(t.state, "Open All"))
+    assert(lists(t.state, "a.go"))
+    assert(t.choose("src"))
+    assert(!lists(t.state, "a.go"))
 }
 
 test "a press shows a change, and another file takes its tab" {
