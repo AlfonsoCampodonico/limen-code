@@ -3,6 +3,7 @@
 // in sight takes no search however long the document is.
 use diff
 use paint
+use torn
 
 pub struct Section {
     pub path: Str,
@@ -23,6 +24,8 @@ pub struct Section {
     pub note: Str,
     // the new side is the file on the disk, and may be changed
     pub free: Bool,
+    // a file with conflicts: our side of them is the old text, theirs the new
+    pub torn: Option[torn.Torn],
 }
 
 fn longest() -> Int { 20 * 1024 * 1024 }
@@ -54,6 +57,7 @@ pub fn section(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Sectio
         gone: gone,
         note: note,
         free: false,
+        torn: None,
     }
 }
 
@@ -66,10 +70,49 @@ pub fn live(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Section {
         return if mark == "" { whole(path, new) } else { section(path, was, mark, old, new) }
     }
     let a = diff.Text { lines: old.to_str().split("\n"), open: false }
-    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true }
+    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true, torn: None }
     let out = s.with_lines(if old == new { a.lines } else { new.to_str().split("\n") })
     if mark == "" || out.came + out.gone > 0 { return out }
     { out with note: if was != path { "Moved from {was}, with the same content" } else if new.is_empty() { "Empty file" } else { "Only the file's mode changed" } }
+}
+
+// A file with the marks of conflicts, each a change from our side to theirs.
+// Where there are none in it, both sides are what the two have of the file.
+pub fn conflicts(path: Str, data: Bytes, ours: Bytes, theirs: Bytes) -> Section {
+    let t = torn.read(data.to_str())
+    if t.count() == 0 || is_binary(data) || data.len() > longest() {
+        let s = section(path, path, "!", ours, theirs)
+        return { s with torn: Some(torn.Torn { text: "", parts: [] }) }
+    }
+    let mut old: List[Str] = []
+    let mut new: List[Str] = []
+    let mut runs: List[diff.Run] = []
+    for p in t.parts {
+        let (a, b, same) = match p {
+            Whole(lines) => (lines, lines, true),
+            Split(c) => (c.ours, c.theirs, false),
+        }
+        runs.push(diff.Run { same: same, a: old.len(), b: new.len(), n: a.len(), m: b.len() })
+        old = old + a
+        new = new + b
+    }
+    let (came, gone) = diff.count(runs)
+    Section {
+        path: path,
+        was: path,
+        mark: "!",
+        old_ink: paint.lines(path, old),
+        new_ink: paint.lines(path, new),
+        pairs: runs.map(|r| if r.same { [] } else { diff.pairs(old, new, r) }),
+        old: diff.Text { lines: old, open: false },
+        new: diff.Text { lines: new, open: false },
+        runs: runs,
+        came: came,
+        gone: gone,
+        note: "",
+        free: false,
+        torn: Some(t),
+    }
 }
 
 // The same file with another text on its new side.
@@ -102,13 +145,14 @@ pub fn whole(path: Str, data: Bytes) -> Section {
         gone: 0,
         note: if n == 0 { "Empty file" } else { "" },
         free: false,
+        torn: None,
     }
 }
 
 // A file with only words to say about it.
 pub fn said(path: Str, was: Str, mark: Str, note: Str) -> Section {
     let none = diff.text("")
-    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false }
+    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false, torn: None }
 }
 
 fn is_binary(b: Bytes) -> Bool {
@@ -142,6 +186,9 @@ pub enum Row {
     // a line that changed: its section and run, and which of the run's pairs.
     // Then which sides of the pair the row shows
     Changed(Int, Int, Int, Bool, Bool),
+    // over a conflict, what can be done about it: its section and run, or -1
+    // for the file as a whole
+    Choose(Int, Int),
 }
 
 pub struct Layout {
@@ -188,6 +235,7 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
         out.heads.push(out.rows.len())
         out.rows.push(Head(i))
         if look.shut.contains(i) { continue }
+        if s.torn.map(|t| t.count()) == Some(0) { out.rows.push(Choose(i, -1)) }
         if s.note != "" { out.rows.push(Say(i)) }
         let last = s.runs.len() - 1
         for (k, r) in s.runs.with_index() {
@@ -202,6 +250,7 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
                     for j in r.n - end..<r.n { out.rows.push(Same(i, r.a + j, r.b + j)) }
                 }
             } else {
+                if s.torn.map(|t| t.count() > 0) == Some(true) { out.rows.push(Choose(i, k)) }
                 let from = out.rows.len()
                 let pairs = s.pairs[k]
                 if look.only {

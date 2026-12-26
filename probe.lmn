@@ -86,6 +86,7 @@ fn main(root: Root) -> Result[(), Str] {
             for n in refs { out.print("ref {n.commit} {n.name}") }
             for c in r.tree_from(refs.map(|n| n.commit), 1000000).0 { out.print("commit {c.id} {c.parents.join(" ")}") }
         },
+        "keep" => record.keep(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2] == "ours")?,
         "add-tree" => out.print(record.add_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2])?),
         "drop-tree" => out.print("lost {record.drop_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.contains("--anyway"))?}"),
         "stage" | "unstage" | "restore" | "commit" => {

@@ -137,6 +137,41 @@ fn put_back(mut r: git.Repo, s: write.Stage, some: List[git.Change]) -> Result[w
     Ok(s)
 }
 
+// ---------- conflicts ----------
+
+// Settles a file by having all of it as our side has it, or theirs.
+pub fn keep(mut r: git.Repo, p: Place, path: Str, ours: Bool) -> Result[(), Str] {
+    let (mine, other) = r.sides(path)?
+    if mine.is_none() && other.is_none() { return Err("{path} has no conflict any more") }
+    let w = where(p, r)?
+    let s = write.open(w)?
+    match settle(mut r, p, s, path, if ours { mine } else { other }) {
+        Ok(s) => s.save(),
+        Err(e) => {
+            s.abandon()
+            Err("{path} {e}")
+        },
+    }
+}
+
+fn settle(mut r: git.Repo, p: Place, s: write.Stage, path: Str, as: Option[(Str, Int)]) -> Result[write.Stage, Str] {
+    let mut s = s
+    match as {
+        Some((id, mode)) => {
+            let mut marks = marks_of(r)
+            restore_one(mut r, p, mut marks, git.as_kept(path, id, mode))?
+            let seen = if mode == write.link_mode() { write.unseen() } else { (take(r.work, path, p.clock)?).1 }
+            s.change([write.Put { path: path, mode: mode, id: r.id_of(id)?, seen: seen }], [])?
+        },
+        None => {
+            if link_above(r.work, path).is_some() { return Err("is behind a link") }
+            if r.work.exists(path) || r.work.read_link(path).is_ok() { p.work.remove(path).map_error(|e| "cannot be removed: {e.message()}")? }
+            s.change([], [path])?
+        },
+    }
+    Ok(s)
+}
+
 // ---------- throwing away ----------
 
 // Has files on the disk as the index has them, and removes new ones. What

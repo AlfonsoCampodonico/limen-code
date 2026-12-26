@@ -36,6 +36,9 @@ Apple silicon comes first.
 - **Stage, discard and commit**, from Source Control, the status bar and the
   Git menu: a file, a folder or all of it, also to amend the last commit or
   end a merge. What git has no copy of is only thrown away after a yes.
+- **Conflicts side by side**: ours at the left, theirs at the right, and over each
+  one *Take ours*, *Take both* and *Take theirs*, which ⌘Z takes back. A file that one
+  side deleted is kept or deleted as a whole.
 - **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
   Mac: which ones work, which wait for you, and those of today. A press shows
   what was said as a page that follows along, with each change as a diff, and
@@ -145,7 +148,8 @@ previous change, `]` and `[` to files, and space scrolls.
 - Know who you are from `~/.gitconfig`: it takes the name in the repository's
   settings, or the one you last used there, or asks.
 - Run filters: files under Git LFS are refused.
-- Discard a change to a conflict or a submodule.
+- Finish or abort a rebase, cherry-pick or revert. A merge it commits.
+- Discard a change to a submodule.
 - Make a worktree of a commit with files under filters, or remove one that is
   locked, has submodules checked out, or is at a commit that no branch has. A branch that is only on a remote is made from there, but is
   not set to follow it.
@@ -163,6 +167,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `agents.lmn` | the sessions of agents, and what was said in them |
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
+| `torn.lmn` | files with the marks of conflicts |
+| `gitwork.lmn` | what git itself does for the app; not connected yet |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
 | `graph.lmn` | the tree of commits |

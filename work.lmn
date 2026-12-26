@@ -488,6 +488,7 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
         Stage(some) => Some(record.stage(mut r, p, some).map(|_| "")),
         Unstage(some) => Some(record.unstage(mut r, p, some).map(|_| "")),
         Restore(some) => Some(record.restore(mut r, p, some).map(|_| "")),
+        KeepSide(path, ours) => Some(record.keep(mut r, p, path, ours).map(|_| "")),
         AddTree(branch, path) => Some(record.add_tree(mut r, p, branch, path).map_error(|e| "No worktree was made: {e}")),
         DropTree(path, anyway) => Some(record.drop_tree(mut r, p, path, anyway).map(|lost| {
             if lost > 0 { inbox.send(app.Msg.Dirty(path, lost)) }
@@ -538,6 +539,7 @@ fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan
             inbox.send(app.Msg.Logged(some, w.is_done()))
         },
         ListFiles(c) => inbox.send(app.Msg.Touched(c.id, r.changes(c)?)),
+        Load(Torn(path), changes) => inbox.send(app.Msg.Loaded(app.Target.Torn(path), changes, torn_file(mut r, path))),
         Load(of, changes) => inbox.send(app.Msg.Loaded(of, changes, sections(mut r, changes))),
         Read(path) => {
             // what it was before, for the marks beside the lines that changed
@@ -553,6 +555,23 @@ fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan
         _ => {},
     }
     Ok(())
+}
+
+// A file with conflicts, both sides of them beside each other.
+fn torn_file(mut r: git.Repo, path: Str) -> List[doc.Section] {
+    let Ok((ours, theirs)) = r.sides(path) else { return [] }
+    if ours.is_none() && theirs.is_none() { return [] }
+    let mut both = [bytes([]), bytes([])]
+    for (i, side) in [ours, theirs].with_index() {
+        if let Some((id, _)) = side && let Ok(o) = r.read(id) { both[i] = o.data }
+    }
+    let data = match r.work.read(path) {
+        Ok(s) => s.to_bytes(),
+        Err(_) => bytes([]),
+    }
+    let s = doc.conflicts(path, data, both[0], both[1])
+    let gone = if ours.is_none() { "Our side deleted it, and theirs changed it" } else if theirs.is_none() { "Our side changed it, and theirs deleted it" } else if s.torn.map(|t| t.count()) == Some(0) { "No marks of a conflict are left in it. Ours and theirs were:" } else { "" }
+    [if gone == "" || s.note != "" { s } else { { s with note: gone } }]
 }
 
 fn read(fs: Fs, path: Str, was: Option[Bytes]) -> doc.Section {
@@ -585,7 +604,7 @@ pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section]
         })
     }
     // a few files a task: most are small
-    group g {
+    let out = group g {
         for some in changes.zip(both).chunks(8) {
             g.go(|| some.map(|p| {
                 let (c, texts) = p
@@ -596,6 +615,11 @@ pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section]
             }))
         }
     }.flat_map(|x| x)
+    let mut all: List[doc.Section] = []
+    for (s, c) in out.zip(changes) {
+        if c.how == Conflicted && c.on_disk { all = all + torn_file(mut r, c.path) } else { all.push(s) }
+    }
+    all
 }
 
 // ---------- tests ----------

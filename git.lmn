@@ -1012,6 +1012,10 @@ pub struct Status {
     pub near: List[Near],
     // there are other repositories in it that it does not know of
     pub inner: Bool,
+    // what was begun and is not finished: "merge", "rebase", "cherry-pick",
+    // "revert" or "", and the message git has for its commit
+    pub busy: Str,
+    pub message: Str,
 }
 
 fn index(self: Repo) -> Result[Index, Str] {
@@ -1113,6 +1117,30 @@ fn tree_cache(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[S
 }
 
 // What is staged, what changed since, and what is new.
+fn busy(self: Repo) -> Str {
+    for (file, what) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
+        if self.git.exists(file) { return what }
+    }
+    ""
+}
+
+// The message that waits for a commit, without what git only remarks in it.
+fn waiting(self: Repo) -> Str {
+    if self.busy() == "" { return "" }
+    (self.git.read("MERGE_MSG") ?? "").lines().filter(|l| !l.starts_with("#")).join("\n").trim()
+}
+
+// What our side and theirs have of a file with a conflict: its name and mode,
+// or None where it is gone.
+pub fn sides(self: Repo, path: Str) -> Result[(Option[(Str, Int)], Option[(Str, Int)]), Str] {
+    let all = (self.index()?).files.filter(|f| f.path == path)
+    let side = |n: Int| all.find(|f| f.stage == n).map(|f| (f.id, f.mode))
+    Ok((side(2), side(3)))
+}
+
+// For a file to be written as it is kept.
+pub fn as_kept(path: Str, id: Str, mode: Int) -> Change { change(Modified, path, (id, mode), ("", mode)) }
+
 pub fn status(mut self: Repo) -> Result[Status, Str] {
     let head = self.head()?
     if self.bare {
@@ -1163,6 +1191,8 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         files: (known.keys() + fresh).sort(),
         near: self.near(inside),
         inner: inner,
+        busy: self.busy(),
+        message: self.waiting(),
     })
 }
 
@@ -1532,5 +1562,5 @@ test "children come before their parents, whatever their times" {
 pub fn made_up(how: How, path: Str) -> Change { change(how, path, ("", 0), ("", 0)) }
 
 pub fn nothing() -> Status {
-    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false }
+    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false, busy: "", message: "" }
 }

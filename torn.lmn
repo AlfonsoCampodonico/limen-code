@@ -1,0 +1,134 @@
+// A file with the marks git leaves where two sides changed the same lines:
+// what is on each side, and the file with one of them taken.
+
+pub struct Torn {
+    pub text: Str,
+    pub parts: List[Part],
+}
+
+pub enum Part {
+    // lines that are settled
+    Whole(List[Str]),
+    Split(Conflict),
+}
+
+pub struct Conflict {
+    pub ours: List[Str],
+    pub theirs: List[Str],
+    // what the marks call them: a branch, a commit, or nothing
+    pub our_name: Str,
+    pub their_name: Str,
+}
+
+pub enum Pick {
+    Ours,
+    Theirs,
+    // ours and then theirs
+    Together,
+}
+
+pub fn read(text: Str) -> Torn {
+    let lines = text.split("\n")
+    let mut parts: List[Part] = []
+    let mut whole: List[Str] = []
+    let mut i = 0
+    while i < lines.len() {
+        if let Some((c, next)) = conflict(lines, i) {
+            if whole.len() > 0 { parts.push(Whole(whole)) }
+            whole = []
+            parts.push(Split(c))
+            i = next
+        } else {
+            whole.push(lines[i])
+            i = i + 1
+        }
+    }
+    if whole.len() > 0 { parts.push(Whole(whole)) }
+    Torn { text: text, parts: parts }
+}
+
+// Whether a line is this mark, and what it says after it.
+fn mark(line: Str, sign: Str) -> Option[Str] {
+    let line = if line.ends_with("\r") { line.slice(0, line.len() - 1) } else { line }
+    if line == sign { Some("") } else if line.starts_with("{sign} ") { Some(line.slice(sign.len() + 1, line.len())) } else { None }
+}
+
+// The conflict that starts at a line, if it has all of its marks, and the
+// line after it.
+fn conflict(lines: List[Str], from: Int) -> Option[(Conflict, Int)] {
+    let our_name = mark(lines[from], "<<<<<<<")?
+    let mut c = Conflict { ours: [], theirs: [], our_name: our_name, their_name: "" }
+    // ours, what both had before, theirs
+    let mut at = 0
+    for i in from + 1..<lines.len() {
+        let l = lines[i]
+        if mark(l, "<<<<<<<").is_some() { return None }
+        if at == 0 && mark(l, "|||||||").is_some() {
+            at = 1
+        } else if at < 2 && mark(l, "=======") == Some("") {
+            at = 2
+        } else if at == 2 && let Some(name) = mark(l, ">>>>>>>") {
+            c.their_name = name
+            return Some((c, i + 1))
+        } else if at == 0 {
+            c.ours.push(l)
+        } else if at == 2 {
+            c.theirs.push(l)
+        }
+    }
+    None
+}
+
+pub fn count(self: Torn) -> Int {
+    self.parts.count(|p| match p {
+        Split(_) => true,
+        Whole(_) => false,
+    })
+}
+
+// The text with one of its conflicts settled, by its number from 0.
+pub fn take(self: Torn, n: Int, pick: Pick) -> Str {
+    let lines = self.text.split("\n")
+    let mut out: List[Str] = []
+    let mut i = 0
+    let mut at = 0
+    while i < lines.len() {
+        if let Some((c, next)) = conflict(lines, i) {
+            if at == n {
+                out = out + match pick {
+                    Ours => c.ours,
+                    Theirs => c.theirs,
+                    Together => c.ours + c.theirs,
+                }
+            } else {
+                out = out + lines.skip(i).take(next - i)
+            }
+            at = at + 1
+            i = next
+        } else {
+            out.push(lines[i])
+            i = i + 1
+        }
+    }
+    out.join("\n")
+}
+
+test "a file with conflicts" {
+    let text = "a\n<<<<<<< HEAD\nb\n||||||| 123\nz\n=======\nc\nd\n>>>>>>> topic\ne\n<<<<<<< HEAD\n=======\nf\n>>>>>>> topic\n"
+    let t = read(text)
+    assert_eq(t.parts, [
+        Whole(["a"]),
+        Split(Conflict { ours: ["b"], theirs: ["c", "d"], our_name: "HEAD", their_name: "topic" }),
+        Whole(["e"]),
+        Split(Conflict { ours: [], theirs: ["f"], our_name: "HEAD", their_name: "topic" }),
+        Whole([""]),
+    ])
+    assert_eq(read(t.take(1, Ours)).take(0, Together), "a\nb\nc\nd\ne\n")
+    assert_eq(read(t.take(0, Theirs)).take(0, Theirs), "a\nc\nd\ne\nf\n")
+    // marks that are not all there are text
+    for s in ["<<<<<<< x\na\n", "=======\n>>>>>>> a\n", "", "<<<<<<<x\n=======\n>>>>>>> y"] {
+        assert_eq((read(s).count(), read(s).take(0, Ours)), (0, s))
+    }
+    // line ends of Windows
+    assert_eq(read("<<<<<<< a\r\nb\r\n=======\r\n>>>>>>> c\r\nd").take(0, Ours), "b\r\nd")
+}

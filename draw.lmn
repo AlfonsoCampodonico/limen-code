@@ -3,6 +3,7 @@
 use diff
 use doc
 use paint
+use torn
 use ui
 
 // Where everything is.
@@ -124,6 +125,10 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
             out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Blue, 0.08)))
             out.push(ui.Words(f.gutter(), middle, "⋯  {n} unchanged lines", f.size - 1.5, ui.Beside, ui.Faint))
         },
+        Choose(i, k) => {
+            out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Purple, 0.12)))
+            for (x, text, _) in choices(f, sections[i], k) { out.push(ui.Words(x, middle, text, f.size - 1.0, ui.Beside, ui.Accent)) }
+        },
         Same(i, a, b) => {
             let s = sections[i]
             if f.split {
@@ -172,6 +177,49 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
             }
         },
     }
+}
+
+// What can be done about a conflict.
+pub enum Choice {
+    // with one of them, by its number
+    Take(Int, torn.Pick),
+    // with the file as a whole: ours, or else theirs
+    Keep(Bool),
+    Stage,
+}
+
+// The words over a conflict, where each starts, and what it does.
+pub fn choices(f: Frame, s: doc.Section, k: Int) -> List[(Float, Str, Choice)] {
+    let Some(t) = s.torn else { return [] }
+    let words = if k < 0 {
+        let way = |t: diff.Text, side: Str| if t.lines.is_empty() { "Delete the file" } else { "Keep the {side} side" }
+        [(way(s.old, "left"), Keep(true)), ("Stage it as it is on the disk", Stage), (way(s.new, "right"), Keep(false))]
+    } else {
+        let n = s.runs.take(k).count(|r| !r.same)
+        let mut names = ("", "")
+        let mut at = 0
+        for p in t.parts {
+            if let Split(c) = p {
+                if at == n { names = (c.our_name, c.their_name) }
+                at = at + 1
+            }
+        }
+        [("Take ours{of(names.0)}", Take(n, Ours)), ("Take both", Take(n, Together)), ("Take theirs{of(names.1)}", Take(n, Theirs))]
+    }
+    let mut out: List[(Float, Str, Choice)] = []
+    let mut x = f.gutter()
+    for (i, w) in words.with_index() {
+        // what is of the right side stands over it
+        if i == 2 && f.split && x < f.pane(false).0 { x = f.pane(false).0 }
+        out.push((x, w.0, w.1))
+        x = x + (w.0.chars().len() + 4).to_float() * f.letter
+    }
+    out
+}
+
+fn of(name: Str) -> Str {
+    let c = name.chars()
+    if name == "" || name == "HEAD" { "" } else { " ({c.take(28).join("")}{if c.len() > 28 { "…" } else { "" }})" }
 }
 
 fn number(f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: List[ui.Shape]) {

@@ -222,6 +222,20 @@ def hard():
     want("marks staged", "marks of a conflict" in app(repo, "stage", "a.txt", ok=False))
     want("conflict thrown away", "conflict" in app(repo, "restore", ok=False))
     want("merge amended", "merge" in order(repo, "x", "--amend"))
+    # one side of a file as a whole, as git has it
+    def again():
+        git(repo, "reset", "-q", "--hard")
+        git(repo, "merge", "side", ok=False)
+
+    for side in ["ours", "theirs"]:
+        app(repo, "keep", "a.txt", side)
+        kept = (open(repo + "/a.txt").read(), git(repo, "ls-files", "-s"), git(repo, "status", "--porcelain"))
+        again()
+        git(repo, "checkout", "-q", "--" + side, "--", "a.txt")
+        git(repo, "add", "a.txt")
+        want("kept " + side, kept == (open(repo + "/a.txt").read(), git(repo, "ls-files", "-s"), git(repo, "status", "--porcelain")))
+        again()
+    want("nothing to keep", "no conflict" in app(repo, "keep", "side.txt", "ours", ok=False))
     put(repo, "a.txt", "both\n")
     app(repo, "stage")
     want("merged", order(repo, "merged").startswith("made"))

@@ -14,6 +14,7 @@ use page/layout
 use paint
 use sheet
 use time
+use torn
 use ui
 
 pub struct App {
@@ -22,6 +23,9 @@ pub struct App {
     is_repo: Bool,
     // a folder that holds what is missing of the repository
     away: Str,
+    // what was begun and not finished, as git.lmn has it
+    busy: Str,
+    message: Str,
     // its worktrees and submodules
     near: List[git.Near],
     // the sidebar's part and the file to be at again in the folder that opens
@@ -71,6 +75,8 @@ pub struct App {
     photos: Map[(Str, Str), Option[ui.Photo]],
     // a heading to go to once its file is there
     aim: Str,
+    // files as they were before a conflict in them was settled, the last last
+    settled: List[(Str, Str)],
     // said once, in the bar
     said: Str,
     // the tree of commits: its rows, the names of commits by theirs, whether
@@ -190,6 +196,8 @@ enum Drag {
 pub enum Target {
     // one changed file, staged or not
     Work(Str, Bool),
+    // one with conflicts, to settle them
+    Torn(Str),
     // all of them
     AllWork(Bool),
     // a commit, and one file of it
@@ -277,6 +285,8 @@ pub enum Ask {
     Unstage(List[git.Change]),
     // to what the index has
     Restore(List[git.Change]),
+    // a file with a conflict as our side has it, or theirs
+    KeepSide(Str, Bool),
     Make(Commit),
     // a branch, and where its files go
     AddTree(Str, Str),
@@ -340,6 +350,9 @@ pub enum Msg {
     NewFile(Str),
     StageThese(List[git.Change]),
     UnstageThese(List[git.Change]),
+    // about the conflict the caret is in, or a file as a whole
+    Take(torn.Pick),
+    KeepOne(Str, Bool),
     // asks before anything is lost
     DiscardThese(List[git.Change]),
     RestoreThese(List[git.Change]),
@@ -406,6 +419,8 @@ pub fn first() -> App {
         name: "",
         is_repo: false,
         away: "",
+        busy: "",
+        message: "",
         near: [],
         entering: None,
         head: git.Head { branch: "", commit: "" },
@@ -439,6 +454,7 @@ pub fn first() -> App {
         fonts: None,
         photos: map(),
         aim: "",
+        settled: [],
         said: "",
         tree: [],
         refs: map(),
@@ -586,7 +602,8 @@ fn has(text: Str, query: Str) -> Bool {
 fn changes(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
-    if a.is_repo && dirt(a) > 0 && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
+    if a.busy != "" && q == "" { out.push((ui.Section("A {a.busy} is not finished"), Stay)) }
+    if a.is_repo && (dirt(a) > 0 || a.busy == "merge") && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
     for (title, all, staged) in [("Staged Changes", a.staged, true), ("Changes", a.changed, false)] {
         let some = all.filter(|c| has(c.path, q))
         if some.is_empty() { continue }
@@ -594,7 +611,7 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         out.push((ui.WithMenu(ui.Fold(open, ui.Section("{title} ({some.len()})"))), Turn(title)))
         if !open { continue }
         if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
-        by_folder(a, some, 0, title, |c| Work(c.path, staged), mut out)
+        by_folder(a, some, 0, title, |c| if c.how == Conflicted { Torn(c.path) } else { Work(c.path, staged) }, mut out)
     }
     if a.away != "" {
         out.push((ui.Section("Its history is elsewhere"), Stay))
@@ -806,6 +823,7 @@ fn title(a: App, t: Target) -> Str {
         AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
         Made(id) => id.slice(0, 7),
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
+        Torn(path) => "{base(path)} (Conflicts)",
         Plain(path) => base(path),
         Tree => "Git Graph",
         Talk(kind, _) => agent_of(a, t).map(|x| x.title) ?? agents.called(kind),
@@ -931,6 +949,12 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         ui.Item("Copy Relative Path", "", Put(path)),
     ]
     match p.1 {
+        To(Torn(path)) => [
+            ui.Item("Keep Our Side", "", KeepOne(path, true)),
+            ui.Item("Keep Their Side", "", KeepOne(path, false)),
+            ui.Item("Stage", "", StageThese(current(a, Torn(path)))),
+            ui.Line,
+        ] + of_file(path),
         To(Work(path, staged)) => index_menu(if staged { a.staged } else { a.changed }.filter(|c| c.path == path), staged) + [ui.Line] + of_file(path),
         To(Plain(path)) => of_file(path),
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
@@ -1025,6 +1049,9 @@ fn status(a: App) -> Str {
         let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
         return "{s.path}, {many(if n > 1 && s.new.lines[n - 1] == "" { n - 1 } else { n }, "line")}{more}"
     }
+    if let Some(x) = s.torn {
+        return if x.count() > 0 { "{s.path}, {many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "{s.path}, to be staged once it is as it should be" }
+    }
     let came = t.sections.sum_by(|s| s.came)
     let gone = t.sections.sum_by(|s| s.gone)
     let where = if t.sections.len() > 1 { "{s.path}, file {i + 1} of {t.sections.len()}" } else { s.path }
@@ -1053,6 +1080,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let tab = shown.is_some()
     let path = this_file(a)
     let free = free_section(a).is_some()
+    let torn = conflict_here(a).is_some()
     [
         ("File", [
             c("New File…", "N", folder, Quick("+")),
@@ -1078,7 +1106,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Refresh", "R", folder, Refresh),
         ]),
         ("Edit", [
-            c("Undo", "Z", a.drafts.get(path).map(|d| d.can_undo()) ?? false, Undo),
+            c("Undo", "Z", undoable(a).is_some() || (a.drafts.get(path).map(|d| d.can_undo()) ?? false), Undo),
             c("Redo", "shift+Z", a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
             line,
             c("Cut", "X", free, Cut),
@@ -1126,7 +1154,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Stage All", "", a.changed.len() > 0, StageThese(a.changed)),
             c("Unstage All", "", a.staged.len() > 0, UnstageThese(a.staged)),
             line,
-            c("Commit…", "shift+C", dirt(a) > 0, Write(false)),
+            c("Take Ours", "", torn, Take(Ours)),
+            c("Take Theirs", "", torn, Take(Theirs)),
+            c("Take Both", "", torn, Take(Together)),
+            line,
+            c("Commit…", "shift+C", dirt(a) > 0 || a.busy == "merge", Write(false)),
             c("Amend Last Commit…", "", a.head.commit != "", Write(true)),
             line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
@@ -1180,7 +1212,7 @@ fn said_keys(keys: Str) -> Str {
 fn this_file(a: App) -> Str {
     let Some(t) = a.tabs.get(a.at) else { return "" }
     match t.of {
-        Work(path, _) | PartOf(_, path) | Plain(path) => path,
+        Work(path, _) | PartOf(_, path) | Plain(path) | Torn(path) => path,
         Talk(..) => "",
         _ => if t.sections.is_empty() { "" } else { t.sections[t.rows.section_at(top_row(a, t))].path },
     }
@@ -1803,11 +1835,15 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
 }
 
 fn commit_of_all(a: App, message: Str, amend: Bool) -> (Str, Msg) {
-    let c = Commit { message: message, all: a.staged.is_empty() && !amend, amend: amend, who: "", anyway: false }
+    // a merge can leave everything as it was
+    let merges = a.busy == "merge" && !amend
+    let c = Commit { message: message, all: a.staged.is_empty() && a.changed.len() > 0 && !amend, amend: amend, who: "", anyway: false }
     let words = if amend {
         "Amend the last commit{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}"
     } else if c.all {
         "Commit all {many(a.changed.len(), "changed file")} to {branch_name(a)}"
+    } else if merges {
+        "Commit the merge to {branch_name(a)}{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}"
     } else {
         "Commit {many(a.staged.len(), "staged file")} to {branch_name(a)}"
     }
@@ -2459,6 +2495,7 @@ fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
         Blank => None,
         Head(i) | Say(i) => Some((i, -1)),
         Gap(i, k, _) => Some((i, t.sections[i].runs[k].b + 3)),
+        Choose(i, k) => Some((i, if k < 0 { -1 } else { t.sections[i].runs[k].b })),
         Same(i, _, b) => Some((i, b)),
         Changed(i, k, ..) => Some((i, t.sections[i].runs[k].b)),
     }
@@ -2493,6 +2530,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
 fn current(a: App, of: Target) -> List[git.Change] {
     match of {
         Work(path, staged) => if staged { a.staged } else { a.changed }.filter(|c| c.path == path),
+        Torn(path) => a.changed.filter(|c| c.path == path && c.how == Conflicted),
         AllWork(staged) => if staged { a.staged } else { a.changed },
         _ => [],
     }
@@ -2684,6 +2722,11 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
             a.tabs[a.at].look.open[(s, k)] = true
             again(mut a, a.at)
         },
+        Some(Choose(s, k)) => {
+            if let Some((_, _, what)) = draw.choices(f, t.sections[s], k).find(|c| x >= c.0 - 4.0 && x <= c.0 + c.1.chars().len().to_float() * f.letter) {
+                settle(mut a, t.sections[s], what)
+            }
+        },
         Some(Head(s)) if t.sections.len() > 1 => {
             if t.look.shut.contains(s) { a.tabs[a.at].look.shut.remove(s) } else { a.tabs[a.at].look.shut[s] = true }
             again(mut a, a.at)
@@ -2702,6 +2745,42 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
             }
         },
         None => { a.tabs[a.at].selected = None },
+    }
+}
+
+// Does what was chosen about a conflict.
+fn settle(mut a: App, s: doc.Section, what: draw.Choice) {
+    if is_dirty(a, s.path) { return ask_to_save(mut a, [s.path], "Settle the conflict", Reveal(Torn(s.path))) }
+    match what {
+        Keep(ours) => act_on(mut a, KeepOne(s.path, ours)),
+        Stage => act_on(mut a, StageThese(current(a, Torn(s.path)))),
+        Take(n, pick) => if let Some(t) = s.torn {
+            a.settled.push((s.path, t.text))
+            a.asks.push(Save(s.path, t.take(n, pick), Some(t.text), 0))
+        },
+    }
+}
+
+// The conflict the caret is in or after, as its number.
+fn conflict_here(a: App) -> Option[(doc.Section, Int)] {
+    let t = a.tabs.get(a.at)?
+    let s = t.sections.first()?
+    let all = s.torn?
+    if !is_torn(t.of) || all.count() == 0 { return None }
+    let row = t.selected.map(|x| x.to.0) ?? 0
+    Some((s, (t.rows.blocks.count(|b| b.from <= row) - 1).max(0)))
+}
+
+// The file of the tab before its last conflict was settled.
+fn undoable(a: App) -> Option[(Str, Str)] {
+    let last = a.settled.last()?
+    if a.tabs.get(a.at).map(|t| t.of) == Some(Torn(last.0)) && current(a, Torn(last.0)).len() > 0 { Some(last) } else { None }
+}
+
+fn is_torn(of: Target) -> Bool {
+    match of {
+        Torn(_) => true,
+        _ => false,
     }
 }
 
@@ -3012,11 +3091,13 @@ fn found(mut a: App, s: git.Status) {
     a.changed = s.changed
     a.files = s.files
     a.near = s.near
+    a.busy = s.busy
+    a.message = s.message
     if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
         match t.of {
-            Work(..) | AllWork(_) => {
+            Work(..) | AllWork(_) | Torn(_) => {
                 let now = current(a, t.of)
                 // changed back to what it was while it is written in, it stays open
                 let mine = if let Work(path, false) = t.of { a.drafts.contains(path) } else { false }
@@ -3179,7 +3260,7 @@ fn act_on(mut a: App, m: Msg) {
             ask_for(mut a, what, "")
         },
         Write(amend) => {
-            let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { "" }
+            let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { a.message }
             let end = last.index_of("\n") ?? last.len()
             let does = Title(last.slice(end, last.len()).trim(), amend)
             if a.has_unsaved() {
@@ -3202,6 +3283,8 @@ fn act_on(mut a: App, m: Msg) {
             let more = if new > 0 && new < some.len() { ", and delete {many(new, "new file")}" } else { "" }
             a.over = Some(question(title, [("Cancel", All([])), ("{if new == some.len() { "Delete" } else { "Discard" }} {what}{more}", RestoreThese(some))]))
         },
+        Take(pick) => if let Some((s, n)) = conflict_here(a) { settle(mut a, s, draw.Choice.Take(n, pick)) },
+        KeepOne(path, ours) => a.asks.push(KeepSide(path, ours)),
         RestoreThese(some) => {
             for c in some { a.drafts.remove(c.path) }
             a.asks.push(Restore(some))
@@ -3271,6 +3354,11 @@ fn act_on(mut a: App, m: Msg) {
         },
         PasteHere => a.asks.push(Paste),
         Pasted(text) => changing(mut a, |mut d: edit.Draft| d.write(text)),
+        // of a conflict that was settled
+        Undo if a.tabs.get(a.at).map(|t| is_torn(t.of)) == Some(true) => if let Some((path, text)) = undoable(a) {
+            a.settled.pop()
+            a.asks.push(Save(path, text, None, 0))
+        },
         Undo => changing(mut a, |mut d: edit.Draft| d.undo()),
         Redo => changing(mut a, |mut d: edit.Draft| d.redo()),
         Comment => {
@@ -3292,6 +3380,8 @@ fn act_on(mut a: App, m: Msg) {
             for path in paths { discard(mut a, path) }
         },
         Saved(path, version, text) => {
+            // sooner than its time on the disk may tell
+            if a.tabs.any(|t| t.of == Torn(path)) { a.asks.push(Load(Torn(path), current(a, Torn(path)))) }
             if let Some(d) = a.drafts.get(path) {
                 let mut d = d
                 d.keep(version, text)
@@ -3301,6 +3391,11 @@ fn act_on(mut a: App, m: Msg) {
                 a.after = None
                 act_on(mut a, next)
             }
+        },
+        Clash(path) if !a.drafts.contains(path) => {
+            a.settled = a.settled.filter(|s| s.0 != path)
+            a.said = "{base(path)} was changed elsewhere: look again"
+            a.asks.push(Load(Torn(path), current(a, Torn(path))))
         },
         Clash(path) => {
             a.leaving = false
@@ -3933,6 +4028,35 @@ test "what changed is staged, and a commit is made of it" {
     assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "Commit without its hooks", "one", "two    x"]))
     t.tell(Refused({ c with anyway: true }, "no key"))
     assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "no key"]))
+}
+
+test "conflicts are settled side by side" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let c = changed("a.yaml", Conflicted)
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abc" }, changed: [c], files: ["a.yaml"], busy: "merge", message: "Merge side" }))
+    assert(lists(t.state, "A merge is not finished"))
+    t.tell(Go(t.state.list.with_index().find(|p| p.1.1 == To(Torn("a.yaml"))).map(|p| p.0) ?? -1))
+    let of = Torn("a.yaml")
+    assert_eq(t.state.asks.last(), Some(Load(of, [c])))
+    let text = "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> side\nd\n<<<<<<< HEAD\ne\n=======\nf\n>>>>>>> side\n"
+    let shows = |s: Str| Loaded(of, [c], [doc.conflicts("a.yaml", s.to_bytes(), bytes([]), bytes([]))])
+    t.tell(shows(text))
+    assert_eq(status(t.state), "a.yaml, 2 conflicts left: ours at the left, theirs at the right")
+    // by its words, and by where the caret is
+    let f = frame(t.state, t.state.tabs[0])
+    hears(mut t, ui.Down(f.pane(false).0 + 5.0, f.tall * 2.5, 1, no_keys()))
+    let one = "a\nc\nd\n<<<<<<< HEAD\ne\n=======\nf\n>>>>>>> side\n"
+    assert_eq(t.state.asks.last(), Some(Save("a.yaml", one, Some(text), 0)))
+    t.tell(shows(one))
+    assert(t.menu("Next Change") && t.menu("Take Both"))
+    assert_eq(t.state.asks.last(), Some(Save("a.yaml", "a\nc\nd\ne\nf\n", Some(one), 0)))
+    t.tell(shows("a\nc\nd\ne\nf\n"))
+    assert(!t.menu("Take Ours") && t.menu("Undo"))
+    assert_eq(t.state.asks.last(), Some(Save("a.yaml", one, None, 0)))
+    // the message for the merge is there already
+    assert(t.menu("Commit…"))
+    assert_eq(t.state.over.map(|o| o.text), Some("Merge side"))
 }
 
 test "nothing is thrown away without a yes" {
