@@ -47,7 +47,7 @@ pub fn start(mut r: git.Repo, commit: Str, path: Str, text: Option[Bytes]) -> Re
     let id = r.id_of(commit)?
     let mut from = Reader { r: r }
     let ends = r.ends_at()
-    let b = blame.start(id.len(), id, path, text, mut from, ends)?
+    let b = blame.start(id.len(), id, path, text, mut from, ends, r.merging())?
     r = from.r
     Ok(Work { path: path, b: b, commits: map() })
 }

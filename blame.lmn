@@ -82,15 +82,24 @@ pub interface Source {
 }
 
 // Begins at a commit, or with `disk` at what the file has in it now, which
-// comes after that commit. `ends` are the commits a shallow clone ends at.
-pub fn start[S: Source](wide: Int, commit: Bytes, path: Str, disk: Option[Bytes], mut from: S, ends: List[Bytes] = []) -> Result[Blame, Str] {
+// comes after that commit, and after `others` too while those are being merged.
+// `ends` are the commits a shallow clone ends at.
+pub fn start[S: Source](wide: Int, commit: Bytes, path: Str, disk: Option[Bytes], mut from: S, ends: List[Bytes] = [], others: List[Bytes] = []) -> Result[Blame, Str] {
     let none = bytes([])
     let mut b = Blame { wide: wide, count: 0, done: [], queue: [], suspects: map(), known: map(), commits: map(), met: 0, from: none, disk: disk ?? none, last: (none, none), ends: map(ends.map(|id| (id, true))) }
     let mut c = b.commit(commit, mut from)?
-    let Some(way) = way_to(c.tree, path, [], wide, mut from)? else { return Err("there is no file {path} in that commit") }
+    let mut at = way_to(c.tree, path, [], wide, mut from)?
+    for id in others {
+        // a file can come with the merge
+        if at.is_none() {
+            let o = b.commit(id, mut from)?
+            at = way_to(o.tree, path, [], wide, mut from)?
+        }
+    }
+    let Some(way) = at else { return Err("there is no file {path} in that commit") }
     let mut text = b.disk
     if disk.is_some() {
-        c = Commit { id: none, tree: none, parents: [commit], time: 1 << 60, text: none }
+        c = Commit { id: none, tree: none, parents: [commit] + others, time: 1 << 60, text: none }
     } else {
         b.from = way[way.len() - 1]
         text = b.text(b.from, mut from)?

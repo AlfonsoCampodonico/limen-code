@@ -311,7 +311,8 @@ struct Tab {
     wanted: Option[(Int, Int, Int)],
     // how far down the page of a Markdown file is, where the text does not say
     read: Float,
-    // who wrote its lines, and the commit that was asked for it, "" for none
+    // who wrote its lines, and the commit that was asked for it, with what git
+    // is in the middle of, "" for none
     whose: Option[whose.Whose],
     since: Str,
     // the file that `wanted` is in, where there are more
@@ -1904,8 +1905,8 @@ fn ask_names(mut a: App) {
     if !t.loaded || t.sections.len() != 1 || t.sections[0].old.lines.is_empty() { return }
     let all = t.whose.map(|w| w.done) ?? false
     if a.said == needs_file() { a.said = "" }
-    if t.since == a.head.commit && (all || a.looks == path) { return }
-    a.tabs[a.at].since = a.head.commit
+    if t.since == a.head.commit + a.busy && (all || a.looks == path) { return }
+    a.tabs[a.at].since = a.head.commit + a.busy
     a.looks = path
     let was = a.staged.find(|c| c.path == path && c.how == Renamed).map(|c| c.was) ?? path
     let old = t.sections[0].old
@@ -4613,7 +4614,9 @@ fn lid() -> Float { 26.0 }
 fn inset() -> Float { 10.0 }
 
 // How much of the window the terminals have.
-fn low(a: App) -> Float { if a.low { within(a.low_tall - 80.0, greater(a.room.1 - 180.0, 0.0)) + 80.0 } else { 0.0 } }
+fn low(a: App) -> Float {
+    if a.low { within(a.low_tall - 80.0, greater(a.room.1 - 180.0, 0.0)) + 80.0 } else { 0.0 }
+}
 
 fn shell_size(a: App) -> (Int, Int) {
     (((a.room.0 - inset() * 1.5) / shell.letter(a.size)).to_int().max(2), ((low(a) - lid() - 4.0) / shell.tall(a.size)).to_int().max(1))
@@ -4712,7 +4715,9 @@ fn draw_shells(a: App, mut out: List[ui.Shape]) {
     out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
     for (x, wide, name, i) in lid_parts(a) {
         let on = i == a.shell
-        if on { out.push(ui.Box(x, y + lid() - 2.0, wide, 2.0, if a.typing { ui.Accent } else { ui.Grey })) }
+        if on {
+            out.push(ui.Box(x, y + lid() - 2.0, wide, 2.0, if a.typing { ui.Accent } else { ui.Grey }))
+        }
         out.push(ui.Coded(x + 6.6, middle, name, 11.0, false, false, ui.Beside, if on { ui.Plain } else { ui.Faint }))
         out.push(ui.Words(x + wide - 10.0, middle, "×", 12.0, ui.Around, ui.Faint))
     }

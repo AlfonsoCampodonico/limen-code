@@ -852,6 +852,15 @@ pub fn was_called(mut self: Repo, old: Str, new: Str, path: Str) -> Result[Optio
     Ok(found.find(|c| c.how == Renamed && c.path == path).map(|c| c.was))
 }
 
+// The commits that are being merged into the one that is checked out.
+pub fn merging(self: Repo) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    for l in (self.git.read("MERGE_HEAD") ?? "").lines() {
+        if let Some(id) = unhex(l.trim(), self.wide) { out.push(id) }
+    }
+    out
+}
+
 // The commits that a shallow clone ends at.
 pub fn ends_at(self: Repo) -> List[Bytes] { self.ends.keys().filter(|id| id != "").map(|id| unhex(id, self.wide)).filter(|x| x.is_some()).map(|x| x ?? bytes([])) }
 
