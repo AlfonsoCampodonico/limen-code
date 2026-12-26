@@ -47,6 +47,8 @@ enum Task {
     // the user's own settings
     Learn,
     Commit(app.Commit),
+    // "fetch", "pull", "push", "continue" or "abort", and how or where
+    Other(Str, Str),
 }
 
 // What to send for it (gitwork.lmn).
@@ -55,6 +57,11 @@ pub fn sent(j: Job) -> json.Value {
     let b = |key: Str, yes: Bool| json.field(key, json.Value.Bool(yes))
     json.Value.Obj([s("at", j.at)] + match j.what {
         Learn => [s("what", "settings")],
+        Other(what, how) => [s("what", what), s(match what {
+            "push" => "to",
+            "pull" => "how",
+            _ => "of",
+        }, how)],
         Commit(c) => {
             let cut = c.who.index_of("<") ?? c.who.len()
             [s("what", "commit"), s("message", c.message), b("amend", c.amend), b("anyway", c.anyway), s("name", c.who.slice(0, cut).trim()), s("mail", c.who.slice(cut, c.who.len()).replace("<", "").replace(">", "").trim())]
@@ -64,7 +71,22 @@ pub fn sent(j: Job) -> json.Value {
 
 // Takes what came of it.
 pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.Msg]) {
+    if let Other(what, _) = j.what {
+        // the folder can be another by now
+        if d.at != j.at {
+            if let Err(e) = came { inbox.send(app.Msg.Trouble("Git did not {what} in {j.at}: {e.lines().last() ?? ""}")) }
+            return
+        }
+        // what is so now comes before what is said about it
+        if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+        inbox.send(match came {
+            Ok(_) => app.Msg.Worked(what),
+            Err(e) => app.Msg.Halted(what, e),
+        })
+        return
+    }
     match j.what {
+        Other(..) => {},
         Learn => {
             // the folder can be another by now
             if d.at != j.at { return }
@@ -471,6 +493,11 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     let mut r = r
     d.repo = None
     let place = record.Place { work: d.full, held: d.held, clock: d.clock }
+    if let Sync(what, how) = ask {
+        d.repo = Some(r)
+        d.jobs.push(Job { at: d.at, what: Other(what, how) })
+        return Ok(())
+    }
     if let Make(c) = ask && d.helped {
         match by_git(mut r, place, c) {
             Ok(Some(c)) => {
@@ -613,6 +640,8 @@ fn torn_file(mut r: git.Repo, path: Str) -> List[doc.Section] {
         Err(_) => bytes([]),
     }
     let s = doc.conflicts(path, data, both[0], both[1])
+    // there our side is not the commits of the one who rebases
+    let s = if r.busy() == "rebase" { { s with torn: s.torn.map(|t| t.called("what you rebase on")) } } else { s }
     let gone = if ours.is_none() { "Our side deleted it, and theirs changed it" } else if theirs.is_none() { "Our side changed it, and theirs deleted it" } else if s.torn.map(|t| t.count()) == Some(0) { "No marks of a conflict are left in it. Ours and theirs were:" } else { "" }
     [if gone == "" || s.note != "" { s } else { { s with note: gone } }]
 }

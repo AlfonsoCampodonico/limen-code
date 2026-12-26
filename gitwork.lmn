@@ -49,6 +49,12 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
             if to.starts_with("-") { return Err("`{to}` is no remote") }
             done(run(exec, at, if to == "" { ["push"] } else { ["push", "--set-upstream", to, "HEAD"] })?)
         },
+        "continue" | "abort" => {
+            let of = text(ask, "of")
+            if !["merge", "rebase", "cherry-pick", "revert"].contains(of) { return Err("`{of}` is not known here") }
+            // the messages stay as they are
+            done(run(exec, at, ["-c", "core.editor=true", of, "--{text(ask, "what")}"])?)
+        },
         what => Err("`{what}` is not known here"),
     }
 }

@@ -79,6 +79,14 @@ fn conflict(lines: List[Str], from: Int) -> Option[(Conflict, Int)] {
     None
 }
 
+// With another name for our side, where git only calls it HEAD.
+pub fn called(self: Torn, ours: Str) -> Torn {
+    { self with parts: self.parts.map(|p| match p {
+        Split(c) if c.our_name == "HEAD" => Split({ c with our_name: ours }),
+        _ => p,
+    }) }
+}
+
 pub fn count(self: Torn) -> Int {
     self.parts.count(|p| match p {
         Split(_) => true,

@@ -36,8 +36,9 @@ fn answer(h: Hands, what: Str, ask: json.Value, say: fn(json.Value)) -> Result[j
     }
 }
 
-// Whether it goes on once the window is closed.
-fn stays(what: Str) -> Bool { what == "agent" }
+// Whether it goes on once the window is closed. Git is not to be stopped half
+// way through a commit or a rebase.
+fn stays(what: Str) -> Bool { what == "agent" || what == "git" }
 
 fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
 

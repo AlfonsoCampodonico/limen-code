@@ -26,6 +26,10 @@ pub struct App {
     // what was begun and not finished, as git.lmn has it
     busy: Str,
     message: Str,
+    up: Option[git.Up],
+    remotes: List[Str],
+    // what git itself does now
+    doing: Str,
     // its worktrees and submodules
     near: List[git.Near],
     // the sidebar's part and the file to be at again in the folder that opens
@@ -296,6 +300,8 @@ pub enum Ask {
     // a file with a conflict as our side has it, or theirs
     KeepSide(Str, Bool),
     Make(Commit),
+    // git's "fetch", "pull", "push", "continue" or "abort", and how or where
+    Sync(Str, Str),
     // a branch, and where its files go
     AddTree(Str, Str),
     // one that is there, also with changes that would be lost
@@ -373,6 +379,10 @@ pub enum Msg {
     Field(What),
     Question(Str, List[(Str, Msg)]),
     MakeIt(Commit),
+    Do(Str, Str),
+    // asks where to first, if that is not known
+    ToPush,
+    ToSync,
     NewTree(Str, Str),
     DropIt(Str, Bool),
     // one after the other
@@ -430,6 +440,9 @@ pub enum Msg {
     Nameless(Commit),
     // programs it would have to run
     Hooked(Commit, Str),
+    // git did what it was asked to, or did not, and what it said
+    Worked(Str),
+    Halted(Str, Str),
     // what git said when it did not make it
     Refused(Commit, Str),
     // how much would be lost with a worktree
@@ -444,6 +457,9 @@ pub fn first() -> App {
         away: "",
         busy: "",
         message: "",
+        up: None,
+        remotes: [],
+        doing: "",
         near: [],
         entering: None,
         head: git.Head { branch: "", commit: "" },
@@ -530,6 +546,7 @@ enum Act {
     Near(git.Near),
     Needs(Str),
     ToCommit,
+    Does(Msg),
     // asks for an agent's folder
     Meeting(agents.Kind),
 }
@@ -628,8 +645,11 @@ fn has(text: Str, query: Str) -> Bool {
 fn changes(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
-    if a.busy != "" && q == "" { out.push((ui.Section("A {a.busy} is not finished"), Stay)) }
-    if a.is_repo && (dirt(a) > 0 || a.busy == "merge") && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
+    if a.busy != "" && q == "" {
+        out.push((ui.Section("A {a.busy} is not finished"), Stay))
+        if a.helped && a.busy != "merge" { out.push((ui.Place(ui.Letters("▸"), "Continue"), Does(Do("continue", a.busy)))) }
+    }
+    if a.is_repo && (dirt(a) > 0 && a.busy != "rebase" || a.busy == "merge") && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
     for (title, all, staged) in [("Staged Changes", a.staged, true), ("Changes", a.changed, false)] {
         let some = all.filter(|c| has(c.path, q))
         if some.is_empty() { continue }
@@ -1151,6 +1171,15 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let path = this_file(a)
     let free = free_section(a).is_some()
     let torn = conflict_here(a).is_some()
+    // another computer can be asked
+    let away = a.helped && a.remotes.len() > 0 && a.doing == ""
+    let over = match a.busy {
+        "" => "",
+        "merge" => " Merge",
+        "rebase" => " Rebase",
+        "revert" => " Revert",
+        _ => " Cherry-Pick",
+    }
     [
         ("File", [
             c("New File…", "N", folder, Quick("+")),
@@ -1228,8 +1257,15 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Take Theirs", "", torn, Take(Theirs)),
             c("Take Both", "", torn, Take(Together)),
             line,
-            c("Commit…", "shift+C", dirt(a) > 0 || a.busy == "merge", Write(false)),
+            c("Commit…", "shift+C", dirt(a) > 0 && a.busy != "rebase" || a.busy == "merge", Write(false)),
             c("Amend Last Commit…", "", a.head.commit != "", Write(true)),
+            line,
+            c("Fetch", "", away, Do("fetch", "")),
+            c("Pull", "", away && a.up.is_some() && a.busy == "", Do("pull", "")),
+            c(if a.up.is_none() || a.up.map(|u| u.gone) == Some(true) { "Publish Branch" } else { "Push" }, "", away && a.head.branch != "", ToPush),
+            line,
+            c("Continue{over}", "", a.helped && a.busy != "" && a.busy != "merge", Do("continue", a.busy)),
+            c("Abort{over}…", "", a.helped && a.busy != "", Question("Abort the {a.busy}? What you settled in it is lost", [("Cancel", All([])), ("Abort the {a.busy}", Do("abort", a.busy))])),
             line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Worktree…", "", a.near.any(|n| !n.here), Quick("~")),
@@ -1604,6 +1640,9 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     out
 }
 
+// The branch, and how far it is from the one it goes with.
+fn branch_words(a: App) -> Str { branch_name(a) + (a.up.map(|u| "{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}") ?? "") }
+
 fn draw_bar(a: App, mut out: List[ui.Shape]) {
     let (w, y) = a.area
     let middle = y + bar() / 2.0
@@ -1616,7 +1655,7 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
         end = x
     }
     let ink = if a.trouble != "" { ui.Red } else { ui.Plain }
-    let name = branch_name(a)
+    let name = branch_words(a)
     let words = if name == "" { status(a) } else { "{name}   {status(a)}" }
     out.push(ui.Within(0.0, y, greater(end - 6.0, 0.0), bar(), [ui.Coded(12.0, middle, words, 11.0, false, false, ui.Beside, ink)]))
 }
@@ -1897,7 +1936,8 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
         let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
         // a path's folder is fainter than its name
-        let name = (c.text.last_index_of("/") ?? -1) + 1
+        // a question's answers are no paths
+        let name = if o.title != "" { 0 } else { (c.text.last_index_of("/") ?? -1) + 1 }
         let mut words: List[ui.Shape] = []
         let left = x + 12.0
         words.push(ui.Coded(left, middle, c.text.slice(0, name), 12.5, false, false, ui.Beside, ui.Faint))
@@ -2143,6 +2183,17 @@ fn over_down(mut a: App, o: Over, x: Float, y: Float) -> Bool {
 
 fn question(title: Str, answers: List[(Str, Msg)]) -> Over {
     Over { what: Any, title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }) }
+}
+
+// A question with what a program said under its answers.
+fn told(title: Str, answers: List[(Str, Msg)], why: Str) -> Over {
+    let o = question(title, answers)
+    let all = why.lines().filter(|l| l.trim() != "")
+    // what to type in a terminal is no help here
+    let short = all.filter(|l| !l.starts_with("hint:"))
+    let lines = if short.is_empty() { all } else { short }
+    // the end of it says what is wrong
+    { o with list: o.list + lines.skip((lines.len() - 12).max(0)).map(|l| Choice { text: l.replace("\t", "    "), marked: [], note: "", does: None }) }
 }
 
 fn ask_to_save(mut a: App, paths: List[Str], what: Str, then: Msg) {
@@ -2659,6 +2710,7 @@ fn act(mut a: App, what: Act) {
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
         Needs(path) => act_on(mut a, Permit(path)),
         ToCommit => act_on(mut a, Write(false)),
+        Does(m) => act_on(mut a, m),
         Meeting(kind) => act_on(mut a, Introduce(kind)),
         More => a.asks.push(Log(a.log.len() + page())),
         Turn(key) => if a.shut.contains(key) { a.shut.remove(key) } else { a.shut[key] = true },
@@ -3086,7 +3138,11 @@ fn hear(mut a: App, what: ui.Input) {
     }
     if let ui.Down(x, y, _, _) = what && y >= a.area.1 {
         if x < 12.0 + branch_name(a).len().to_float() * 6.6 { return act_on(mut a, Show(Source)) }
-        if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) { act_on(mut a, p.3) }
+        if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
+            act_on(mut a, p.3)
+        } else if a.helped && a.doing == "" && a.up.map(|u| !u.gone) == Some(true) && x < (branch_words(a).chars().len() + 3).to_float() * 6.6 {
+            act_on(mut a, ToSync)
+        }
         return
     }
     if a.at >= a.tabs.len() { return }
@@ -3181,6 +3237,8 @@ fn found(mut a: App, s: git.Status) {
     a.near = s.near
     a.busy = s.busy
     a.message = s.message
+    a.up = s.up
+    a.remotes = s.remotes
     if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
@@ -3412,6 +3470,55 @@ fn act_on(mut a: App, m: Msg) {
             for c in some { a.drafts.remove(c.path) }
             a.asks.push(Restore(some))
         },
+        Do(what, how) => {
+            if a.doing != "" { return }
+            a.trouble = ""
+            a.doing = what
+            a.said = "{match what {
+                "fetch" => "Fetching",
+                "pull" => "Pulling",
+                "push" => "Pushing",
+                "continue" => "Going on with the {how}",
+                _ => "Aborting the {how}",
+            }}…"
+            a.asks.push(Sync(what, how))
+        },
+        ToPush => {
+            let known = a.up.map(|u| !u.gone) == Some(true)
+            if known || a.remotes.len() == 1 {
+                return act_on(mut a, Do("push", if known { "" } else { a.remotes[0] }))
+            }
+            a.over = Some(question("Where to publish {a.head.branch}?", a.remotes.map(|r| (r, Do("push", r)))))
+        },
+        ToSync => if let Some(u) = a.up {
+            let pull = ("Pull {many(u.behind, "commit")}", Do("pull", ""))
+            let push = ("Push {many(u.ahead, "commit")}", Do("push", ""))
+            a.over = Some(question("{a.head.branch} and {u.name}", (if u.behind > 0 { [pull] } else { [] }) + (if u.ahead > 0 { [push] } else { [] }) + [("Fetch", Do("fetch", "")), ("Cancel", All([]))]))
+        },
+        Worked(what) => {
+            a.doing = ""
+            let to = a.up.map(|u| u.name) ?? "the other side"
+            a.said = match what {
+                "fetch" => "Fetched{a.up.map(|u| if u.behind > 0 { ": {many(u.behind, "commit")} to pull" } else { ": nothing to pull" }) ?? ""}",
+                "pull" => "Pulled from {to}",
+                "push" => "Pushed {a.head.branch} to {to}",
+                "continue" => "Done",
+                _ => "Aborted",
+            }
+        },
+        Halted(what, why) => {
+            a.doing = ""
+            a.said = ""
+            let both = a.up.map(|u| u.ahead > 0 && u.behind > 0) == Some(true) && a.busy == ""
+            let name = a.up.map(|u| u.name) ?? ""
+            let ways = match what {
+                "pull" if both => [("Merge {name} into {a.head.branch}", Do("pull", "merge")), ("Rebase {a.head.branch} on {name}", Do("pull", "rebase"))],
+                "push" => [("Fetch, to see what is new there", Do("fetch", ""))],
+                _ => [],
+            }
+            let title = if what == "pull" && both { "{a.head.branch} and {name} both have commits of their own" } else if a.busy != "" { "The {a.busy} stopped: settle what is left, and go on" } else { "Git did not {what}" }
+            a.over = Some(told(title, [("Close", All([]))] + ways, why))
+        },
         MakeIt(c) => {
             a.said = "Committing…"
             a.asks.push(Make(c))
@@ -3431,10 +3538,7 @@ fn act_on(mut a: App, m: Msg) {
         },
         Refused(c, why) => {
             a.said = ""
-            let o = question(if c.anyway { "Git did not commit" } else { "Git, or a hook it ran, stopped the commit" }, if c.anyway { [("Close", All([]))] } else { [("Close", All([])), ("Commit without its hooks", MakeIt({ c with anyway: true }))] })
-            let lines = why.lines().filter(|l| l.trim() != "")
-            // the end of it says what is wrong
-            a.over = Some({ o with list: o.list + lines.skip((lines.len() - 12).max(0)).map(|l| Choice { text: l.replace("\t", "    "), marked: [], note: "", does: None }) })
+            a.over = Some(told(if c.anyway { "Git did not commit" } else { "Git, or a hook it ran, stopped the commit" }, if c.anyway { [("Close", All([]))] } else { [("Close", All([])), ("Commit without its hooks", MakeIt({ c with anyway: true }))] }, why))
         },
         Dirty(path, n) => {
             a.over = Some(question("{base(path)} has {many(n, "change")} that no commit has", [("Cancel", All([])), ("Remove it, and lose them", DropIt(path, true))]))
@@ -4180,6 +4284,31 @@ test "conflicts are settled side by side" {
     // the message for the merge is there already
     assert(t.menu("Commit…"))
     assert_eq(t.state.over.map(|o| o.text), Some("Merge side"))
+}
+
+test "what git does with other computers" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files, remotes: ["origin"] }
+    t.tell(Found(s))
+    // not without the program that runs git
+    assert(!t.menu("Fetch"))
+    t.tell(Helped(true))
+    assert(!t.menu("Pull") && t.menu("Publish Branch"))
+    assert_eq((t.state.asks.last(), status(t.state)), (Some(Sync("push", "origin")), "Pushing…"))
+    // one thing at a time
+    assert(!t.menu("Fetch"))
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }))
+    t.tell(Worked("push"))
+    assert_eq(status(t.state), "Pushed main to origin/main")
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
+    assert_eq(branch_words(t.state), "main ↓1 ↑2")
+    assert(t.menu("Pull"))
+    t.tell(Halted("pull", "hint: a\n\nfatal: b"))
+    assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Close", "Merge origin/main into main", "Rebase main on origin/main", "fatal: b"]))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Sync("pull", "merge")))
 }
 
 test "nothing is thrown away without a yes" {

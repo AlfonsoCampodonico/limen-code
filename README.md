@@ -36,6 +36,14 @@ Apple silicon comes first.
 - **Stage, discard and commit**, from Source Control, the status bar and the
   Git menu: a file, a folder or all of it, also to amend the last commit or
   end a merge. What git has no copy of is only thrown away after a yes.
+- **Ahead and behind**: the status bar says how many commits the branch has that
+  its remote one had not when it was last fetched, and the other way round.
+- **Fetch, pull, push** and publish a branch, from the Git menu or a press on the
+  branch in the status bar. When both sides have commits, a pull asks whether to
+  merge or to rebase. A rebase, cherry-pick or revert that stopped goes on, or is
+  aborted, from there too.
+- **As git does it**: your `~/.gitconfig` and global gitignore count, and a commit
+  that has hooks or is to be signed is made by git itself, with them.
 - **Conflicts side by side**: ours at the left, theirs at the right, and over each
   one *Take ours*, *Take both* and *Take theirs*, which ⌘Z takes back. A file that one
   side deleted is kept or deleted as a whole.
@@ -49,7 +57,7 @@ Apple silicon comes first.
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It does not push, pull or switch branches, has no terminal and no extensions.
+It does not switch branches yet, and has no terminal and no extensions.
 
 ## What it may do
 
@@ -154,17 +162,15 @@ previous change, `]` and `[` to files, and space scrolls.
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
   has no network.
-- Your global gitignore.
 
 ## What it leaves to git
 
-- Run hooks or sign: it tells you and asks before it commits without them. It
-  sees only the repository's own settings, not your `~/.gitconfig`, so a global
-  `core.hooksPath` goes unnoticed, and for signing it goes by your last commit.
-- Know who you are from `~/.gitconfig`: it takes the name in the repository's
-  settings, or the one you last used there, or asks.
+- Hooks, signing, settings outside the repository, and all that goes over the
+  network: the second program has `git` do it. A password or passphrase has to come
+  from a helper with its own window or from an agent, as there is no terminal to
+  ask in. Without the second program, as in `limen run`, only the repository's own
+  settings count, and it asks before it commits past a hook or without a signature.
 - Run filters: files under Git LFS are refused.
-- Finish or abort a rebase, cherry-pick or revert. A merge it commits.
 - Discard a change to a submodule.
 - Make a worktree of a commit with files under filters, or remove one that is
   locked, has submodules checked out, or is at a commit that no branch has. A branch that is only on a remote is made from there, but is
@@ -186,7 +192,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |
-| `gitwork.lmn` | what git itself does for the app; not connected yet |
+| `gitwork.lmn` | what git itself does for the app |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
 | `graph.lmn` | the tree of commits |

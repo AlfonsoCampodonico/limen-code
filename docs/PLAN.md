@@ -49,11 +49,13 @@ to the reader of `.git`.
 11. Making and removing worktrees.
 12. The agents at work on this computer, by worktree, with a notification when
     one waits, and to reply to.
+13. Conflicts side by side.
+14. The user's own settings, hooks, signing, fetch, pull and push, through git.
 
 ## Next
 
 1. Compare two branches or commits.
-2. Make and switch branches.
+2. Make and switch branches, and pull requests.
 3. A history of one file, and blame.
 4. Rename and delete files in the explorer.
 5. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

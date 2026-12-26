@@ -42,6 +42,8 @@ pub struct Repo {
     weight: Int,
     // what the user has for all repositories, once it is known
     own_says: Option[Own],
+    // the two commits last held against each other, and what came of it
+    counted: (Str, Str, Int, Int),
 }
 
 // A user's own settings for git, and what is ignored and said of files in all
@@ -138,6 +140,7 @@ pub fn open(work: Fs, at: Str, held: ground.Ground) -> Result[Opening, Str] {
         kept: map(),
         weight: 0,
         own_says: None,
+        counted: ("", "", 0, 0),
     }
     r.find_packs()
     Ok(Here(r))
@@ -1016,6 +1019,19 @@ pub struct Status {
     // "revert" or "", and the message git has for its commit
     pub busy: Str,
     pub message: Str,
+    // the branch elsewhere that this one goes with, and where there are any
+    pub up: Option[Up],
+    pub remotes: List[Str],
+}
+
+pub struct Up {
+    // `origin/main`
+    pub name: Str,
+    // commits only here, and only there as it was last seen
+    pub ahead: Int,
+    pub behind: Int,
+    // it was deleted there, or never seen
+    pub gone: Bool,
 }
 
 fn index(self: Repo) -> Result[Index, Str] {
@@ -1117,7 +1133,66 @@ fn tree_cache(b: Bytes, at: Int, end: Int, wide: Int, under: Str, mut out: Map[S
 }
 
 // What is staged, what changed since, and what is new.
-fn busy(self: Repo) -> Str {
+fn remotes(self: Repo) -> List[Str] {
+    settings(self.common.read("config") ?? "").filter(|s| s.0.starts_with("remote.") && s.1 == "url").map(|s| s.0.slice(7, s.0.len())).distinct()
+}
+
+fn up(mut self: Repo, head: Head) -> Option[Up] {
+    if head.branch == "" { return None }
+    let remote = self.set("branch.{head.branch}", "remote")?
+    let there = self.set("branch.{head.branch}", "merge")?
+    let there = if there.starts_with("refs/heads/") { there.slice(11, there.len()) } else { there }
+    let (name, at) = if remote == "." { (there, self.resolve("refs/heads/{there}")) } else { ("{remote}/{there}", self.resolve("refs/remotes/{remote}/{there}")) }
+    if at == "" || head.commit == "" { return Some(Up { name: name, ahead: 0, behind: 0, gone: true }) }
+    if (self.counted.0, self.counted.1) != (head.commit, at) {
+        let (ahead, behind) = self.apart(head.commit, at)
+        self.counted = (head.commit, at, ahead, behind)
+    }
+    Some(Up { name: name, ahead: self.counted.2, behind: self.counted.3, gone: false })
+}
+
+// How many commits lead to one and not to the other, each way.
+pub fn apart(mut self: Repo, a: Str, b: Str) -> (Int, Int) {
+    if a == b { return (0, 0) }
+    // 1 for those that lead to `a`, 2 to `b`, 3 to both
+    let mut of: Map[Str, Int] = map([(a, 1), (b, 2)])
+    let mut next: List[Commit] = []
+    for id in [a, b] {
+        if let Ok(c) = self.commit(id) { next.push(c) }
+    }
+    // Clocks can be wrong, so it goes on for a while when all that is left
+    // leads to both: past the oldest that did not, and some more.
+    let mut oldest: Option[Int] = None
+    let mut more = 100
+    while next.len() > 0 {
+        let mut at = 0
+        for i in 1..<next.len() {
+            if next[i].made > next[at].made { at = i }
+        }
+        let c = next[at]
+        let last = next.pop() ?? c
+        if at < next.len() { next[at] = last }
+        let mine = of.get(c.id) ?? 0
+        if mine != 3 {
+            oldest = Some((oldest ?? c.made).min(c.made))
+        } else if c.made < (oldest ?? c.made + 1) && !next.any(|n| of.get(n.id) != Some(3)) {
+            more = more - 1
+            if more == 0 { break }
+        }
+        for p in c.parents {
+            let was = of.get(p) ?? 0
+            let now = was | mine
+            if now == was { continue }
+            of[p] = now
+            // also one that was looked at before: a clock can be wrong
+            if !next.any(|n| n.id == p) && let Ok(parent) = self.commit(p) { next.push(parent) }
+        }
+    }
+    (of.values().count(|x| x == 1), of.values().count(|x| x == 2))
+}
+
+// What was begun and is not finished.
+pub fn busy(self: Repo) -> Str {
     for (file, what) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {
         if self.git.exists(file) { return what }
     }
@@ -1193,6 +1268,8 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         inner: inner,
         busy: self.busy(),
         message: self.waiting(),
+        up: self.up(head),
+        remotes: self.remotes(),
     })
 }
 
@@ -1562,5 +1639,5 @@ test "children come before their parents, whatever their times" {
 pub fn made_up(how: How, path: Str) -> Change { change(how, path, ("", 0), ("", 0)) }
 
 pub fn nothing() -> Status {
-    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false, busy: "", message: "" }
+    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false, busy: "", message: "", up: None, remotes: [] }
 }
