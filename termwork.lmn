@@ -105,7 +105,7 @@ pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], s
         held.set(false)
         let _ = close(c, p.theirs)
     }
-    defer { let_go() }
+    defer let_go()
     sized(c, p.theirs, number(ask, "columns"), number(ask, "rows"))
     let ended: Shared[Option[Result[Int, Str]]] = shared(None)
     let read_all: Chan[()] = channel(0)

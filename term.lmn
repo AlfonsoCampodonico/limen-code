@@ -223,7 +223,9 @@ fn widen(mut self: Term, y: Int) {
 fn fitted(mut self: Term, lines: List[Line], pen: Pen, h: Int) -> (List[Line], Pen) {
     let mut lines = lines
     let mut pen = pen
-    while lines.len() > h && lines.len() - 1 > pen.y && lines[lines.len() - 1].cells.all(|c| c == 0) { let _ = lines.pop() }
+    while lines.len() > h && lines.len() - 1 > pen.y && lines[lines.len() - 1].cells.all(|c| c == 0) {
+        let _ = lines.pop()
+    }
     let over = lines.len() - h
     if over > 0 {
         for l in lines.take(over) { self.past.push(l) }
@@ -320,8 +322,8 @@ fn control(mut self: Term, c: Int) {
         },
         14 => { self.pen.second = true },
         15 => { self.pen.second = false },
-        0x18 | 0x1a => { self.part = Text },
-        0x1b => {
+        24 | 26 => { self.part = Text },
+        27 => {
             self.args = bytes_of(0, 0)
             self.part = Escape(0)
         },
@@ -450,43 +452,43 @@ fn clear(mut self: Term, y: Int, from: Int, to: Int) {
 
 fn escape(mut self: Term, between: Int, c: Int) {
     match (between, c) {
-        (0, 0x5b) => {
+        (0, 91) => {
             self.args = bytes_of(0, 0)
             self.part = Control
         },
         // texts for the terminal, of which only a title is known
-        (0, 0x5d) => {
+        (0, 93) => {
             self.args = bytes_of(0, 0)
             self.part = Said
         },
-        (0, 0x50) | (0, 0x58) | (0, 0x5e) | (0, 0x5f) => {
+        (0, 80) | (0, 88) | (0, 94) | (0, 95) => {
             self.args = "-".to_bytes()
             self.part = Said
         },
-        (0, 0x37) => { self.kept = self.pen },
-        (0, 0x38) => { self.pen = { self.kept with x: self.kept.x.min(self.columns - 1), y: self.kept.y.min(self.rows - 1) } },
-        (0, 0x44) => self.down(),
-        (0, 0x45) => {
+        (0, 55) => { self.kept = self.pen },
+        (0, 56) => { self.pen = { self.kept with x: self.kept.x.min(self.columns - 1), y: self.kept.y.min(self.rows - 1) } },
+        (0, 68) => self.down(),
+        (0, 69) => {
             self.pen.x = 0
             self.down()
         },
-        (0, 0x48) => {
+        (0, 72) => {
             let all = self.stops ?? (0..<self.columns).filter(|x| x % 8 == 0)
             self.stops = Some((all + [self.pen.x]).distinct().sort())
         },
-        (0, 0x4d) => {
+        (0, 77) => {
             self.pen.full = false
             if self.pen.y == self.top { self.down_from(self.top, 1) } else { self.pen.y = (self.pen.y - 1).max(0) }
         },
         // all as it was at first, but for the past
-        (0, 0x63) => {
+        (0, 99) => {
             let was = self
             self = { new(was.columns, was.rows) with past: was.past, gone: was.gone, marks: was.marks, replies: was.replies, rings: was.rings }
             for y in 0..<self.rows { self.touch(y) }
         },
-        (0x28, _) => { self.pen.drawn = (c == 0x30, self.pen.drawn.1) },
-        (0x29, _) => { self.pen.drawn = (self.pen.drawn.0, c == 0x30) },
-        (0x23, 0x38) => {
+        (40, _) => { self.pen.drawn = (c == 0x30, self.pen.drawn.1) },
+        (41, _) => { self.pen.drawn = (self.pen.drawn.0, c == 0x30) },
+        (35, 56) => {
             for y in 0..<self.rows {
                 self.screen[y].cells = many(0x45, self.columns)
                 self.screen[y].looks = many(0, self.columns)
@@ -515,10 +517,10 @@ fn command(mut self: Term, args: Bytes, c: Int) {
     let (w, h) = (self.columns, self.rows)
     if between != "" {
         match (between, c) {
-            (" ", 0x71) => { self.shape = kind },
+            (" ", 113) => { self.shape = kind },
             // what is set is asked for, and is not known here
-            ("$", 0x70) => { self.replies = self.replies + "\u{1b}[{sign}{kind};{if sign == "?" { self.setting(kind) } else { 0 }}$y" },
-            ("!", 0x70) => {
+            ("$", 112) => { self.replies = self.replies + "\u{1b}[{sign}{kind};{if sign == "?" { self.setting(kind) } else { 0 }}$y" },
+            ("!", 112) => {
                 self.pen = { fresh_pen() with x: self.pen.x, y: self.pen.y }
                 self.top = 0
                 self.last = h - 1
@@ -533,15 +535,15 @@ fn command(mut self: Term, args: Bytes, c: Int) {
     }
     if sign != "" {
         match (sign, c) {
-            ("?", 0x68) => {
+            ("?", 104) => {
                 for x in ns { self.set(x, true) }
             },
-            ("?", 0x6c) => {
+            ("?", 108) => {
                 for x in ns { self.set(x, false) }
             },
-            ("?", 0x4a) => self.command(said.to_bytes(), c),
-            ("?", 0x4b) => self.command(said.to_bytes(), c),
-            (">", 0x63) => { self.replies = self.replies + "\u{1b}[>0;1;0c" },
+            ("?", 74) => self.command(said.to_bytes(), c),
+            ("?", 75) => self.command(said.to_bytes(), c),
+            (">", 99) => { self.replies = self.replies + "\u{1b}[>0;1;0c" },
             _ => {},
         }
         return
@@ -553,21 +555,21 @@ fn command(mut self: Term, args: Bytes, c: Int) {
     }
     let (x, y) = (self.pen.x, self.pen.y)
     match c {
-        0x41 => to(mut self, x, (y - n).max(if y >= self.top { self.top } else { 0 })),
-        0x42 | 0x65 => to(mut self, x, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
-        0x43 | 0x61 => to(mut self, x + n, y),
-        0x44 => to(mut self, x - n, y),
-        0x45 => to(mut self, 0, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
-        0x46 => to(mut self, 0, (y - n).max(if y >= self.top { self.top } else { 0 })),
-        0x47 | 0x60 => to(mut self, n - 1, y),
-        0x48 | 0x66 => {
+        65 => to(mut self, x, (y - n).max(if y >= self.top { self.top } else { 0 })),
+        66 | 101 => to(mut self, x, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
+        67 | 97 => to(mut self, x + n, y),
+        68 => to(mut self, x - n, y),
+        69 => to(mut self, 0, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
+        70 => to(mut self, 0, (y - n).max(if y >= self.top { self.top } else { 0 })),
+        71 | 96 => to(mut self, n - 1, y),
+        72 | 102 => {
             let column = (ns.get(1) ?? 1).max(1) - 1
             if self.pen.within { to(mut self, column, (self.top + n - 1).min(self.last)) } else { to(mut self, column, n - 1) }
         },
-        0x64 => to(mut self, x, if self.pen.within { self.top + n - 1 } else { n - 1 }),
-        0x49 => self.tab(n),
-        0x5a => self.tab(-n),
-        0x4a => {
+        100 => to(mut self, x, if self.pen.within { self.top + n - 1 } else { n - 1 }),
+        73 => self.tab(n),
+        90 => self.tab(-n),
+        74 => {
             self.pen.full = false
             match kind {
                 0 => {
@@ -588,7 +590,7 @@ fn command(mut self: Term, args: Bytes, c: Int) {
                 _ => {},
             }
         },
-        0x4b => {
+        75 => {
             self.pen.full = false
             match kind {
                 0 => self.clear(y, x, w),
@@ -597,56 +599,56 @@ fn command(mut self: Term, args: Bytes, c: Int) {
                 _ => {},
             }
         },
-        0x4c => if y >= self.top && y <= self.last {
+        76 => if y >= self.top && y <= self.last {
             self.down_from(y, n)
             to(mut self, 0, y)
         },
-        0x4d => if y >= self.top && y <= self.last {
+        77 => if y >= self.top && y <= self.last {
             self.up_from(y, n, false)
             to(mut self, 0, y)
         },
-        0x40 => {
+        64 => {
             self.pen.full = false
             self.shift_right(n)
         },
-        0x50 => {
+        80 => {
             self.pen.full = false
             self.shift_left(n)
         },
-        0x58 => {
+        88 => {
             self.pen.full = false
             self.clear(y, x, (x + n).min(w))
         },
-        0x53 => self.up(n),
-        0x54 => if ns.len() < 2 { self.down_from(self.top, n) },
-        0x62 => if self.before > 0 {
+        83 => self.up(n),
+        84 => if ns.len() < 2 { self.down_from(self.top, n) },
+        98 => if self.before > 0 {
             for _ in 0..<n.min(w * h) { self.put(self.before) }
         },
-        0x63 => { self.replies = self.replies + "\u{1b}[?62;22c" },
-        0x6e => match kind {
+        99 => { self.replies = self.replies + "\u{1b}[?62;22c" },
+        110 => match kind {
             5 => { self.replies = self.replies + "\u{1b}[0n" },
             6 => { self.replies = self.replies + "\u{1b}[{y + 1 - if self.pen.within { self.top } else { 0 }};{x + 1}R" },
             _ => {},
         },
-        0x67 => if kind == 3 { self.stops = Some([]) } else if kind == 0 {
+        103 => if kind == 3 { self.stops = Some([]) } else if kind == 0 {
             let all = self.stops ?? (0..<w).filter(|x| x % 8 == 0)
             self.stops = Some(all.filter(|s| s != x))
         },
-        0x68 => if ns.contains(4) { self.inserts = true },
-        0x6c => if ns.contains(4) { self.inserts = false },
-        0x6d => { self.pen.look = looked(self.pen.look, said) },
-        0x72 => {
+        104 => if ns.contains(4) { self.inserts = true },
+        108 => if ns.contains(4) { self.inserts = false },
+        109 => { self.pen.look = looked(self.pen.look, said) },
+        114 => {
             let from = n - 1
-            let last = (if (ns.get(1) ?? -1) <= 0 { h } else { ns[1] }).min(h) - 1
+            let last = if (ns.get(1) ?? -1) <= 0 { h } else { ns[1] }.min(h) - 1
             if from < last {
                 self.top = from
                 self.last = last
                 to(mut self, 0, if self.pen.within { from } else { 0 })
             }
         },
-        0x73 => { self.kept = self.pen },
-        0x75 => self.escape(0, 0x38),
-        0x74 => if kind == 18 { self.replies = self.replies + "\u{1b}[8;{h};{w}t" },
+        115 => { self.kept = self.pen },
+        117 => self.escape(0, 0x38),
+        116 => if kind == 18 { self.replies = self.replies + "\u{1b}[8;{h};{w}t" },
         _ => {},
     }
 }
@@ -676,7 +678,9 @@ fn set(mut self: Term, n: Int, yes: Bool) {
         },
         7 => { self.wraps = yes },
         25 => { self.shows_pen = yes },
-        9 | 1000 | 1002 | 1003 => { self.pointer = if yes { n } else { 0 } },
+        9 | 1000 | 1002 | 1003 => {
+            self.pointer = if yes { n } else { 0 }
+        },
         1004 => { self.focus = yes },
         1006 => { self.as_text = yes },
         2004 => { self.brackets = yes },
@@ -716,7 +720,9 @@ fn looked(was: Int, said: Str) -> Int {
     // parts are told apart by ":" too, where a colour's space may stand
     let ns = said.split(";").flat_map(|p| {
         let q = p.split(":")
-        if q.len() == 1 { [p] } else if q[0] == "4" { [if q[1] == "0" { "24" } else { "4" }] } else if q.len() >= 6 && q[1] == "2" { [q[0], "2"] + q.skip(3).take(3) } else { q }
+        if q.len() == 1 { [p] } else if q[0] == "4" {
+            [if q[1] == "0" { "24" } else { "4" }]
+        } else if q.len() >= 6 && q[1] == "2" { [q[0], "2"] + q.skip(3).take(3) } else { q }
     }).map(|p| p.parse_int() ?? 0)
     let has = |look: Int, what: Int, yes: Bool| if yes { look | what } else { look & (what ^ -1) }
     let mut i = 0

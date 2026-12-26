@@ -37,7 +37,9 @@ pub fn feed(mut self: Shell, b: Bytes) {
     self.keep_in()
 }
 
-fn keep_in(mut self: Shell) { self.up = if self.term.is_full() { 0 } else { self.up.max(0).min(self.term.past.len()) } }
+fn keep_in(mut self: Shell) {
+    self.up = if self.term.is_full() { 0 } else { self.up.max(0).min(self.term.past.len()) }
+}
 
 pub fn scroll(mut self: Shell, lines: Int) {
     self.up = self.up - lines
@@ -46,7 +48,9 @@ pub fn scroll(mut self: Shell, lines: Int) {
 
 pub fn has_selected(self: Shell) -> Bool { self.from != self.to }
 
-pub fn selected(self: Shell) -> Str { if self.from == self.to { "" } else { self.term.text(self.from, self.to) } }
+pub fn selected(self: Shell) -> Str {
+    if self.from == self.to { "" } else { self.term.text(self.from, self.to) }
+}
 
 pub fn unselect(mut self: Shell) { self.to = self.from }
 
@@ -156,7 +160,9 @@ fn is_even(c: Int) -> Bool { c >= 0 && c < 0x250 || c >= 0x370 && c < 0x530 || c
 fn ink_of(look: Int) -> ui.Ink {
     let turned = term.is(look, term.turned())
     let n = if turned { term.ground(look) } else { term.ink(look) }
-    let own = if n == 0 { if turned { ui.Paper } else { ui.Plain } } else { colour(n) }
+    let own = if n == 0 {
+        if turned { ui.Paper } else { ui.Plain }
+    } else { colour(n) }
     if term.is(look, term.dim()) { ui.Sheer(own, 0.55) } else { own }
 }
 
