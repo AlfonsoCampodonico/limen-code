@@ -111,9 +111,9 @@ fn pick(desk: Ui, path: Str, mut held: ground.Ground, inbox: Chan[app.Msg]) -> B
         Ok(Some(f)) => {
             held = held.with(f.path, f.fs)
             if held.reach(path).is_some() { return true }
-            inbox.send(app.Msg.Trouble("{f.path} is another folder than {path}"))
+            inbox.send(app.Msg.Trouble("That is not the folder {app.base(path)}, nor one it is in"))
         },
-        Ok(None) => {},
+        Ok(None) => inbox.send(app.Msg.Trouble("")),
         Err(e) => inbox.send(app.Msg.Trouble(e.message())),
     }
     false

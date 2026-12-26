@@ -67,21 +67,23 @@ same("changed", {l[8:] for l in lines if l.startswith("changed ")}, changed)
 trees = set()
 for part in git("worktree", "list", "--porcelain").split("\n\n"):
     has = dict((l.split(" ", 1) + [""])[:2] for l in part.splitlines())
-    if has and "bare" not in has:
+    if has:
         path = has["worktree"]
         if not path.startswith("/"):  # an older git, with a path that a newer one wrote
             path = os.path.realpath(os.path.join(repo, git("rev-parse", "--git-common-dir").strip()) + "/worktrees/x/" + path)
         if "/.git/" in path:  # git says where a submodule's data is
             path = repo
         has["worktree"] = path
-        at = has["branch"].removeprefix("refs/heads/") if "branch" in has else has["HEAD"][:7]
-        gone = "" if os.path.exists(has["worktree"] + "/.git") else "gone"
+        at = "bare" if "bare" in has else has["branch"].removeprefix("refs/heads/") if "branch" in has else has["HEAD"][:7]
+        if "bare" in has and os.path.basename(path).startswith("."):
+            has["worktree"] = os.path.dirname(path)
+        gone = "" if "bare" in has or os.path.exists(has["worktree"] + "/.git") else "gone"
         trees.add(f"worktree {has['worktree']}\t{at}\t{'here' if has['worktree'] == repo else gone}")
 same("worktrees", {l for l in lines if l.startswith("worktree ")}, trees)
 if not bare:
     modules = {repo + "/" + l.split("\t", 1)[1] for l in git("ls-files", "-s").splitlines() if l.startswith("160000")}
     modules = {m for m in modules if os.path.exists(m + "/.git")}
-    same("submodules", {l[7:].split("\t")[0] for l in lines if l.startswith("module ")}, modules)
+    same("submodules", {l[7:].split("\t")[0] for l in lines if l.startswith("module ") and not l.endswith("gone")}, modules)
     above = git("rev-parse", "--show-superproject-working-tree").strip()
     same("what it is a submodule of", {l[6:].split("\t")[0] for l in lines if l.startswith("above ")}, {above} - {""})
 branch = subprocess.run(["git", "-C", repo, "symbolic-ref", "--short", "-q", "HEAD"], capture_output=True).stdout.decode().strip()

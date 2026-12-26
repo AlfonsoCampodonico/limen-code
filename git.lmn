@@ -871,7 +871,10 @@ pub fn is_binary(b: Bytes) -> Bool {
 pub fn content(mut self: Repo, c: Change, new: Bool) -> Result[Bytes, Str] {
     let (id, mode) = if new { (c.new, c.new_mode) } else { (c.old, c.old_mode) }
     // the commit it is at, which can be another repository's
-    if id != "" && is_module(mode) { return Ok("Subproject commit {id}\n".to_bytes()) }
+    if id != "" && is_module(mode) {
+        let said = if id.ends_with("-dirty") { "{id.slice(0, id.len() - 6)}\nwith changes that are not committed" } else { id }
+        return Ok("Subproject commit {said}\n".to_bytes())
+    }
     if new && c.on_disk {
         if c.how == Deleted { return Ok(bytes([])) }
         if is_link(mode) { return self.work.read_link(c.path).map(|s| s.to_bytes()).map_error(|e| e.message()) }
@@ -1165,6 +1168,8 @@ pub enum Relation {
     // the one that was there first, and those made with `git worktree`
     First,
     Linked,
+    // where there are no files, only worktrees of it
+    Bare,
     Module,
     // what this is a submodule of
     Above,
@@ -1177,13 +1182,21 @@ pub struct Near {
     pub branch: Str,
     // the one that is open
     pub here: Bool,
+    // it is not there, or for a submodule: not checked out
     pub gone: Bool,
 }
 
 fn near(mut self: Repo, inside: List[Str]) -> List[Near] {
     let mut out: List[Near] = []
     let config = self.common.read("config") ?? ""
-    let main = if config.to_lower().replace(" ", "").contains("bare=true") {
+    let bare = config.to_lower().replace(" ", "").contains("bare=true")
+    if bare {
+        // a folder that points to it, as in one with all worktrees beside `.bare`
+        let up = ground.above(self.root)
+        let path = if base(self.root).starts_with(".") && (self.ground.reach(up).map(|fs| fs.exists(".git")) ?? true) { up } else { self.root }
+        out.push(Near { path: path, how: Bare, branch: "bare", here: self.own == self.root, gone: false })
+    }
+    let main = if bare {
         ""
     } else if let Some(to) = worktree_in(config) {
         ground.join(self.root, to)
@@ -1206,6 +1219,8 @@ fn near(mut self: Repo, inside: List[Str]) -> List[Near] {
     for path in inside {
         if let Some(r) = self.modules.get(path) {
             out.push(Near { path: ground.join(self.at, path), how: Module, branch: on_branch(r.git), here: false, gone: false })
+        } else if self.work.is_dir(path) && !self.work.exists("{path}/.git") {
+            out.push(Near { path: ground.join(self.at, path), how: Module, branch: "", here: false, gone: true })
         }
     }
     if let Some(i) = self.root.last_index_of("/modules/") {

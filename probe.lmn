@@ -44,6 +44,7 @@ fn main(root: Root) -> Result[(), Str] {
                 let how = match n.how {
                     First => "worktree",
                     Linked => "worktree",
+                    Bare => "worktree",
                     Module => "module",
                     Above => "above",
                 }

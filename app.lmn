@@ -393,7 +393,7 @@ enum Act {
     Needs(Str),
 }
 
-fn base(path: Str) -> Str {
+pub fn base(path: Str) -> Str {
     path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
 }
 
@@ -507,21 +507,26 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
 fn nearby(a: App, mut out: List[(ui.Place, Act)]) {
     let q = a.query.to_lower()
     for (title, trees) in [("Worktrees", true), ("Submodules", false)] {
-        let some = a.near.filter(|n| (n.how == git.Relation.First || n.how == git.Relation.Linked) == trees && (has(n.path, q) || has(n.branch, q)))
+        let some = a.near.filter(|n| (n.how != git.Relation.Module && n.how != git.Relation.Above) == trees && (has(n.path, q) || has(n.branch, q)))
         // where it is alone it needs no list
         if some.all(|n| n.here) { continue }
         let open = !a.shut.contains(title)
-        out.push((ui.Fold(open, ui.Section("{title} ({some.count(|n| n.how != git.Relation.Above)})")), Turn(title)))
+        let many = some.count(|n| n.how != git.Relation.Above && n.how != git.Relation.Bare)
+        out.push((ui.Fold(open, ui.Section(if many == 0 { "In a Submodule" } else { "{title} ({many})" })), Turn(title)))
         if !open { continue }
         for n in some {
             let line = if n.how == git.Relation.Above {
                 ui.Place(ui.Icon.Up, "Back to {base(n.path)}")
             } else {
-                ui.Counted(if n.here { ui.Letters("✓") } else { ui.Folder }, base(n.path), if n.gone { "missing" } else { n.branch })
+                ui.Counted(if n.here { ui.Letters("✓") } else { ui.Folder }, base(n.path), is_at(n))
             }
             out.push((ui.WithMenu(line), Near(n)))
         }
     }
+}
+
+fn is_at(n: git.Near) -> Str {
+    if !n.gone { n.branch } else if n.how == git.Relation.Module { "not fetched" } else { "missing" }
 }
 
 fn is_module(a: App, path: Str) -> Option[git.Near] {
@@ -585,7 +590,7 @@ fn files(a: App) -> List[(ui.Place, Act)] {
     // folder that is shut are passed over
     branch(a, marks, "", 0, a.files.len(), 0, mut out)
     // a bare repository has no files, but its worktrees do
-    if !a.near.any(|n| n.here) { nearby(a, mut out) }
+    if a.near.any(|n| n.here && n.how == git.Relation.Bare) { nearby(a, mut out) }
     out
 }
 
@@ -1583,7 +1588,7 @@ fn choices(a: App, text: Str) -> List[Choice] {
         // the one that is open is the last
         return (a.near.filter(|n| !n.here) + a.near.filter(|n| n.here)).filter(|n| has(n.path, q) || has(n.branch, q)).map(|n| {
             let note = if n.gone {
-                "missing"
+                is_at(n)
             } else if n.here {
                 "{n.branch}, open"
             } else if n.how == git.Relation.Above {
@@ -2187,7 +2192,11 @@ fn current(a: App, of: Target) -> List[git.Change] {
 
 fn go_to(mut a: App, of: Target) {
     // a submodule's folder is no file: it opens as the repository it is
-    if let Plain(path) = of && let Some(n) = is_module(a, path) { return act_on(mut a, GoIn(n.path)) }
+    if let Plain(path) = of && let Some(n) = is_module(a, path) {
+        if !n.gone { return act_on(mut a, GoIn(n.path)) }
+        a.said = "{path} is a submodule that is not checked out: git submodule update --init"
+        return
+    }
     let ask = match of {
         Plain(path) => Read(path),
         Tree => {
