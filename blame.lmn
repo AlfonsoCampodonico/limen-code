@@ -1,0 +1,354 @@
+// Who last changed each line of a file, worked out as `git blame` does it: a
+// commit keeps the lines that none of its parents has. It uses only Limen's
+// library and lines.lmn, so another program can take both files as they are.
+//
+//     let mut b = blame.start(wide, commit, path, None, mut from)?
+//     while !b.go_on(200, mut from)? {}    // or a part at a time
+//     b.found()
+use hex
+use lines
+
+// Lines next to each other that one commit brought.
+pub struct Hunk {
+    // where they are now and where they were in that commit, from 0
+    pub at: Int,
+    pub from: Int,
+    pub n: Int,
+    // empty for what is not committed yet
+    pub commit: Bytes,
+    pub path: Str,
+    // the first commit there is: they may be older than this repository
+    pub first: Bool,
+}
+
+pub struct Commit {
+    pub id: Bytes,
+    pub tree: Bytes,
+    pub parents: List[Bytes],
+    // when it was committed, in seconds since 1970
+    pub time: Int,
+    // all of it as git keeps it, for who wrote it and why
+    pub text: Bytes,
+}
+
+struct Piece {
+    at: Int,
+    from: Int,
+    n: Int,
+}
+
+// The file in one commit, with the lines that commit may have brought.
+struct Suspect {
+    commit: Commit,
+    path: Str,
+    // the trees on the way to it, and it
+    way: List[Bytes],
+    pieces: List[Piece],
+}
+
+pub struct Blame {
+    wide: Int,
+    // how many lines the file has
+    pub count: Int,
+    // what is known so far
+    done: List[Hunk],
+    // the commits to look at: by when they were made, and how early they came up
+    queue: List[(Int, Int)],
+    suspects: Map[Int, Suspect],
+    // which one a commit and a path are
+    known: Map[Bytes, Int],
+    commits: Map[Bytes, Commit],
+    met: Int,
+    // the file it began with, empty for the one on the disk
+    from: Bytes,
+    // what the file on the disk has in it, for the one not committed yet
+    disk: Bytes,
+    // the last text read, as the next look is often at the same
+    last: (Bytes, Bytes),
+    // commits whose parents are not here
+    ends: Map[Bytes, Bool],
+}
+
+// Where the commits, trees and files are.
+pub interface Source {
+    // What is in a commit, as git keeps it. The next one asked for is often a
+    // parent of it.
+    fn commit(mut self, id: Bytes) -> Result[Bytes, Str]
+    // What is in a tree or a file.
+    fn read(mut self, id: Bytes) -> Result[Bytes, Str]
+    // What a file was called in a parent that has none of its name: from the
+    // parent's tree, the tree of the commit and its path there.
+    fn moved(mut self, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str]
+}
+
+// Begins at a commit, or with `disk` at what the file has in it now, which
+// comes after that commit. `ends` are the commits a shallow clone ends at.
+pub fn start[S: Source](wide: Int, commit: Bytes, path: Str, disk: Option[Bytes], mut from: S, ends: List[Bytes] = []) -> Result[Blame, Str] {
+    let none = bytes([])
+    let mut b = Blame { wide: wide, count: 0, done: [], queue: [], suspects: map(), known: map(), commits: map(), met: 0, from: none, disk: disk ?? none, last: (none, none), ends: map(ends.map(|id| (id, true))) }
+    let mut c = b.commit(commit, mut from)?
+    let Some(way) = way_to(c.tree, path, [], wide, mut from)? else { return Err("there is no file {path} in that commit") }
+    let mut text = b.disk
+    if disk.is_some() {
+        c = Commit { id: none, tree: none, parents: [commit], time: 1 << 60, text: none }
+    } else {
+        b.from = way[way.len() - 1]
+        text = b.text(b.from, mut from)?
+    }
+    let n = count(text)
+    b.count = n
+    if n > 0 {
+        b.suspect(c, path, if disk.is_some() { [] } else { way }, [Piece { at: 0, from: 0, n: n }])
+    }
+    Ok(b)
+}
+
+// What is settled so far, in the order of the lines.
+pub fn found(self: Blame) -> List[Hunk] {
+    let mut out: List[Hunk] = []
+    for h in self.done.sort_by(|h| h.at) {
+        let k = out.len() - 1
+        if k >= 0 && out[k].commit == h.commit && out[k].path == h.path && out[k].at + out[k].n == h.at && out[k].from + out[k].n == h.from { out[k].n = out[k].n + h.n } else { out.push(h) }
+    }
+    out
+}
+
+// The text whose lines these are, when it is a commit's.
+pub fn whole[S: Source](self: Blame, mut from: S) -> Result[Bytes, Str] {
+    if self.from.is_empty() { Ok(self.disk) } else { Ok(from.read(self.from)?) }
+}
+
+// Looks at up to `most` commits more, and gives whether that was all.
+pub fn go_on[S: Source](mut self: Blame, most: Int, mut from: S) -> Result[Bool, Str] {
+    for _ in 0..<most {
+        let Some((_, key)) = pop(mut self.queue) else { return Ok(true) }
+        let Some(s) = self.suspects.get(-key) else { continue }
+        self.suspects.remove(-key)
+        self.known.remove(name_of(s.commit.id, s.path))
+        self.look(s, mut from)?
+    }
+    Ok(self.queue.is_empty())
+}
+
+// One commit that was looked at, to tell who made it.
+pub fn commit[S: Source](mut self: Blame, id: Bytes, mut from: S) -> Result[Commit, Str] {
+    if let Some(c) = self.commits.get(id) { return Ok(c) }
+    let b = from.commit(id)?
+    let digits = self.wide * 2
+    if b.len() < 6 + digits { return Err("commit {hex.encode(id)} is damaged") }
+    let mut c = Commit { id: id, tree: unhex(b, 5, self.wide), parents: [], time: 0, text: b }
+    let mut i = 6 + digits
+    // `pare` of `parent`
+    while i + 8 + digits <= b.len() && b.u32_be(i).to_int() == 0x70617265 {
+        c.parents.push(unhex(b, i + 7, self.wide))
+        i = i + 8 + digits
+    }
+    // the line after `author` ends in the time and the time zone
+    while i < b.len() && b[i] != 10 { i = i + 1 }
+    let mut end = i + 1
+    while end < b.len() && b[end] != 10 { end = end + 1 }
+    let mut at = end
+    while at > i + 1 && b[at - 1] != 62 { at = at - 1 }
+    at = at + 1
+    while at < end && b[at] >= 48 && b[at] <= 57 {
+        c.time = c.time * 10 + b[at] - 48
+        at = at + 1
+    }
+    if self.ends.contains(id) { c.parents = [] }
+    self.commits[id] = c
+    Ok(c)
+}
+
+fn unhex(b: Bytes, at: Int, wide: Int) -> Bytes {
+    let mut out = b.slice(at, at + wide)
+    for i in 0..<wide { out[i] = digit(b[at + i * 2]) << 4 | digit(b[at + i * 2 + 1]) }
+    out
+}
+
+fn digit(c: Int) -> Int {
+    if c <= 57 { c & 15 } else { (c & 15) + 9 }
+}
+
+fn name_of(id: Bytes, path: Str) -> Bytes { id + path.to_bytes() }
+
+// Adds lines that a commit may have brought.
+fn suspect(mut self: Blame, c: Commit, path: Str, way: List[Bytes], pieces: List[Piece]) {
+    let name = name_of(c.id, path)
+    if let Some(k) = self.known.get(name) && let Some(s) = self.suspects.get(k) {
+        self.suspects[k] = { s with pieces: (s.pieces + pieces).sort_by(|p| p.from) }
+        return
+    }
+    let k = self.met
+    self.met = k + 1
+    self.known[name] = k
+    self.suspects[k] = Suspect { commit: c, path: path, way: way, pieces: pieces }
+    push(mut self.queue, (c.time, -k))
+}
+
+fn text[S: Source](mut self: Blame, id: Bytes, mut from: S) -> Result[Bytes, Str] {
+    if self.last.0 == id { return Ok(self.last.1) }
+    let b = from.read(id)?
+    self.last = (id, b)
+    Ok(b)
+}
+
+fn look[S: Source](mut self: Blame, s: Suspect, mut from: S) -> Result[(), Str] {
+    // by parent: where the file is there, if it is
+    let mut parents: List[Option[(Commit, Str, List[Bytes])]] = s.commit.parents.map(|_| None)
+    let mut found: List[Bool] = []
+    let mut left = s.pieces
+    let id = s.way.last() ?? bytes([])
+    let same = |p: List[Bytes]| !id.is_empty() && p.last() == Some(id)
+    // under the same name first, then under another one
+    for (k, p) in s.commit.parents.with_index() {
+        let c = self.commit(p, mut from)?
+        let way = way_to(c.tree, s.path, s.way, self.wide, mut from)?
+        found.push(way.is_some())
+        let Some(w) = way else { continue }
+        if same(w) {
+            self.suspect(c, s.path, w, left)
+            return Ok(())
+        }
+        if !has(parents.take(k), w) { parents[k] = Some((c, s.path, w)) }
+    }
+    for (k, p) in s.commit.parents.with_index() {
+        if found[k] || s.commit.id.is_empty() { continue }
+        let c = self.commit(p, mut from)?
+        let Some(old) = from.moved(c.tree, s.commit.tree, s.path)? else { continue }
+        let Some(w) = way_to(c.tree, old, [], self.wide, mut from)? else { continue }
+        if same(w) {
+            self.suspect(c, old, w, left)
+            return Ok(())
+        }
+        if !has(parents.take(k), w) { parents[k] = Some((c, old, w)) }
+    }
+    if parents.any(|p| p.is_some()) {
+        let mine = if id.is_empty() { self.disk } else { self.text(id, mut from)? }
+        for p in parents {
+            if left.is_empty() { break }
+            let Some((c, path, way)) = p else { continue }
+            let old = self.text(way[way.len() - 1], mut from)?
+            let (theirs, ours) = shared(old, mine, left)
+            left = ours
+            if !theirs.is_empty() { self.suspect(c, path, way, theirs) }
+        }
+    }
+    for p in left { self.done.push(Hunk { at: p.at, from: p.from, n: p.n, commit: s.commit.id, path: s.path, first: s.commit.parents.is_empty() }) }
+    Ok(())
+}
+
+// Whether one of these is the same file.
+fn has(some: List[Option[(Commit, Str, List[Bytes])]], way: List[Bytes]) -> Bool {
+    some.any(|p| match p {
+        Some((_, _, w)) => w.last() == way.last(),
+        None => false,
+    })
+}
+
+// Parts the lines into those that an older text has, by where they are there,
+// and those it has not.
+fn shared(old: Bytes, new: Bytes, all: List[Piece]) -> (List[Piece], List[Piece]) {
+    // git looks at neither the end of both when that is long and the same
+    let mut cut = 0
+    let least = old.len().min(new.len())
+    while cut + 1024 <= least && old.slice(old.len() - cut - 1024, old.len() - cut) == new.slice(new.len() - cut - 1024, new.len() - cut) { cut = cut + 1024 }
+    let mut back = 0
+    while back < cut {
+        back = back + 1
+        if old[old.len() - cut + back - 1] == 10 { break }
+    }
+    cut = cut - back
+    let d = lines.compare(old.slice(0, old.len() - cut), new.slice(0, new.len() - cut))
+    let mut theirs: List[Piece] = []
+    let mut ours: List[Piece] = []
+    let mut k = 0
+    for p in all {
+        let mut p = p
+        while p.n > 0 {
+            // two pieces can be the same lines there
+            while k > 0 && d.before + d.runs[k - 1].b + d.runs[k - 1].m > p.from { k = k - 1 }
+            while k < d.runs.len() && d.before + d.runs[k].b + d.runs[k].m <= p.from { k = k + 1 }
+            // how much further on the lines are in the new text
+            let ahead = if k == 0 { 0 } else { d.runs[k - 1].b + d.runs[k - 1].m - d.runs[k - 1].a - d.runs[k - 1].n }
+            let (from, to) = if k < d.runs.len() { (d.before + d.runs[k].b, d.before + d.runs[k].b + d.runs[k].m) } else { (1 << 60, 1 << 60) }
+            let changed = p.from >= from
+            let n = p.n.min(if changed { to - p.from } else { from - p.from })
+            if changed { ours.push({ p with n: n }) } else { theirs.push({ p with n: n, from: p.from - ahead }) }
+            p = Piece { at: p.at + n, from: p.from + n, n: p.n - n }
+        }
+    }
+    (theirs, ours)
+}
+
+// The trees from the root to a file, and the file: `None` when it is not
+// there. `near` is the way in a commit next to it, whose end is the same from
+// the first tree on that is.
+fn way_to[S: Source](tree: Bytes, path: Str, near: List[Bytes], wide: Int, mut from: S) -> Result[Option[List[Bytes]], Str] {
+    let mut way = [tree]
+    let parts = path.split("/")
+    for (k, part) in parts.with_index() {
+        if near.len() == parts.len() + 1 && near[k] == way[k] {
+            for i in k + 1..<near.len() { way.push(near[i]) }
+            return Ok(Some(way))
+        }
+        let Some((mode, id)) = entry(from.read(way[k])?, part.to_bytes(), wide) else { return Ok(None) }
+        // a folder is 4 for `40000`, a submodule 160000
+        if k < parts.len() - 1 && mode != 0x34 || k == parts.len() - 1 && mode != 0x31 { return Ok(None) }
+        way.push(id)
+    }
+    Ok(Some(way))
+}
+
+// What a tree has under a name: the first digit of its mode, and its object.
+fn entry(b: Bytes, name: Bytes, wide: Int) -> Option[(Int, Bytes)] {
+    let mut i = 0
+    while i < b.len() {
+        let mode = b[i]
+        let module = b[i + 1] == 54
+        while b[i] != 32 { i = i + 1 }
+        let from = i + 1
+        i = from
+        while b[i] != 0 { i = i + 1 }
+        if i - from == name.len() && b.slice(from, i) == name {
+            return if module { None } else { Some((mode, b.slice(i + 1, i + 1 + wide))) }
+        }
+        i = i + 1 + wide
+    }
+    None
+}
+
+fn count(b: Bytes) -> Int {
+    let mut n = 0
+    for i in 0..<b.len() {
+        if b[i] == 10 { n = n + 1 }
+    }
+    if !b.is_empty() && b[b.len() - 1] != 10 { n + 1 } else { n }
+}
+
+// ---------- the newest first ----------
+
+fn push(mut heap: List[(Int, Int)], key: (Int, Int)) {
+    let mut i = heap.len()
+    heap.push(key)
+    while i > 0 && heap[(i - 1) / 2] < key {
+        heap[i] = heap[(i - 1) / 2]
+        i = (i - 1) / 2
+    }
+    heap[i] = key
+}
+
+fn pop(mut heap: List[(Int, Int)]) -> Option[(Int, Int)] {
+    let last = heap.pop()?
+    if heap.is_empty() { return Some(last) }
+    let top = heap[0]
+    let mut i = 0
+    while i * 2 + 1 < heap.len() {
+        let mut k = i * 2 + 1
+        if k + 1 < heap.len() && heap[k + 1] > heap[k] { k = k + 1 }
+        if last > heap[k] { break }
+        heap[i] = heap[k]
+        i = k
+    }
+    heap[i] = last
+    Some(top)
+}

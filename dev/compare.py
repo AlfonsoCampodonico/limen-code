@@ -4,12 +4,12 @@
     limen build probe.lmn -o build/probe
     python3 dev/compare.py REPO [COMMITS]
 
-Checks the branch, what is staged and changed, the files, the worktrees, and for each of the
+Checks the branch, what is staged and changed, who changed the lines of some files, the files, the worktrees, and for each of the
 last COMMITS commits its author, title and files, with their added and
 removed lines against `git diff --minimal --numstat`. Files that moved are
 reported, not failed: git and this app guess those in their own ways.
 """
-import os, subprocess, sys
+import os, re, subprocess, sys
 
 repo, n = os.path.realpath(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "50"
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,6 +64,16 @@ for l in lines:
         mine |= {"D " + was, "A " + path} if k == "R" else {k + " " + path}
 same("staged", mine, staged)
 same("changed", {l[8:] for l in lines if l.startswith("changed ")}, changed)
+# who changed the lines of some files, as they are on the disk
+if not bare and git("rev-list", "-n1", "--all").strip():
+    for f in git("ls-files").splitlines()[:: max(1, len(git("ls-files").splitlines()) // 20)]:
+        if not os.path.isfile(os.path.join(repo, f)) or os.path.islink(os.path.join(repo, f)):
+            continue
+        r = subprocess.run(["git", "-C", repo, "blame", "--porcelain", "--", f], capture_output=True)
+        if r.returncode:
+            continue  # it is not in a commit yet
+        want = [m[1].lstrip("0")[:1] and m[1] or "0" for m in re.finditer(r"^([0-9a-f]{40,64}) \d+ \d+", r.stdout.decode("utf8", "replace"), re.M)]
+        same("blame of " + f, [l.split()[0] for l in probe("blame", f)], want)
 trees = set()
 for part in git("worktree", "list", "--porcelain").split("\n\n"):
     has = dict((l.split(" ", 1) + [""])[:2] for l in part.splitlines())

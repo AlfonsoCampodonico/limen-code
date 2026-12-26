@@ -843,6 +843,18 @@ pub fn changes_from(mut self: Repo, old: Str, new: Str) -> Result[List[Change], 
     self.from_tree(was, now)
 }
 
+// What a file that came between two trees was called in the first.
+pub fn was_called(mut self: Repo, old: Str, new: Str, path: Str) -> Result[Option[Str], Str] {
+    let mut all: List[Change] = []
+    self.between(old, new, "", mut all)?
+    // only a file that went can be the one it was
+    let found = self.moved(all.filter(|c| c.how == Deleted || c.path == path))
+    Ok(found.find(|c| c.how == Renamed && c.path == path).map(|c| c.was))
+}
+
+// The commits that a shallow clone ends at.
+pub fn ends_at(self: Repo) -> List[Bytes] { self.ends.keys().filter(|id| id != "").map(|id| unhex(id, self.wide)).filter(|x| x.is_some()).map(|x| x ?? bytes([])) }
+
 fn from_tree(mut self: Repo, old: Str, new: Str) -> Result[List[Change], Str] {
     let mut out: List[Change] = []
     self.between(old, new, "", mut out)?

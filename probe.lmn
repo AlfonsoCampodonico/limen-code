@@ -10,6 +10,7 @@ use gitwork
 use ground
 use json
 use record
+use whose
 
 fn letter(h: git.How) -> Str {
     match h {
@@ -81,6 +82,16 @@ fn main(root: Root) -> Result[(), Str] {
                 }
             }
         },
+        // a file, and a commit if it is not to be the file on the disk
+        "blame" => {
+            let at = args.get(2) ?? (r.head()?).commit
+            let text = if args.len() > 2 { None } else { Some((work.read(args[1]).map_error(|e| e.message())?).to_bytes()) }
+            let mut w = whose.start(mut r, at, args[1], text)?
+            while !w.go_on(mut r, 50)? {}
+            for p in w.found(mut r, true).parts {
+                for i in 0..<p.n { out.print("{if p.commit == "" { "0" } else { p.commit }} {p.at + i + 1}") }
+            }
+        },
         "refs" => {
             let refs = r.refs()
             for n in refs { out.print("ref {n.commit} {n.name}") }
@@ -120,7 +131,7 @@ fn main(root: Root) -> Result[(), Str] {
                 },
             }
         },
-        _ => { return Err("status, log, refs, stage, unstage, restore or commit") },
+        _ => { return Err("status, log, blame, refs, stage, unstage, restore or commit") },
     }
     Ok(())
 }

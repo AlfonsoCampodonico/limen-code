@@ -60,6 +60,9 @@ Apple silicon comes first.
   wait until *Finish Review…* sends them together, with your yes or no. *Reply…*,
   *Merge…*, which asks first, and *Open in New Worktree* are in the Pull Request
   menu too. It takes GitHub's [`gh`](https://cli.github.com), signed in.
+- **Who changed each line** (⌥⌘L): beside a file's lines, the commit each came
+  with and its date, also while you change them. The bar says what the caret's line
+  came with, and a press beside it shows that commit.
 - **Agents** (⌥⌘A) lists the sessions of Claude Code, Codex and OpenCode on this
   Mac under the worktree they are in, first where one waits for you, and then
   those of today. A press shows what was said as a page that follows along, with
@@ -215,6 +218,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |
 | `gitwork.lmn` | what git itself does for the app |
+| `whose.lmn`, `blame.lmn`, `lines.lmn` | who last changed each line, as `git blame` finds it |
 | `hubwork.lmn`, `pulls.lmn` | what `gh` does for it, and pull requests as they are shown |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |

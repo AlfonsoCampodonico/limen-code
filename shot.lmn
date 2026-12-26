@@ -79,6 +79,7 @@ fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Op
         }
         a.asks = []
         if let Some(f) = tell { work.attend(mut d, f, inbox) }
+        work.finish(mut d, inbox)
         more = false
         let mut some = true
         while some {

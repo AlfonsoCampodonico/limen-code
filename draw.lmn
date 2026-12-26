@@ -20,11 +20,22 @@ pub struct Frame {
     pub digits: Int,
     // how many columns are out of sight at the left
     pub left: Int,
+    // how many the names of those who wrote the lines take, or 0
+    pub names: Int,
+}
+
+// Who wrote a line, for the first of those that came together.
+pub struct Name {
+    pub who: Str,
+    pub when: Str,
+    // from 0 for what is old to 1 for what is new
+    pub fresh: Float,
+    pub first: Bool,
 }
 
 pub fn frame(width: Float, height: Float, size: Float, split: Bool, plain: Bool, digits: Int, left: Int) -> Frame {
     // JetBrains Mono's letters are 0.6 of its size wide
-    Frame { width: width, height: height, size: size, tall: (size * 1.6 + 0.5).to_int().to_float(), letter: size * 0.6, split: split, plain: plain, digits: digits, left: left }
+    Frame { width: width, height: height, size: size, tall: (size * 1.6 + 0.5).to_int().to_float(), letter: size * 0.6, split: split, plain: plain, digits: digits, left: left, names: 0 }
 }
 
 // The strip at the right that shows where the changes are.
@@ -32,8 +43,8 @@ pub fn strip() -> Float { 14.0 }
 
 fn body(self: Frame) -> Float { self.width - strip() }
 
-// The room for a line's number.
-pub fn gutter(self: Frame) -> Float { (self.digits + 2).to_float() * self.letter }
+// The room for a line's number, with the names before it.
+pub fn gutter(self: Frame) -> Float { (self.digits + 2 + self.names).to_float() * self.letter }
 
 // Where the new text's numbers stand, in one column.
 fn second(self: Frame) -> Float {
@@ -90,11 +101,17 @@ pub fn foot(self: Frame) -> Float { self.letter * 12.0 }
 pub fn batch() -> Int { 32 }
 
 // The picture of rows `from` and on.
-pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int) -> ui.Picture {
+pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int, name: fn(Int) -> Option[Name]) -> ui.Picture {
     let to = (from + batch()).min(l.rows.len())
     let mut out: List[ui.Shape] = []
     for r in from..<to {
         row(f, sections, l, r, (r - from).to_float() * f.tall, mut out)
+    }
+    if f.names > 0 {
+        for r in from..<to {
+            let Some(line) = l.line(sections, r, false) else { continue }
+            if let Some(n) = name(line.at) { named(f, n, (r - from).to_float() * f.tall, mut out) }
+        }
     }
     if f.split {
         // the line between the sides, where there are sides
@@ -116,6 +133,17 @@ pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int) -> 
         }
     }
     ui.picture(f.body(), (to - from).to_float() * f.tall, out)
+}
+
+fn named(f: Frame, n: Name, y: Float, mut out: List[ui.Shape]) {
+    let wide = f.names.to_float() * f.letter
+    let middle = y + f.tall / 2.0
+    out.push(ui.Box(wide - 3.0, y, 3.0, f.tall, ui.Sheer(ui.Accent, 0.12 + n.fresh * 0.68)))
+    if !n.first { return }
+    let end = wide - f.letter * 1.5
+    let date = f.letter * 10.5
+    out.push(ui.Within(f.letter, y, end - date - f.letter * 1.5, f.tall, [ui.Words(f.letter, middle, n.who, f.size - 1.5, ui.Beside, ui.Faint)]))
+    out.push(ui.Words(end, middle, n.when, f.size - 1.5, ui.Before, ui.Faint))
 }
 
 fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, mut out: List[ui.Shape]) {

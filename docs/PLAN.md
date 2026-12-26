@@ -53,10 +53,11 @@ to the reader of `.git`.
 14. The user's own settings, hooks, signing, fetch, pull and push, through git.
 15. Making, switching, renaming and deleting branches.
 16. Pull requests, through `gh`: reading, making, reviewing and merging them.
+17. Who last changed each line of a file.
 
 ## Next
 
 1. Compare two branches or commits.
-2. A history of one file, and blame.
+2. A history of one file.
 3. Rename and delete files in the explorer.
 4. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

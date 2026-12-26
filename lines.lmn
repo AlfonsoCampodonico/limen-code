@@ -1,0 +1,822 @@
+// What changed between two files, line by line. Everything here only computes.
+//
+// The search is Myers' O(ND) algorithm in linear space, as git's: from both
+// ends at once, split where they meet, each half on its own. Lines that are
+// on one side alone are changed whatever the search finds, so it never sees
+// them, and a search that gets too long settles for the best split so far.
+// What two files share at their start and end is passed over eight bytes at a
+// time, before anything is cut into lines.
+
+// Lines `a` to `a + n` of the old side that `b` to `b + m` of the new one
+// replaced, where one of the two may be 0. They count from the first line cut.
+pub struct Run {
+    pub a: Int,
+    pub b: Int,
+    pub n: Int,
+    pub m: Int,
+}
+
+// The lines of a file around what changed.
+pub struct Side {
+    pub text: Bytes,
+    // where each starts, and where the last ends
+    pub starts: List[Int],
+}
+
+pub struct Diff {
+    pub old: Side,
+    pub new: Side,
+    // how many lines of both come before the first one cut
+    pub before: Int,
+    pub runs: List[Run],
+}
+
+pub fn count(self: Side) -> Int { self.starts.len() - 1 }
+
+// The text of some of the lines.
+pub fn part(self: Side, from: Int, n: Int) -> Bytes { self.text.slice(self.starts[from], self.starts[from + n]) }
+
+// How many shared lines are cut on both sides of what changed: those printed
+// around it, and some for a change to slide along.
+fn spare() -> Int { 40 }
+
+pub fn compare(a: Bytes, b: Bytes) -> Diff {
+    let shorter = a.len().min(b.len())
+    let mut head = 0
+    while head + 8 <= shorter && a.i64_le(head) == b.i64_le(head) { head = head + 8 }
+    while head < shorter && a[head] == b[head] { head = head + 1 }
+    let mut tail = 0
+    let most = shorter - head
+    let (na, nb) = (a.len(), b.len())
+    while tail + 8 <= most && a.i64_le(na - tail - 8) == b.i64_le(nb - tail - 8) { tail = tail + 8 }
+    while tail < most && a[na - tail - 1] == b[nb - tail - 1] { tail = tail + 1 }
+    // back to the start of a line, and some lines more
+    let mut from = head
+    let mut lines = 0
+    while from > 0 {
+        if a[from - 1] == 10 {
+            lines = lines + 1
+            if lines > spare() { break }
+        }
+        from = from - 1
+    }
+    // on to the start of a line, and some lines more. A line that ends where
+    // the shared part starts may be another one
+    let mut end = na - tail
+    lines = 0
+    while end < na && lines <= spare() {
+        if a[end] == 10 { lines = lines + 1 }
+        end = end + 1
+    }
+    let end_b = nb - (na - end)
+    let mut x: List[Int] = []
+    let mut y: List[Int] = []
+    let old = Side { text: a, starts: cut(a, from, end, mut x) }
+    let new = Side { text: b, starts: cut(b, from, end_b, mut y) }
+    let (sums_x, sums_y) = (x, y)
+    let names = number(old, new, mut x, mut y)
+    let (ids_x, ids_y) = (x, y)
+    // how many lines both have before and after these, and how often each of
+    // these is among them
+    let others = || {
+        let mut around: List[Int] = []
+        let _ = cut(a, 0, from, mut around)
+        let _ = cut(a, end, na, mut around)
+        (around.len(), again(around, sums_x + sums_y, ids_x + ids_y, names))
+    }
+    let (gone, came) = changed(x, y, names, if from > 0 || end < na { Some(others) } else { None })
+    let mut gone = gone
+    let mut came = came
+    settle_groups(x, mut gone, came, Some(old))
+    settle_groups(y, mut came, gone, Some(new))
+    Diff { old: old, new: new, before: breaks(a, from), runs: gather(gone, came) }
+}
+
+// How often each line, known by its sum, is among others.
+fn again(among: List[Int], sums: List[Int], ids: List[Int], names: Int) -> List[Int] {
+    let mut size = 16
+    while size < names * 2 { size = size * 2 }
+    let mask = size - 1
+    let mut at = (0..<size).map(|_| -1)
+    for i in 0..<sums.len() {
+        let mut k = sums[i] & mask
+        while at[k] >= 0 && sums[at[k]] != sums[i] { k = (k + 1) & mask }
+        if at[k] < 0 { at[k] = i }
+    }
+    let mut times = (0..<names).map(|_| 0)
+    for h in among {
+        let mut k = h & mask
+        while at[k] >= 0 && sums[at[k]] != h { k = (k + 1) & mask }
+        if at[k] >= 0 { times[ids[at[k]]] = times[ids[at[k]]] + 1 }
+    }
+    times
+}
+
+// How many line breaks there are before a place.
+fn breaks(b: Bytes, to: Int) -> Int {
+    let mut n = 0
+    let mut i = 0
+    let line: Simd[UInt8, 32] = splat(10)
+    while i + 32 <= to {
+        let v: Simd[UInt8, 32] = simd(b, i)
+        n = n + v.eq(line).count()
+        i = i + 32
+    }
+    while i < to {
+        if b[i] == 10 { n = n + 1 }
+        i = i + 1
+    }
+    n
+}
+
+// Where lines start, and a number made of what each holds.
+fn cut(b: Bytes, from: Int, to: Int, mut sums: List[Int]) -> List[Int] {
+    let mut starts = [from]
+    let mut i = from
+    while i < to {
+        let mut h = 0
+        while i + 8 <= to {
+            let w = b.i64_le(i)
+            let x = w ^ 0x0a0a0a0a0a0a0a0a
+            if (x -% 0x0101010101010101) & ~x & (1 << 63 | 0x0080808080808080) != 0 { break }
+            h = (h ^ w) *% 0x2545F4914F6CDD1D
+            h = h ^ h >> 29
+            i = i + 8
+        }
+        let mut w = 1
+        while i < to {
+            let c = b[i]
+            w = w << 8 | c
+            i = i + 1
+            if c == 10 { break }
+        }
+        h = (h ^ w) *% 0x2545F4914F6CDD1D
+        sums.push(h ^ h >> 32)
+        starts.push(i)
+    }
+    starts
+}
+
+// Gives each different line a number of its own, in the place of its sum.
+fn number(a: Side, b: Side, mut x: List[Int], mut y: List[Int]) -> Int {
+    let mut size = 16
+    while size < (x.len() + y.len()) * 2 { size = size * 2 }
+    let mask = size - 1
+    // which line was the first of its kind there: old ones from 1, new ones
+    // from -1 down
+    let mut first = (0..<size).map(|_| 0)
+    let mut sums = first
+    let mut ids = first
+    let mut names = 0
+    for side in 0..<2 {
+        let n = if side == 0 { x.len() } else { y.len() }
+        for i in 0..<n {
+            let h = if side == 0 { x[i] } else { y[i] }
+            let me = if side == 0 { a } else { b }
+            let mut k = h & mask
+            while true {
+                let f = first[k]
+                if f == 0 {
+                    first[k] = if side == 0 { i + 1 } else { -i - 1 }
+                    sums[k] = h
+                    ids[k] = names
+                    names = names + 1
+                    break
+                }
+                if sums[k] == h && if f > 0 { same(me, i, a, f - 1) } else { same(me, i, b, -f - 1) } { break }
+                k = (k + 1) & mask
+            }
+            if side == 0 { x[i] = ids[k] } else { y[i] = ids[k] }
+        }
+    }
+    names
+}
+
+fn same(a: Side, i: Int, b: Side, j: Int) -> Bool {
+    let mut p = a.starts[i]
+    let mut q = b.starts[j]
+    let end = a.starts[i + 1]
+    if end - p != b.starts[j + 1] - q { return false }
+    while p + 8 <= end {
+        if a.text.i64_le(p) != b.text.i64_le(q) { return false }
+        p = p + 8
+        q = q + 8
+    }
+    while p < end {
+        if a.text[p] != b.text[q] { return false }
+        p = p + 1
+        q = q + 1
+    }
+    true
+}
+
+// How many times is often, in a text of so many lines.
+fn often(lines: Int) -> Int {
+    let mut i = 1
+    let mut n = lines
+    while n > 0 {
+        n = n >> 2
+        i = i << 1
+    }
+    i
+}
+
+// Which items of `x` are gone and which of `y` are new. Items are numbers
+// below `names`. When they are only a part of two texts, `others` gives how
+// many items both have around them, and how often each of these is there.
+fn changed(x: List[Int], y: List[Int], names: Int, others: Option[fn() -> (Int, List[Int])] = None) -> (List[Bool], List[Bool]) {
+    let mut gone = x.map(|_| false)
+    let mut came = y.map(|_| false)
+    // what starts and ends the same is out of the way first
+    let mut lo = 0
+    while lo < x.len() && lo < y.len() && x[lo] == y[lo] {
+        lo = lo + 1
+    }
+    let mut hx = x.len()
+    let mut hy = y.len()
+    while hx > lo && hy > lo && x[hx - 1] == y[hy - 1] {
+        hx = hx - 1
+        hy = hy - 1
+    }
+    let mut in_x = (0..<names).map(|_| 0)
+    let mut in_y = in_x
+    for i in 0..<x.len() { in_x[x[i]] = in_x[x[i]] + 1 }
+    for i in 0..<y.len() { in_y[y[i]] = in_y[y[i]] + 1 }
+    let mut more = 0
+    // only lines among many that the other side does not have can be too common
+    // to go by
+    if let Some(f) = others && (between(x, lo, hx, in_y) || between(y, lo, hy, in_x)) {
+        let (n, times) = f()
+        more = n
+        for i in 0..<names {
+            in_x[i] = in_x[i] + times[i]
+            in_y[i] = in_y[i] + times[i]
+        }
+    }
+    let (many_x, many_y) = (often(x.len() + more), often(y.len() + more))
+    // the items both sides have, and where they are
+    let mut s = Search { a: [], b: [], at_a: [], at_b: [], fore: [], back: [], gone: gone, came: came, off: 0, most: 0 }
+    for (i, drop) in told_apart(x, lo, hx, in_y, many_x.min(1024)).with_index() {
+        if drop { s.gone[lo + i] = true } else {
+            s.a.push(x[lo + i])
+            s.at_a.push(lo + i)
+        }
+    }
+    for (i, drop) in told_apart(y, lo, hy, in_x, many_y.min(1024)).with_index() {
+        if drop { s.came[lo + i] = true } else {
+            s.b.push(y[lo + i])
+            s.at_b.push(lo + i)
+        }
+    }
+    let ways = s.a.len() + s.b.len() + 3
+    s.fore = (0..<ways).map(|_| 0)
+    s.back = s.fore
+    s.off = s.b.len() + 1
+    s.most = often(ways).max(256)
+    s.walk(0, s.a.len(), 0, s.b.len(), false)
+    (s.gone, s.came)
+}
+
+// Whether an item that the other side has too could be left out as `lost`, if
+// it were often there.
+fn between(x: List[Int], from: Int, to: Int, other: List[Int]) -> Bool {
+    if to - from < 9 { return false }
+    // the most that can speak for it before each item, then after it
+    let mut before = (from..<to).map(|_| 0)
+    let mut sum = 0
+    for i in from..<to {
+        before[i - from] = sum
+        sum = if other[x[i]] == 0 { sum + 1 } else { (sum - 3).max(0) }
+    }
+    sum = 0
+    let mut i = to
+    while i > from {
+        i = i - 1
+        if other[x[i]] != 0 && sum > 0 && before[i - from] > 0 && sum + before[i - from] > 6 { return true }
+        sum = if other[x[i]] == 0 { sum + 1 } else { (sum - 3).max(0) }
+    }
+    false
+}
+
+// Which items are left out of the search: those the other side does not have,
+// and those it has often that stand among many it does not have.
+fn told_apart(x: List[Int], from: Int, to: Int, other: List[Int], many: Int) -> List[Bool] {
+    let sort = (from..<to).map(|i| if other[x[i]] == 0 { 0 } else if other[x[i]] >= many { 2 } else { 1 })
+    sort.with_index().map(|k| k.1 == 0 || k.1 == 2 && lost(sort, k.0))
+}
+
+fn lost(sort: List[Int], at: Int) -> Bool {
+    // how many the other side does not have, and has often, next to it
+    let mut none = 0
+    let mut common = 2
+    for by in [-1, 1] {
+        let had = none
+        let mut i = at + by
+        while i >= 0 && i < sort.len() && sort[i] != 1 && (i - at) * by <= 100 {
+            if sort[i] == 0 { none = none + 1 } else { common = common + 1 }
+            i = i + by
+        }
+        if none == had { return false }
+    }
+    common * 4 < common + none
+}
+
+struct Search {
+    a: List[Int],
+    b: List[Int],
+    at_a: List[Int],
+    at_b: List[Int],
+    // how far along `a` each diagonal got, from the start and from the end;
+    // diagonal `a - b` is at that plus `off`
+    fore: List[Int],
+    back: List[Int],
+    gone: List[Bool],
+    came: List[Bool],
+    off: Int,
+    // how many steps a search takes before it settles
+    most: Int,
+}
+
+// With `best` only a shortest way will do.
+fn walk(mut self: Search, a0: Int, a1: Int, b0: Int, b1: Int, best: Bool) {
+    let mut a0 = a0
+    let mut a1 = a1
+    let mut b0 = b0
+    let mut b1 = b1
+    while a0 < a1 && b0 < b1 && self.a[a0] == self.b[b0] {
+        a0 = a0 + 1
+        b0 = b0 + 1
+    }
+    while a0 < a1 && b0 < b1 && self.a[a1 - 1] == self.b[b1 - 1] {
+        a1 = a1 - 1
+        b1 = b1 - 1
+    }
+    if a0 == a1 {
+        for j in b0..<b1 { self.came[self.at_b[j]] = true }
+    } else if b0 == b1 {
+        for i in a0..<a1 { self.gone[self.at_a[i]] = true }
+    } else {
+        let (i, j, first, second) = self.split(a0, a1, b0, b1, best)
+        self.walk(a0, i, b0, j, first)
+        self.walk(i, a1, j, b1, second)
+    }
+}
+
+// A place on a shortest way through the box, or on a good one when that takes
+// too long to find; and whether the part before and after it are to be looked
+// through for a shortest way.
+fn split(mut self: Search, a0: Int, a1: Int, b0: Int, b1: Int, best: Bool) -> (Int, Int, Bool, Bool) {
+    let off = self.off
+    let far = 0x3fff_ffff_ffff_ffff
+    let (least, last) = (a0 - b1, a1 - b0)
+    let (fmid, bmid) = (a0 - b0, a1 - b1)
+    let odd = (fmid - bmid) & 1 == 1
+    let mut fmin = fmid
+    let mut fmax = fmid
+    let mut bmin = bmid
+    let mut bmax = bmid
+    self.fore[fmid + off] = a0
+    self.back[bmid + off] = a1
+    let mut cost = 0
+    while true {
+        cost = cost + 1
+        // whether some diagonal had many equal items in a row
+        let mut run = false
+        if fmin > least {
+            fmin = fmin - 1
+            self.fore[fmin - 1 + off] = -1
+        } else {
+            fmin = fmin + 1
+        }
+        if fmax < last {
+            fmax = fmax + 1
+            self.fore[fmax + 1 + off] = -1
+        } else {
+            fmax = fmax - 1
+        }
+        let mut d = fmax
+        while d >= fmin {
+            let (under, over) = (self.fore[d - 1 + off], self.fore[d + 1 + off])
+            let mut i = if under >= over { under + 1 } else { over }
+            let mut j = i - d
+            let start = i
+            while i < a1 && j < b1 && self.a[i] == self.b[j] {
+                i = i + 1
+                j = j + 1
+            }
+            if i - start > 20 { run = true }
+            self.fore[d + off] = i
+            if odd && bmin <= d && d <= bmax && self.back[d + off] <= i {
+                return (i, j, true, true)
+            }
+            d = d - 2
+        }
+        if bmin > least {
+            bmin = bmin - 1
+            self.back[bmin - 1 + off] = far
+        } else {
+            bmin = bmin + 1
+        }
+        if bmax < last {
+            bmax = bmax + 1
+            self.back[bmax + 1 + off] = far
+        } else {
+            bmax = bmax - 1
+        }
+        d = bmax
+        while d >= bmin {
+            let (under, over) = (self.back[d - 1 + off], self.back[d + 1 + off])
+            let mut i = if under < over { under } else { over - 1 }
+            let mut j = i - d
+            let start = i
+            while i > a0 && j > b0 && self.a[i - 1] == self.b[j - 1] {
+                i = i - 1
+                j = j - 1
+            }
+            if start - i > 20 { run = true }
+            self.back[d + off] = i
+            if !odd && fmin <= d && d <= fmax && i <= self.fore[d + off] {
+                return (i, j, true, true)
+            }
+            d = d - 2
+        }
+        if best { continue }
+        if run && cost > 256 && let Some(found) = self.jump((a0, a1, b0, b1), (fmin, fmax), (bmin, bmax), cost) { return found }
+        if cost >= self.most { return self.settle((a0, a1, b0, b1), (fmin, fmax), (bmin, bmax)) }
+    }
+    (a0, b0, true, true)
+}
+
+// The end of a long row of equal items that is well ahead of the others.
+fn jump(self: Search, area: (Int, Int, Int, Int), f: (Int, Int), b: (Int, Int), cost: Int) -> Option[(Int, Int, Bool, Bool)] {
+    let (a0, a1, b0, b1) = area
+    let mut best = 0
+    let mut found = (0, 0)
+    let mut d = f.1
+    while d >= f.0 {
+        let i = self.fore[d + self.off]
+        let j = i - d
+        let v = i - a0 + j - b0 - (d - a0 + b0).abs()
+        if v > 4 * cost && v > best && a0 + 20 <= i && i < a1 && b0 + 20 <= j && j < b1 && !(1..<21).any(|k| self.a[i - k] != self.b[j - k]) {
+            best = v
+            found = (i, j)
+        }
+        d = d - 2
+    }
+    if best > 0 { return Some((found.0, found.1, true, false)) }
+    d = b.1
+    while d >= b.0 {
+        let i = self.back[d + self.off]
+        let j = i - d
+        let v = a1 - i + b1 - j - (d - a1 + b1).abs()
+        if v > 4 * cost && v > best && a0 < i && i <= a1 - 20 && b0 < j && j <= b1 - 20 && !(0..<20).any(|k| self.a[i + k] != self.b[j + k]) {
+            best = v
+            found = (i, j)
+        }
+        d = d - 2
+    }
+    if best > 0 { Some((found.0, found.1, false, true)) } else { None }
+}
+
+// The furthest any diagonal got, from the start or from the end.
+fn settle(self: Search, area: (Int, Int, Int, Int), f: (Int, Int), b: (Int, Int)) -> (Int, Int, Bool, Bool) {
+    let (a0, a1, b0, b1) = area
+    let mut ahead = (-1, a0)
+    let mut d = f.1
+    while d >= f.0 {
+        let mut i = self.fore[d + self.off].min(a1)
+        if i - d > b1 { i = b1 + d }
+        if i >= a0 && i - d >= b0 && i + i - d > ahead.0 {
+            ahead = (i + i - d, i)
+        }
+        d = d - 2
+    }
+    let mut behind = (a1 + b1 + 1, a1)
+    d = b.1
+    while d >= b.0 {
+        let mut i = self.back[d + self.off].max(a0)
+        if i - d < b0 { i = b0 + d }
+        if i <= a1 && i - d <= b1 && i + i - d < behind.0 {
+            behind = (i + i - d, i)
+        }
+        d = d - 2
+    }
+    if a1 + b1 - behind.0 < ahead.0 - (a0 + b0) {
+        (ahead.1, ahead.0 - ahead.1, true, false)
+    } else {
+        (behind.1, behind.0 - behind.1, false, true)
+    }
+}
+
+fn gather(gone: List[Bool], came: List[Bool]) -> List[Run] {
+    let mut out: List[Run] = []
+    let mut i = 0
+    let mut j = 0
+    while i < gone.len() || j < came.len() {
+        let (a, b) = (i, j)
+        while i < gone.len() && gone[i] { i = i + 1 }
+        while j < came.len() && came[j] { j = j + 1 }
+        if i > a || j > b {
+            out.push(Run { a: a, b: b, n: i - a, m: j - b })
+        } else {
+            i = i + 1
+            j = j + 1
+        }
+    }
+    out
+}
+
+// How odd it looks for a change to start or end at a line: how far in the text
+// is there, and what speaks against it, as git counts it.
+fn awkward(self: Side, at: Int) -> (Int, Int) {
+    let n = self.count()
+    let here = if at >= n { -1 } else { self.indent(at) }
+    let mut above = -1
+    let mut blank = 0
+    let mut i = at - 1
+    while i >= 0 {
+        above = self.indent(i)
+        if above != -1 { break }
+        blank = blank + 1
+        if blank == 20 {
+            above = 0
+            break
+        }
+        i = i - 1
+    }
+    let mut under = -1
+    let mut more = 0
+    i = at + 1
+    while i < n {
+        under = self.indent(i)
+        if under != -1 { break }
+        more = more + 1
+        if more == 20 {
+            under = 0
+            break
+        }
+        i = i + 1
+    }
+    let mut odd = 0
+    if above == -1 && blank == 0 { odd = odd + 1 }
+    if at >= n { odd = odd + 21 }
+    let after = if here == -1 { 1 + more } else { 0 }
+    let spaced = blank + after != 0
+    odd = odd - 30 * (blank + after) + 6 * after
+    let far = if here != -1 { here } else { under }
+    if far != -1 && above != -1 {
+        if far > above {
+            odd = odd + if spaced { 10 } else { -4 }
+        } else if far < above {
+            odd = odd + if under != -1 && under > far {
+                if spaced { 17 } else { 24 }
+            } else if spaced { 17 } else { 23 }
+        }
+    }
+    (far, odd)
+}
+
+// How far in a line starts, -1 for one without anything on it.
+fn indent(self: Side, line: Int) -> Int {
+    let mut n = 0
+    for i in self.starts[line]..<self.starts[line + 1] {
+        let c = self.text[i]
+        if c == 32 { n = n + 1 } else if c == 9 { n = n + 8 - n % 8 } else if c < 9 || c > 13 { return n }
+        if n >= 200 { return 200 }
+    }
+    -1
+}
+
+// What changed as a merge sees it, as git's does: by the rarest lines that both
+// sides have first (its `histogram`), and with changes that could stand higher
+// or lower next to a change on the other side, or else as low as they go.
+pub fn matched(a: Bytes, b: Bytes) -> Diff {
+    let mut x: List[Int] = []
+    let mut y: List[Int] = []
+    let old = Side { text: a, starts: cut(a, 0, a.len(), mut x) }
+    let new = Side { text: b, starts: cut(b, 0, b.len(), mut y) }
+    let names = number(old, new, mut x, mut y)
+    Diff { old: old, new: new, before: 0, runs: matched_in(x, y, names) }
+}
+
+fn matched_in(x: List[Int], y: List[Int], names: Int) -> List[Run] {
+    let none = (0..<names).map(|_| 0)
+    let mut h = Rare { a: x, b: y, names: names, gone: x.map(|_| false), came: y.map(|_| false), first: none, times: none, next: x.map(|_| 0) }
+    h.walk(0, x.len(), 0, y.len())
+    let mut gone = h.gone
+    let mut came = h.came
+    settle_groups(x, mut gone, came, None)
+    settle_groups(y, mut came, gone, None)
+    gather(gone, came)
+}
+
+struct Rare {
+    a: List[Int],
+    b: List[Int],
+    names: Int,
+    gone: List[Bool],
+    came: List[Bool],
+    // of each different line, where it first is in the part of `a` at hand,
+    // plus one, and how often; and after each line, the next that is the same
+    first: List[Int],
+    times: List[Int],
+    next: List[Int],
+}
+
+// Lines that are more common than this on both sides are matched the plain way.
+fn common() -> Int { 64 }
+
+fn walk(mut self: Rare, a0: Int, a1: Int, b0: Int, b1: Int) {
+    let mut a0 = a0
+    let mut b0 = b0
+    while a0 < a1 && b0 < b1 {
+        let (from, to, at, common) = self.rarest(a0, a1, b0, b1)
+        if common {
+            let (all_a, all_b) = (self.a, self.b)
+            let (gone, came) = changed((a0..<a1).map(|i| all_a[i]), (b0..<b1).map(|i| all_b[i]), self.names)
+            for (i, g) in gone.with_index() { self.gone[a0 + i] = g }
+            for (i, c) in came.with_index() { self.came[b0 + i] = c }
+            return
+        }
+        if from == to { break }
+        self.walk(a0, from, b0, at)
+        a0 = to
+        b0 = at + to - from
+    }
+    for i in a0..<a1 { self.gone[i] = true }
+    for i in b0..<b1 { self.came[i] = true }
+}
+
+// The longest stretch of lines that both sides have around the rarest of
+// them: from where to where in `a`, and where in `b`. Or whether all that they
+// share is too common to tell.
+fn rarest(mut self: Rare, a0: Int, a1: Int, b0: Int, b1: Int) -> (Int, Int, Int, Bool) {
+    let mut i = a1
+    while i > a0 {
+        i = i - 1
+        let n = self.a[i]
+        self.next[i] = self.first[n]
+        self.first[n] = i + 1
+        self.times[n] = self.times[n] + 1
+    }
+    let mut best = (0, 0, 0)
+    let mut least = common() + 1
+    let mut shared = false
+    let mut j = b0
+    while j < b1 {
+        let n = self.b[j]
+        let mut after = j + 1
+        let times = self.times[n]
+        if times > 0 { shared = true }
+        if times > 0 && times <= least {
+            let mut at = self.first[n] - 1
+            while at >= 0 {
+                let mut from = at
+                let mut to = at + 1
+                let mut rare = times
+                while from > a0 && at - from < j - b0 && self.a[from - 1] == self.b[j - (at - from) - 1] {
+                    from = from - 1
+                    if rare > 1 { rare = rare.min(self.times[self.a[from]]) }
+                }
+                while to < a1 && j + to - at < b1 && self.a[to] == self.b[j + to - at] {
+                    if rare > 1 { rare = rare.min(self.times[self.a[to]]) }
+                    to = to + 1
+                }
+                after = after.max(j + to - at)
+                if best.1 - best.0 < to - from || rare < least {
+                    best = (from, to, j - (at - from))
+                    least = rare
+                }
+                at = self.next[at] - 1
+                while at >= 0 && at < to { at = self.next[at] - 1 }
+            }
+        }
+        j = after
+    }
+    for k in a0..<a1 {
+        self.first[self.a[k]] = 0
+        self.times[self.a[k]] = 0
+    }
+    (best.0, best.1, best.2, shared && least > common())
+}
+
+// A stretch of changed lines on one side, empty between two that did not.
+struct Group {
+    from: Int,
+    to: Int,
+}
+
+fn after(on: List[Bool], g: Group) -> Group {
+    let mut to = g.to + 1
+    while to < on.len() && on[to] { to = to + 1 }
+    Group { from: g.to + 1, to: to }
+}
+
+fn ahead(on: List[Bool], g: Group) -> Group {
+    let mut from = g.from - 1
+    while from > 0 && on[from - 1] { from = from - 1 }
+    Group { from: from, to: g.from - 1 }
+}
+
+// Lines that only came, or only went, can often stand a little higher or lower
+// and say the same change: `}` and the function after it, or the function and
+// its own `}`. They go to the last place next to a change on the other side,
+// else where a reader would put them when `side` is given, else as far down as
+// they can. Those they run into join them.
+fn settle_groups(ids: List[Int], mut on: List[Bool], other: List[Bool], side: Option[Side]) {
+    let mut g = after(on, Group { from: 0, to: -1 })
+    let mut o = after(other, Group { from: 0, to: -1 })
+    while true {
+        if g.to > g.from {
+            let mut highest = 0
+            let mut beside = -1
+            let mut size = 0
+            while true {
+                size = g.to - g.from
+                beside = -1
+                while raise(ids, mut on, mut g) { o = ahead(other, o) }
+                highest = g.to
+                if o.to > o.from { beside = g.to }
+                while lower(ids, mut on, mut g) {
+                    o = after(other, o)
+                    if o.to > o.from { beside = g.to }
+                }
+                if size == g.to - g.from { break }
+            }
+            if g.to != highest && beside != -1 {
+                while o.to == o.from && raise(ids, mut on, mut g) { o = ahead(other, o) }
+            } else if g.to != highest && let Some(s) = side {
+                let mut best = (-1, 0, 0)
+                for to in highest.max(g.to - size - 1).max(g.to - 100)..<g.to + 1 {
+                    let (x, y) = (s.awkward(to), s.awkward(to - size))
+                    let how = (x.0 + y.0, x.1 + y.1)
+                    let far = if how.0 > best.1 { 60 } else if how.0 < best.1 { -60 } else { 0 }
+                    if best.0 == -1 || far + how.1 - best.2 <= 0 { best = (to, how.0, how.1) }
+                }
+                while g.to > best.0 && raise(ids, mut on, mut g) { o = ahead(other, o) }
+            }
+        }
+        if g.to >= on.len() { break }
+        g = after(on, g)
+        o = after(other, o)
+    }
+}
+
+fn raise(ids: List[Int], mut on: List[Bool], mut g: Group) -> Bool {
+    if g.from == 0 || ids[g.from - 1] != ids[g.to - 1] { return false }
+    g.from = g.from - 1
+    g.to = g.to - 1
+    on[g.from] = true
+    on[g.to] = false
+    while g.from > 0 && on[g.from - 1] { g.from = g.from - 1 }
+    true
+}
+
+fn lower(ids: List[Int], mut on: List[Bool], mut g: Group) -> Bool {
+    if g.to >= on.len() || ids[g.from] != ids[g.to] { return false }
+    on[g.from] = false
+    on[g.to] = true
+    g.from = g.from + 1
+    g.to = g.to + 1
+    while g.to < on.len() && on[g.to] { g.to = g.to + 1 }
+    true
+}
+
+// What a list of changes makes of the old side.
+fn applied(d: Diff) -> Bytes {
+    let mut out = d.old.text.slice(0, d.old.starts[0])
+    let mut at = 0
+    for r in d.runs {
+        out.push_all(d.old.text.slice(d.old.starts[at], d.old.starts[r.a]))
+        out.push_all(d.new.text.slice(d.new.starts[r.b], d.new.starts[r.b + r.m]))
+        at = r.a + r.n
+    }
+    out.push_all(d.old.text.slice(d.old.starts[at], d.old.text.len()))
+    out
+}
+
+test "changes lead from one text to the other" {
+    let mut x = 7
+    for round in 0..<3000 {
+        let mut sides = [bytes([]), bytes([])]
+        for s in 0..<2 {
+            x = (x * 1103515245 + 12345) & 0x7fffffff
+            for _ in 0..<(x >> 16) % 12 {
+                x = (x * 1103515245 + 12345) & 0x7fffffff
+                sides[s].push_all(["a\n", "bb\n", "\n", "    long line of it\n", "\}\n"][(x >> 16) % 5].to_bytes())
+            }
+            if round % 7 == s { sides[s].push(97) }
+        }
+        let d = compare(sides[0], sides[1])
+        assert_eq(applied(d), sides[1])
+        assert_eq(applied(matched(sides[0], sides[1])), sides[1])
+        if sides[0] == sides[1] { assert(d.runs.is_empty()) }
+    }
+}
+
+test "a function that came is whole" {
+    let a = "fn a() \{\n    x\n\}\n\nfn c() \{\n    x\n\}\n".to_bytes()
+    let b = "fn a() \{\n    x\n\}\n\nfn b() \{\n    x\n\}\n\nfn c() \{\n    x\n\}\n".to_bytes()
+    let d = compare(a, b)
+    assert_eq(d.runs.map(|r| (r.a, r.n, r.m)), [(4, 0, 4)])
+}

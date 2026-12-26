@@ -14,6 +14,7 @@ use pulls
 use record
 use sheet
 use ui
+use whose
 
 // What is open: a folder, and the repository in it if there is one.
 pub struct Desk {
@@ -37,6 +38,8 @@ pub struct Desk {
     helped: Bool,
     pub jobs: List[Job],
     hub: Hub,
+    // the file whose lines are asked after, and when that was last told
+    whose: Option[(whose.Work, Int)],
 }
 
 // What is followed on GitHub: the list of pull requests, and one of them, or 0.
@@ -222,6 +225,31 @@ fn jot(d: Desk, r: git.Repo, n: Int, notes: List[pulls.Note]) -> Result[(), Str]
     w.shared.write(notes_at(n), json.stringify(pulls.notes_to(notes))).map_error(bad)
 }
 
+// Looks a little further for who wrote the lines, and says whether there is
+// more to look at.
+pub fn look_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
+    let Some((w, told)) = d.whose else { return false }
+    let Some(r) = d.repo else { return false }
+    let mut w = w
+    let mut r = r
+    d.whose = None
+    d.repo = None
+    let start = d.clock.now_ms().value()
+    let mut done = w.go_on(mut r, 4)
+    while done == Ok(false) && d.clock.now_ms().value() - start < 25 { done = w.go_on(mut r, 4) }
+    let now = d.clock.now_ms().value()
+    let more = done == Ok(false)
+    if let Err(e) = done { inbox.send(app.Msg.Trouble("Who wrote {w.path} is not all known: {e}")) }
+    // what is known shows while the rest is looked for
+    let say = !more || now - told > 200
+    if say { inbox.send(app.Msg.Written(w.path, w.found(mut r, !more))) }
+    d.repo = Some(r)
+    if more {
+        d.whose = Some((w, if say { now } else { told }))
+    }
+    more
+}
+
 fn learn(mut self: Desk) {
     if self.helped && self.repo.is_some() { self.jobs.push(Job { at: self.at, what: Learn }) }
 }
@@ -234,6 +262,11 @@ pub fn attend(mut d: Desk, tell: fn(Str, json.Value) -> Result[json.Value, Str],
         d.jobs = d.jobs.skip(1)
         did(mut d, j, tell(by(j), sent(j)), inbox)
     }
+}
+
+// All that `look_back` does a part at a time.
+pub fn finish(mut d: Desk, inbox: Chan[app.Msg]) {
+    while look_back(mut d, inbox) {}
 }
 
 // What is known of the agents on this computer, and what the window was told.
@@ -345,6 +378,13 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             on = Some(d)
         }
         ears.held = held
+        // who wrote the lines is found while nothing else is asked
+        let mut digs = false
+        if waiting.is_empty() && let Some(d) = on && d.whose.is_some() {
+            let mut d = d
+            digs = look_back(mut d, inbox)
+            on = Some(d)
+        }
         if waiting.is_empty() {
             let ask = select {
                 a = asks.recv() => match a {
@@ -359,7 +399,10 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                     }
                     continue
                 },
-                clock.after(pause) => app.Ask.Look,
+                clock.after(if digs { 0ms } else { pause }) => {
+                    if digs { continue }
+                    app.Ask.Look
+                },
             }
             waiting.push(ask)
         }
@@ -530,7 +573,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() } }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
@@ -601,6 +644,16 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             return if let Some(r) = d.repo { jot(d, r, n, notes) } else { Ok(()) }
         },
         Look => d.tend(),
+        WhoWrote(path, commit, was, text) => {
+            let Some(r) = d.repo else { return Ok(()) }
+            let mut r = r
+            let w = whose.start(mut r, commit, was, Some(text.to_bytes()))
+            d.repo = Some(r)
+            d.whose = w.ok().map(|w| ({ w with path: path }, 0))
+            // a file that the commit has not has no lines of anybody
+            if w.is_err() { inbox.send(app.Msg.Written(path, whose.Whose { parts: [], commits: map(), done: true, alone: true })) }
+            return Ok(())
+        },
         _ => {},
     }
     if let Search(text) = ask {

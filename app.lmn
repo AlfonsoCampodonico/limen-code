@@ -18,6 +18,7 @@ use sheet
 use time
 use torn
 use ui
+use whose
 
 pub struct App {
     // the folder's name, "" before one is open
@@ -70,6 +71,10 @@ pub struct App {
     split: Bool,
     whole: Bool,
     size: Float,
+    // whether who wrote each line stands beside it, and the file that is being
+    // looked through for that
+    names: Bool,
+    looks: Str,
     // the canvas's, without the bar under it
     area: (Float, Float),
     // how Markdown is shown, and the page of the file that is
@@ -279,6 +284,9 @@ struct Tab {
     wanted: Option[(Int, Int, Int)],
     // how far down the page of a Markdown file is, where the text does not say
     read: Float,
+    // who wrote its lines, and the commit that was asked for it, "" for none
+    whose: Option[whose.Whose],
+    since: Str,
 }
 
 // From one place to another on one side, each a row and a byte in its line.
@@ -320,6 +328,8 @@ pub enum Ask {
     Forget(List[ui.Photo]),
     // a text to find in all files
     Search(Str),
+    // who wrote a file's lines: what it is called in the commit, and its text
+    WhoWrote(Str, Str, Str, Str),
     ToClipboard(Str),
     Paste,
     // a file, what it is to hold, what it held when it was read, if that
@@ -389,6 +399,10 @@ pub enum Msg {
     Refresh,
     Split,
     Whole,
+    // who wrote the lines, and what is known of that
+    Names,
+    Written(Str, whose.Whose),
+    ToCommitOf(Str),
     // Markdown as this, or as text if it is so already
     AsPage(Bool),
     Next,
@@ -574,6 +588,8 @@ pub fn first() -> App {
         split: true,
         whole: false,
         size: 12.5,
+        names: false,
+        looks: "",
         area: (900.0, 600.0),
         paged: Both,
         beside: Both,
@@ -1328,6 +1344,7 @@ fn status(a: App) -> Str {
     if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
     let i = if t.sections.is_empty() { 0 } else { t.rows.section_at(top_row(a, t)) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
+    if let Some(c) = caret_commit(a) { return c.map(|c| "{c.author}, {day(c)}: {c.title}") ?? "This line is not committed yet" }
     if s.mark == "" {
         let n = s.new.lines.len()
         let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
@@ -1432,6 +1449,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
+            tick("Who Changed Each Line", "alt+L", a.names, Names),
             line,
             tick("Markdown: Page", "shift+V", paged(a) == Page, AsPage(true)),
             tick("Markdown: Page Beside Text", "alt+V", paged(a) == Both, AsPage(false)),
@@ -1464,6 +1482,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             c("Create Pull Request…", "", away && a.head.branch != "" && a.head.commit != "" && a.busy == "", ToPropose),
             line,
+            c("Show Commit of Line", "", caret_commit(a).map(|x| x.is_some()) ?? false, ToCommitOf(caret_commit(a).flat_map(|x| x).map(|x| x.id) ?? "")),
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
             c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
@@ -1796,7 +1815,54 @@ fn frame(a: App, t: Tab) -> draw.Frame {
     let plain = is_single(t.of)
     let wide = if paged(a) == Both && is_read(t) { half(a) } else { a.area.0 }
     let f = draw.frame(wide, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
-    { f with left: (t.left / f.letter).to_int() }
+    { f with left: (t.left / f.letter).to_int(), names: if a.names && plain && t.whose.is_some() && !(paged(a) == Page && is_read(t)) { 31 } else { 0 } }
+}
+
+fn needs_file() -> Str { "Open a file to see who changed its lines" }
+
+// Asks who wrote the lines of the file in sight, once for each commit that is
+// checked out.
+fn ask_names(mut a: App) {
+    if !a.names || a.head.commit == "" { return }
+    let Some(t) = a.tabs.get(a.at) else { return }
+    let Plain(path) = t.of else { return }
+    if !t.loaded || t.sections.len() != 1 || t.sections[0].old.lines.is_empty() { return }
+    let all = t.whose.map(|w| w.done) ?? false
+    if a.said == needs_file() { a.said = "" }
+    if t.since == a.head.commit && (all || a.looks == path) { return }
+    a.tabs[a.at].since = a.head.commit
+    a.looks = path
+    let was = a.staged.find(|c| c.path == path && c.how == Renamed).map(|c| c.was) ?? path
+    let old = t.sections[0].old
+    a.asks.push(WhoWrote(path, a.head.commit, was, old.lines.join("\n") + if t.sections[0].free || old.open { "" } else { "\n" }))
+}
+
+// Who stands beside a line.
+fn name_of(a: App, t: Tab, line: Int) -> Option[draw.Name] {
+    let w = t.whose?
+    let runs = (t.sections.get(0)?).runs
+    let id = w.of(runs, line)?
+    let first = line == 0 || w.of(runs, line - 1) != Some(id)
+    let Some(c) = w.commits.get(id) else { return Some(draw.Name { who: "Not committed yet", when: "", fresh: 1.0, first: first }) }
+    Some(draw.Name { who: if w.alone { c.title } else { c.author }, when: day(c), fresh: fresh(a, c), first: first })
+}
+
+// How new a commit is beside the last one: half after a month, little after a year.
+fn fresh(a: App, c: git.Commit) -> Float {
+    let last = a.log.get(0).map(|x| x.time) ?? c.time
+    let days = greater((last - c.time).to_float() / 86400.0, 0.0)
+    30.0 / (30.0 + days)
+}
+
+// The commit that the caret's line came with, None in it for a line that is in
+// none, while that is shown.
+fn caret_commit(a: App) -> Option[Option[git.Commit]] {
+    if !a.names { return None }
+    let t = a.tabs.get(a.at)?
+    let w = t.whose?
+    let line = t.rows.line(t.sections, (t.selected?).to.0, false)?
+    let id = w.of((t.sections.get(0)?).runs, line.at)?
+    Some(w.commits.get(id))
 }
 
 fn top_row(a: App, t: Tab) -> Int {
@@ -2879,7 +2945,7 @@ fn prepare(mut a: App) {
     }
     for k in first..<last + 1 {
         if !a.tabs[a.at].pictures.contains(k) {
-            a.tabs[a.at].pictures[k] = draw.rows(f, t.sections, t.rows, k * draw.batch())
+            a.tabs[a.at].pictures[k] = draw.rows(f, t.sections, t.rows, k * draw.batch(), |line| name_of(a, t, line))
         }
     }
     if a.tabs[a.at].strip.is_none() {
@@ -2951,7 +3017,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
     let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
-    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0 }
+    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "" }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
             a.tabs[p.0] = t
@@ -3299,6 +3365,11 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
     let i = t.rows.section_at(first)
     if row == first && y < f.tall && t.top > t.rows.heads[i].to_float() * f.tall {
         a.tabs[a.at].top = t.rows.heads[i].to_float() * f.tall
+        return
+    }
+    if x < f.names.to_float() * f.letter {
+        // who wrote it leads to what else came with it
+        if let Some(l) = t.rows.line(t.sections, row, false) && let Some(id) = t.whose.flat_map(|w| w.of(t.sections[0].runs, l.at)) { act_on(mut a, ToCommitOf(id)) }
         return
     }
     match t.rows.rows.get(row) {
@@ -3744,6 +3815,11 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     let old = a.tabs[i]
     let was = old.top
     // what is written here and not saved is over what the disk has
+    // lines that are others now are asked after again
+    if a.tabs[i].sections.get(0).map(|s| s.old.lines) != sections.get(0).map(|s| s.old.lines) {
+        a.tabs[i].whose = None
+        a.tabs[i].since = ""
+    }
     a.tabs[i].sections = sections.map(|s| {
         if s.free && let Some(d) = a.drafts.get(s.path) && d.is_dirty() { s.with_lines(d.lines) } else { s }
     })
@@ -3779,6 +3855,7 @@ pub fn step(mut a: App, m: Msg) {
         _ => false,
     }
     watch(mut a)
+    ask_names(mut a)
     if !still || a.list.is_empty() { a.list = places(a) }
     let same = match m {
         Loaded(..) | CloseTab(_) | CloseThis => false,
@@ -4064,6 +4141,18 @@ fn act_on(mut a: App, m: Msg) {
         Whole => {
             a.whole = !a.whole
             for i in 0..<a.tabs.len() { again(mut a, i) }
+        },
+        Names => {
+            a.names = !a.names
+            if a.names && !(a.tabs.get(a.at).map(|t| if let Plain(_) = t.of { true } else { false }) ?? false) { a.said = needs_file() }
+        },
+        Written(path, w) => if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Plain(path)) {
+            a.tabs[p.0].whose = Some(w)
+            a.tabs[p.0].pictures = map()
+        },
+        ToCommitOf(id) => {
+            let w = a.tabs.get(a.at).flat_map(|t| t.whose)
+            if let Some(c) = w.flat_map(|w| w.commits.get(id)) { open_commit(mut a, c) }
         },
         AsPage(alone) => as_page(mut a, alone),
         Next => next_change(mut a, 1),
@@ -5336,3 +5425,36 @@ test "a pull request is merged only after a yes" {
 }
 
 fn question_of(t: ui.Trial[App, Msg]) -> Str { "{t.state.over}" }
+
+test "who changed each line" {
+    let mut t = opened()
+    t.tell(Names)
+    assert_eq(status(t.state), needs_file())
+    t.tell(Go(2))
+    let Some(Read(path)) = t.state.asks.last() else { panic("no file") }
+    t.tell(Loaded(Plain(path), [], [doc.live(path, path, "", "1\n2\n3\n".to_bytes(), "1\nnew\n3\n".to_bytes())]))
+    // asked once, about the text as it was
+    assert_eq(t.state.asks.last(), Some(WhoWrote(path, "abc", path, "1\n2\n3\n")))
+    let n = t.state.asks.len()
+    t.tell(Say_(""))
+    assert_eq(t.state.asks.len(), n)
+    let c = |id: Str, who: Str| git.Commit { id: id, tree: "", parents: [], author: who, time: 1767225600, made: 0, zone: 0, title: "Why {id}", message: "" }
+    let w = whose.Whose { parts: [whose.Part { at: 0, n: 2, commit: "x" }, whose.Part { at: 2, n: 1, commit: "y" }], commits: map([("x", c("x", "Ann")), ("y", c("y", "Bob"))]), done: true, alone: false }
+    t.tell(Written(path, w))
+    let shown = "{board(t.state)}"
+    assert(shown.contains("Ann") && shown.contains("Bob") && shown.contains("Not committed yet"))
+    assert_eq(status(t.state), "Ann, 01 Jan 2026: Why x")
+    // one author's name says nothing
+    t.tell(Written(path, { w with alone: true }))
+    assert("{board(t.state)}".contains("Why y"))
+    // a press on one shows the commit
+    t.tell(Keep)
+    hears(mut t, ui.Down(20.0, 30.0, 1, no_keys()))
+    assert_eq(t.state.tabs.last().map(|x| x.of), Some(Made("x")))
+    // another commit is checked out
+    t.tell(Go(2))
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abd" }, files: [path] }))
+    assert(t.state.asks.any(|k| if let WhoWrote(_, "abd", _, _) = k { true } else { false }))
+    t.tell(Names)
+    assert(!"{board(t.state)}".contains("Ann"))
+}

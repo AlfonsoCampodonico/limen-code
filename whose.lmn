@@ -1,0 +1,102 @@
+// Who last changed each line of a file: blame.lmn works it out from what
+// git.lmn reads, a part at a time, and the window shows it beside the lines.
+use blame
+use diff
+use git
+use hash
+
+// Lines next to each other that came with one commit, "" for none yet.
+pub struct Part {
+    pub at: Int,
+    pub n: Int,
+    pub commit: Str,
+}
+
+// What is known of a file until now. The lines are those of the text it was
+// asked for, which is the older one where the file is being changed.
+pub struct Whose {
+    pub parts: List[Part],
+    pub commits: Map[Str, git.Commit],
+    pub done: Bool,
+    // whether they are all of one author, whose name then says nothing
+    pub alone: Bool,
+}
+
+struct Reader {
+    r: git.Repo,
+}
+
+fn commit(mut self: Reader, id: Bytes) -> Result[Bytes, Str] { self.read(id) }
+
+fn read(mut self: Reader, id: Bytes) -> Result[Bytes, Str] { Ok((self.r.read(hash.hex(id))?).data) }
+
+fn moved(mut self: Reader, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str] { self.r.was_called(hash.hex(old), hash.hex(new), path) }
+
+// What is being worked out.
+pub struct Work {
+    pub path: Str,
+    b: blame.Blame,
+    commits: Map[Str, git.Commit],
+}
+
+// Begins with a file's text, or with the file in a commit if none is given.
+pub fn start(mut r: git.Repo, commit: Str, path: Str, text: Option[Bytes]) -> Result[Work, Str] {
+    let id = r.id_of(commit)?
+    let mut from = Reader { r: r }
+    let ends = r.ends_at()
+    let b = blame.start(id.len(), id, path, text, mut from, ends)?
+    r = from.r
+    Ok(Work { path: path, b: b, commits: map() })
+}
+
+// Looks at some commits more, and says whether that was all.
+pub fn go_on(mut self: Work, mut r: git.Repo, most: Int) -> Result[Bool, Str] {
+    let mut from = Reader { r: r }
+    let done = self.b.go_on(most, mut from)
+    r = from.r
+    done
+}
+
+pub fn found(mut self: Work, mut r: git.Repo, done: Bool) -> Whose {
+    let mut parts: List[Part] = []
+    for h in self.b.found() {
+        let id = if h.commit.is_empty() { "" } else { hash.hex(h.commit) }
+        if id != "" && !self.commits.contains(id) && let Ok(c) = r.commit(id) { self.commits[id] = c }
+        let k = parts.len() - 1
+        if k >= 0 && parts[k].commit == id && parts[k].at + parts[k].n == h.at { parts[k].n = parts[k].n + h.n } else { parts.push(Part { at: h.at, n: h.n, commit: id }) }
+    }
+    Whose { parts: parts, commits: self.commits, done: done, alone: self.commits.values().map(|c| c.author).distinct().len() < 2 }
+}
+
+// The commit that a line came with, "" for one that is in none, and None while
+// that is not known. `runs` lead from the text it was asked for to the one that
+// is shown.
+pub fn of(self: Whose, runs: List[diff.Run], line: Int) -> Option[Str] {
+    let r = runs[last(runs.len(), |i| runs[i].b <= line)?]
+    if !r.same {
+        return if line < r.b + r.m { Some("") } else { None }
+    }
+    let at = r.a + line - r.b
+    let p = self.parts[last(self.parts.len(), |i| self.parts[i].at <= at)?]
+    if at < p.at + p.n { Some(p.commit) } else { None }
+}
+
+// The last of `n`, in order, for which it is so.
+fn last(n: Int, is_so: fn(Int) -> Bool) -> Option[Int] {
+    let mut low = 0
+    let mut high = n
+    while low < high {
+        let mid = (low + high) / 2
+        if is_so(mid) { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { None } else { Some(low - 1) }
+}
+
+test "lines that are being changed keep who wrote the others" {
+    let w = Whose { parts: [Part { at: 0, n: 2, commit: "a" }, Part { at: 2, n: 1, commit: "b" }], commits: map(), done: false, alone: true }
+    let to = |text: Str| diff.runs(diff.text("1\n2\n3\n4\n"), diff.text(text))
+    let all = |text: Str| (0..<text.lines().len()).map(|i| w.of(to(text), i))
+    assert_eq(all("1\n2\n3\n4\n"), [Some("a"), Some("a"), Some("b"), None])
+    assert_eq(all("1\nnew\n2\nother\n4\n"), [Some("a"), Some(""), Some("a"), Some(""), None])
+    assert_eq(w.of([], 0), None)
+}
