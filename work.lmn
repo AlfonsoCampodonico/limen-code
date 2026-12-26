@@ -6,7 +6,9 @@ use diff
 use doc
 use find
 use git
+use gitwork
 use ground
+use json
 use record
 use sheet
 use ui
@@ -28,6 +30,75 @@ pub struct Desk {
     // commits of it were asked for
     refs: List[git.Ref],
     tree: Int,
+    // whether git itself can be asked for things, and what is to be asked of
+    // it now: that can take long, so whoever has the desk does it beside
+    helped: Bool,
+    pub jobs: List[Job],
+}
+
+// Something for git itself to do, in the folder it is about.
+pub struct Job {
+    at: Str,
+    what: Task,
+}
+
+enum Task {
+    // the user's own settings
+    Learn,
+    Commit(app.Commit),
+}
+
+// What to send for it (gitwork.lmn).
+pub fn sent(j: Job) -> json.Value {
+    let s = |key: Str, text: Str| json.field(key, json.Value.Str(text))
+    let b = |key: Str, yes: Bool| json.field(key, json.Value.Bool(yes))
+    json.Value.Obj([s("at", j.at)] + match j.what {
+        Learn => [s("what", "settings")],
+        Commit(c) => {
+            let cut = c.who.index_of("<") ?? c.who.len()
+            [s("what", "commit"), s("message", c.message), b("amend", c.amend), b("anyway", c.anyway), s("name", c.who.slice(0, cut).trim()), s("mail", c.who.slice(cut, c.who.len()).replace("<", "").replace(">", "").trim())]
+        },
+    })
+}
+
+// Takes what came of it.
+pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.Msg]) {
+    match j.what {
+        Learn => {
+            // the folder can be another by now
+            if d.at != j.at { return }
+            let Some(r) = d.repo else { return }
+            let Ok(v) = came else { return }
+            let text = |key: Str| v.get(key).flat_map(|t| t.as_str()) ?? ""
+            let own = git.Own { settings: gitwork.entries(text("settings")).map(|e| (e.1, e.2, e.3)), ignore: text("ignore"), attributes: text("attributes") }
+            if r.own() == Some(own) { return }
+            let mut r = r
+            r.learn(own)
+            d.repo = Some(r)
+        },
+        Commit(c) => match came {
+            Ok(id) => {
+                inbox.send(app.Msg.Committed((id.as_str() ?? "").slice(0, 7), c.message.trim().split("\n")[0]))
+                d.learn()
+            },
+            Err(e) => inbox.send(app.Msg.Refused(c, e)),
+        },
+    }
+    if d.at == j.at && let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+}
+
+fn learn(mut self: Desk) {
+    if self.helped && self.repo.is_some() { self.jobs.push(Job { at: self.at, what: Learn }) }
+}
+
+// Does its jobs at once, for a program that can wait.
+pub fn attend(mut d: Desk, tell: fn(json.Value) -> Result[json.Value, Str], inbox: Chan[app.Msg]) {
+    d.helped = true
+    if d.repo.map(|r| r.own().is_none()) == Some(true) && d.jobs.is_empty() { d.learn() }
+    while let Some(j) = d.jobs.first() {
+        d.jobs = d.jobs.skip(1)
+        did(mut d, j, tell(sent(j)), inbox)
+    }
 }
 
 // What is known of the agents on this computer, and what the window was told.
@@ -282,7 +353,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0 }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [] }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
@@ -357,6 +428,20 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     let mut r = r
     d.repo = None
     let place = record.Place { work: d.full, held: d.held, clock: d.clock }
+    if let Make(c) = ask && d.helped {
+        match by_git(mut r, place, c) {
+            Ok(Some(c)) => {
+                d.repo = Some(r)
+                d.jobs.push(Job { at: d.at, what: Commit(c) })
+                return answer(mut d, app.Ask.Look, inbox)
+            },
+            Ok(None) => {},
+            Err(e) => {
+                d.repo = Some(r)
+                return Err("Not committed: {e}")
+            },
+        }
+    }
     if let Some(done) = change(mut r, place, ask, inbox) {
         d.repo = Some(r)
         // it shows what is so now, and then what went wrong
@@ -381,6 +466,19 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     }
     d.repo = Some(r)
     done
+}
+
+// The commit as git itself is to make it, because it has programs to run at it
+// or signs it; None where this app makes the same.
+fn by_git(mut r: git.Repo, p: record.Place, c: app.Commit) -> Result[Option[app.Commit], Str] {
+    if (record.stopped(mut r, p, c.who)?).is_none() { return Ok(None) }
+    if c.all {
+        let some = (r.status()?).changed
+        record.stage(mut r, p, some)?
+    }
+    if c.who != "" || record.named(r).is_some() { return Ok(Some(c)) }
+    // as for one made here
+    Ok(record.who(r, "").map(|w| { c with who: "{w.0} <{w.1}>" }))
 }
 
 // Does what changes the repository, and gives what is to be said about it.

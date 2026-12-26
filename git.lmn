@@ -40,6 +40,17 @@ pub struct Repo {
     // objects read lately, by name, and what they weigh
     kept: Map[Str, Object],
     weight: Int,
+    // what the user has for all repositories, once it is known
+    own_says: Option[Own],
+}
+
+// A user's own settings for git, and what is ignored and said of files in all
+// of their repositories. Only git's own program can read these for the app.
+pub struct Own {
+    // the part, the key and the value, with the repository's own among them
+    pub settings: List[(Str, Str, Str)],
+    pub ignore: Str,
+    pub attributes: Str,
 }
 
 pub enum Kind {
@@ -126,6 +137,7 @@ pub fn open(work: Fs, at: Str, held: ground.Ground) -> Result[Opening, Str] {
         packs: [],
         kept: map(),
         weight: 0,
+        own_says: None,
     }
     r.find_packs()
     Ok(Here(r))
@@ -452,11 +464,23 @@ fn has(self: Repo, id: Bytes) -> Bool {
     self.packs.any(|p| p.find(id).is_some()) || self.stores.any(|s| s.exists("{name.slice(0, 2)}/{name.slice(2, name.len())}"))
 }
 
-// What this repository's own settings say. Those for all of a user's are not
-// in a folder that is held.
+// What the settings say: this repository's own, and then those of the user,
+// if they are known. Those are not in a folder that is held.
 pub fn set(self: Repo, part: Str, key: Str) -> Option[Str] {
-    settings("{self.common.read("config") ?? ""}\n{self.git.read("config.worktree") ?? ""}").filter(|s| s.0 == part && s.1 == key).last().map(|s| s.2)
+    let here = settings("{self.common.read("config") ?? ""}\n{self.git.read("config.worktree") ?? ""}")
+    for all in [here, self.own_says.map(|o| o.settings) ?? []] {
+        if let Some(s) = all.filter(|s| s.0 == part && s.1 == key).last() { return Some(s.2) }
+    }
+    None
 }
+
+// The user's own settings, or what they are by now.
+pub fn learn(mut self: Repo, own: Own) {
+    self.own_says = Some(own)
+    self.modules = map()
+}
+
+pub fn own(self: Repo) -> Option[Own] { self.own_says }
 
 // The bytes that an object's name in letters stands for.
 pub fn id_of(self: Repo, id: Str) -> Result[Bytes, Str] {
@@ -1126,7 +1150,7 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         }
     }
     staged = staged.filter(|c| !torn.contains(c.path))
-    let fresh = untracked(self.work, ignore.none().with_file("", self.common.read("info/exclude") ?? ""), known, mut inner)
+    let fresh = untracked(self.work, ignore.none().with_file("", self.own_says.map(|o| o.ignore) ?? "").with_file("", self.common.read("info/exclude") ?? ""), known, mut inner)
     let new = stats(self.work, fresh)
     for path in fresh {
         let Some(i) = new.get(path) else { continue }
@@ -1407,7 +1431,7 @@ fn module(mut self: Repo, f: Known, unseen: Str) -> Option[Change] {
     let mut r = match known {
         Some(r) => r,
         None => match open(self.work.under(f.path), ground.join(self.at, f.path), self.ground) {
-            Ok(Here(r)) => r,
+            Ok(Here(r)) => { r with own_says: self.own_says },
             _ => { return None },
         },
     }

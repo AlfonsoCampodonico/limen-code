@@ -2,10 +2,13 @@
 // git itself:
 //   limen build probe.lmn -o build/probe
 //   build/probe --grant fs=/:ro -- /path/to/REPO status
-// and does what record.lmn does, for dev/compare_writes.py, with `fs=/`.
+// and does what record.lmn does, for dev/compare_writes.py, with `fs=/`. With
+// `exec=git` it does what gitwork.lmn does: `REPO git '{"what":"fetch"}'`.
 use diff
 use git
+use gitwork
 use ground
+use json
 use record
 
 fn letter(h: git.How) -> Str {
@@ -24,6 +27,14 @@ fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
     let at = args.get(0) ?? ""
     let held = ground.none().with("/", root.fs)
+    if args.get(1) == Some("git") {
+        let ask = match json.parse(args.get(2) ?? "")? {
+            Obj(fields) => json.Value.Obj([json.field("at", json.Value.Str(at))] + fields),
+            _ => { return Err("what is asked for is an object") },
+        }
+        out.print(json.stringify(gitwork.answer(root.exec, root.fs.read_only(), ("/tmp", root.fs.under("tmp")), ask, |s| out.print(s))?))
+        return Ok(())
+    }
     let Some(work) = held.reach(at) else { return Err("not reached") }
     // with a folder less than all, for what is asked for then
     let mut r = match git.open(work, at, if args.contains("--alone") { ground.none() } else { held })? {

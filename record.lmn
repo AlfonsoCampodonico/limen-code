@@ -2,8 +2,8 @@
 // run, so what git would run at these (hooks, filters, a program that signs)
 // is looked for, and it stops there or says so.
 //
-// Of the settings only the repository's own are seen, not those for all of a
-// user's repositories.
+// Of the settings only the repository's own are seen, and those for all of a
+// user's repositories once git was asked for them (gitwork.lmn).
 use git
 use ground
 use hash
@@ -215,20 +215,33 @@ fn restore_one(mut r: git.Repo, p: Place, mut marks: Marks, c: git.Change) -> Re
 // What `.gitattributes` and the settings say of files.
 struct Marks {
     work: Fs,
+    // those of the user, under all others, and of the repository, over them
+    wide: Str,
     extra: Str,
     crlf: Str,
+    // the filters there are programs for, if that is known
+    filters: Option[List[Str]],
     // the `.gitattributes` read, by folder
     read: Map[Str, Str],
 }
 
 fn marks_of(r: git.Repo) -> Marks {
-    Marks { work: r.work, extra: r.shared().read("info/attributes") ?? "", crlf: (r.set("core", "autocrlf") ?? "").to_lower(), read: map() }
+    let own = r.own()
+    Marks {
+        work: r.work,
+        wide: own.map(|o| o.attributes) ?? "",
+        extra: r.shared().read("info/attributes") ?? "",
+        crlf: (r.set("core", "autocrlf") ?? "").to_lower(),
+        filters: own.map(|o| o.settings.filter(|s| s.0.starts_with("filter.") && s.2 != "").map(|s| s.0.slice(7, s.0.len()))),
+        read: map(),
+    }
 }
 
 // The last thing that is said of a file, by attribute: "set", "unset" or a value.
 fn of(mut self: Marks, path: Str) -> Map[Str, Str] {
     let parts = path.split("/")
     let mut out: Map[Str, Str] = map()
+    said_in(self.wide, "", path, mut out)
     for n in 0..<parts.len() {
         let under = parts.take(n).map(|x| "{x}/").join("")
         if !self.read.contains(under) { self.read[under] = self.work.read("{under}.gitattributes") ?? "" }
@@ -259,9 +272,11 @@ fn said_in(text: Str, under: Str, path: Str, mut out: Map[Str, Str]) {
 }
 
 // What git would do with a file that this does not.
-fn stops(all: Map[Str, Str], data: Bytes) -> Result[(), Str] {
+fn stops(self: Marks, all: Map[Str, Str], data: Bytes) -> Result[(), Str] {
     let filter = all.get("filter") ?? "unset"
-    if filter != "unset" && filter != "set" { return Err("goes through the filter `{filter}`, which this app does not run: use git for it") }
+    // git passes over one that it has no program for
+    let runs = self.filters.map(|f| f.contains(filter)) ?? true
+    if filter != "unset" && filter != "set" && runs { return Err("goes through the filter `{filter}`, which this app does not run: use git for it") }
     if (all.get("working-tree-encoding") ?? "unset") != "unset" { return Err("is kept in another encoding, which this app does not do: use git for it") }
     if all.get("ident") == Some("set") && data.to_str().contains("$Id") { return Err("has an $Id$ that git fills in, which this app does not do: use git for it") }
     Ok(())
@@ -271,7 +286,7 @@ fn stops(all: Map[Str, Str], data: Bytes) -> Result[(), Str] {
 // `was` is what it kept before.
 fn cleaned(mut self: Marks, path: Str, data: Bytes, was: Bytes) -> Result[Bytes, Str] {
     let all = self.of(path)
-    stops(all, data)?
+    self.stops(all, data)?
     let text = data.to_str()
     if !text.contains("\r\n") { return Ok(data) }
     let how = all.get("text") ?? (if all.contains("eol") { "set" } else if self.crlf == "true" || self.crlf == "input" { "auto" } else { "unset" })
@@ -282,7 +297,7 @@ fn cleaned(mut self: Marks, path: Str, data: Bytes, was: Bytes) -> Result[Bytes,
 // Whether git would write this as it is.
 fn can_write(mut self: Marks, path: Str, data: Bytes) -> Result[(), Str] {
     let all = self.of(path)
-    stops(all, data)?
+    self.stops(all, data)?
     let how = all.get("text") ?? ""
     if how != "unset" && (all.get("eol") == Some("crlf") || self.crlf == "true") && data.to_str().contains("\n") && !data.to_str().contains("\r") {
         return Err("has line ends that git changes: use git for it")
@@ -346,7 +361,7 @@ pub fn commit(mut r: git.Repo, p: Place, o: Order) -> Result[Outcome, Str] {
     if who(r, o.who).is_none() { return Ok(Nameless) }
     let me = me(r, p, o.who)
     if !o.anyway {
-        if let Some(what) = stopped(r, w, last, me) { return Ok(Stopped(what)) }
+        if let Some(what) = why_not(r, w, last, me) { return Ok(Stopped(what)) }
     }
     let mut parents: List[Bytes] = merged
     let mut author = me
@@ -451,9 +466,15 @@ fn zone(clock: Clock) -> Int {
     }
 }
 
-// Who makes the commit: who is told, who the repository's settings say, or who
-// did something here last.
-fn who(r: git.Repo, told: Str) -> Option[(Str, Str)] {
+// Who git's settings name, if they do.
+pub fn named(r: git.Repo) -> Option[(Str, Str)] {
+    let (name, mail) = (r.set("user", "name") ?? "", r.set("user", "email") ?? "")
+    if name != "" && mail != "" { Some((name, mail)) } else { None }
+}
+
+// Who makes the commit: who is told, who the settings say, or who did
+// something here last.
+pub fn who(r: git.Repo, told: Str) -> Option[(Str, Str)] {
     if let Some(p) = person(told) && p.name != "" { return Some((p.name, p.mail)) }
     let (name, mail) = (r.set("user", "name") ?? "", r.set("user", "email") ?? "")
     if name != "" && mail != "" { return Some((name, mail)) }
@@ -469,8 +490,18 @@ fn who(r: git.Repo, told: Str) -> Option[(Str, Str)] {
     None
 }
 
+// What makes a commit one for git itself, if anything does.
+pub fn stopped(mut r: git.Repo, p: Place, told: Str) -> Result[Option[Str], Str] {
+    let w = where(p, r)?
+    let last = match (write.head(w)?).id {
+        Some(id) => Some(raw(mut r, hash.hex(id))?),
+        None => None,
+    }
+    Ok(why_not(r, w, last, me(r, p, told)))
+}
+
 // What git would run now, said to go after "This app runs no programs, and".
-fn stopped(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> Option[Str] {
+fn why_not(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> Option[Str] {
     let yes = (r.set("commit", "gpgsign") ?? "").to_lower()
     let sign = ["true", "yes", "on", "1"].contains(yes)
     let mut hooks: List[Str] = []
@@ -481,7 +512,7 @@ fn stopped(r: git.Repo, w: write.Where, last: Option[Raw], me: write.Person) -> 
     if hooks.len() > 0 { out.push("this repository has hooks for a commit ({hooks.join(", ")})") }
     if sign {
         out.push("commits here are to be signed, which this one will not be")
-    } else if let Some(l) = last && l.signed && l.committer.mail == me.mail && yes == "" {
+    } else if let Some(l) = last && l.signed && l.committer.mail == me.mail && yes == "" && r.own().is_none() {
         out.push("your last commit here is signed, which this one will not be")
     }
     if out.is_empty() { None } else { Some(out.join(", and ")) }
@@ -554,7 +585,7 @@ fn me(r: git.Repo, p: Place, told: Str) -> write.Person {
 }
 
 fn can_write_all(mut self: Marks, files: List[write.File], read: fn(List[Bytes]) -> Result[List[Bytes], Str]) -> Result[(), Str] {
-    if self.extra == "" && self.crlf != "true" && self.read.is_empty() { return Ok(()) }
+    if self.extra == "" && self.wide == "" && self.crlf != "true" && self.read.is_empty() { return Ok(()) }
     for f in files {
         if f.mode != write.file_mode(true) && f.mode != write.file_mode(false) { continue }
         let all = self.of(f.path)
@@ -614,7 +645,7 @@ test "who made it" for (s, name, mail, at, zone) in [
 test "line ends" (fs: virtual Fs) {
     assert(fs.write(".gitattributes", "* text=auto\n*.bat eol=crlf\n*.png binary\n*.psd filter=lfs -text\n").is_ok())
     assert(fs.make_dir("a").is_ok() && fs.write("a/.gitattributes", "*.raw -text\n").is_ok())
-    let mut m = Marks { work: fs, extra: "", crlf: "", read: map() }
+    let mut m = Marks { work: fs, wide: "*.big filter=big\n*.odd filter=odd\n", extra: "", crlf: "", filters: Some(["lfs", "big"]), read: map() }
     let crlf = "one\r\ntwo\r\n".to_bytes()
     let lf = Ok("one\ntwo\n".to_bytes())
     assert_eq(m.cleaned("a/x.txt", crlf, bytes([])), lf)
@@ -624,6 +655,9 @@ test "line ends" (fs: virtual Fs) {
     assert_eq(m.cleaned("a/x.raw", crlf, bytes([])), Ok(crlf))
     assert_eq(m.cleaned("x.png", crlf, bytes([])), Ok(crlf))
     assert(m.cleaned("x.psd", crlf, bytes([])).is_err())
+    // the user's own, one with a program and one without
+    assert(m.cleaned("x.big", crlf, bytes([])).is_err())
+    assert_eq(m.cleaned("x.odd", crlf, bytes([])), lf)
     assert(m.can_write("x.bat", "a\n".to_bytes()).is_err())
     assert(m.can_write("x.txt", "a\n".to_bytes()).is_ok())
 }

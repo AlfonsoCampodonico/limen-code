@@ -1,0 +1,160 @@
+// What git itself does for the app: the user's own settings, commits with
+// their hooks and signatures, and what goes to other computers and comes from
+// them. It is run beside the window, in the program that may start others, and
+// knows this short list and nothing else.
+use hash
+use json
+
+// How a program that was started did.
+struct Ran {
+    good: Bool,
+    out: Str,
+    // what it said, for a person to read
+    said: Str,
+}
+
+fn run(exec: Exec, at: Str, args: List[Str]) -> Result[Ran, Str] {
+    if !at.starts_with("/") { return Err("`{at}` is no folder") }
+    let r = exec.run("git", ["-C", at] + args).map_error(|e| "git cannot be started: {e.message()}")?
+    Ok(Ran { good: r.code == 0, out: r.stdout, said: plain(if r.stderr.trim() == "" { r.stdout } else { r.stderr }) })
+}
+
+fn text(ask: json.Value, key: Str) -> Str { ask.get(key).flat_map(|v| v.as_str()) ?? "" }
+
+fn yes(ask: json.Value, key: Str) -> Bool { ask.get(key).flat_map(|v| v.as_bool()) ?? false }
+
+// `scratch` is a folder to write in, and where it is.
+pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
+    let at = text(ask, "at")
+    match text(ask, "what") {
+        "settings" => settings(exec, disk, at),
+        "commit" => commit(exec, scratch, at, ask),
+        "fetch" => {
+            say("Fetching…")
+            done(run(exec, at, ["fetch", "--all"])?)
+        },
+        "pull" => {
+            say("Pulling…")
+            // how, when both sides have commits of their own and git is not
+            // told what to do then
+            done(run(exec, at, ["pull"] + match text(ask, "how") {
+                "merge" => ["--no-rebase", "--no-edit"],
+                "rebase" => ["--rebase"],
+                _ => ["--no-edit"],
+            })?)
+        },
+        "push" => {
+            say("Pushing…")
+            let to = text(ask, "to")
+            if to.starts_with("-") { return Err("`{to}` is no remote") }
+            done(run(exec, at, if to == "" { ["push"] } else { ["push", "--set-upstream", to, "HEAD"] })?)
+        },
+        what => Err("`{what}` is not known here"),
+    }
+}
+
+fn done(r: Ran) -> Result[json.Value, Str] {
+    if r.good { Ok(json.Value.Str(r.said)) } else { Err(r.said) }
+}
+
+// ---------- settings ----------
+
+// What git reads for a repository: every setting with where it is from, and
+// what is ignored in all of a user's repositories.
+fn settings(exec: Exec, disk: Fs, at: Str) -> Result[json.Value, Str] {
+    let all = run(exec, at, ["config", "--list", "--show-scope", "-z"])?
+    if !all.good { return Err(all.said) }
+    let file = |key: Str, usual: Str| {
+        // git itself knows where `~` is
+        let Ok(r) = run(exec, at, ["config", "--type=path", "--default", usual, "--get", key]) else { return "" }
+        let path = r.out.trim()
+        if r.good && path.starts_with("/") { disk.read(path.slice(1, path.len())) ?? "" } else { "" }
+    }
+    Ok(json.Value.Obj([
+        json.field("settings", json.Value.Str(all.out)),
+        json.field("ignore", json.Value.Str(file("core.excludesfile", "~/.config/git/ignore"))),
+        json.field("attributes", json.Value.Str(file("core.attributesfile", "~/.config/git/attributes"))),
+    ]))
+}
+
+// ---------- commits ----------
+
+fn commit(exec: Exec, scratch: (Str, Fs), at: Str, ask: json.Value) -> Result[json.Value, Str] {
+    let (under, fs) = scratch
+    let name = "message-{hash.sha256_hex((at + text(ask, "message")).to_bytes()).slice(0, 16)}.txt"
+    fs.write(name, text(ask, "message")).map_error(|e| "the message cannot be written down: {e.message()}")?
+    defer {
+        let _ = fs.remove(name)
+    }
+    let mut args: List[Str] = []
+    // who it is by, where the settings do not say
+    if text(ask, "name") != "" { args = ["-c", "user.name={text(ask, "name")}", "-c", "user.email={text(ask, "mail")}"] }
+    args = args + ["commit", "--quiet", "--file", "{under}/{name}", "--cleanup=whitespace"]
+    if yes(ask, "amend") { args.push("--amend") }
+    if yes(ask, "anyway") { args.push("--no-verify") }
+    let r = run(exec, at, args)?
+    if !r.good { return Err(r.said) }
+    let head = run(exec, at, ["rev-parse", "HEAD"])?
+    if head.good { Ok(json.Value.Str(head.out.trim())) } else { Err(head.said) }
+}
+
+// ---------- what programs say ----------
+
+// Text for a terminal, without its colours and with only the last of what is
+// written over itself.
+pub fn plain(s: Str) -> Str {
+    let mut out: List[Str] = []
+    for line in s.replace("\r\n", "\n").split("\n") {
+        let line = uncoloured(line)
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        let line = line.slice(0, end)
+        out.push(line.slice((line.last_index_of("\r") ?? -1) + 1, line.len()))
+    }
+    out.join("\n").trim()
+}
+
+fn uncoloured(s: Str) -> Str {
+    let mut rest = s
+    let mut out = ""
+    while let Some(i) = rest.index_of("\u{1b}[") {
+        out = out + rest.slice(0, i)
+        let b = rest.to_bytes()
+        let mut n = i + 2
+        while n < b.len() && !(b[n] >= 64 && b[n] <= 126) { n = n + 1 }
+        rest = rest.slice((n + 1).min(b.len()), b.len())
+    }
+    out + rest
+}
+
+// What `git config --list --show-scope -z` says: the scope, the part, as in
+// `remote.origin`, the key, and the value.
+pub fn entries(s: Str) -> List[(Str, Str, Str, Str)] {
+    let words = s.split("\0")
+    let mut out: List[(Str, Str, Str, Str)] = []
+    let mut i = 0
+    while i + 1 < words.len() {
+        let (scope, said) = (words[i], words[i + 1])
+        i = i + 2
+        let end = said.index_of("\n") ?? said.len()
+        let name = said.slice(0, end)
+        let Some(dot) = name.last_index_of(".") else { continue }
+        // a key alone is a yes
+        out.push((scope, name.slice(0, dot), name.slice(dot + 1, name.len()), if end < said.len() { said.slice(end + 1, said.len()) } else { "true" }))
+    }
+    out
+}
+
+// ---------- tests ----------
+
+test "settings as git lists them" {
+    assert_eq(entries("global\0user.name\nAda\0local\0remote.a.b.url\nx\ny\0global\0core.bare\0"), [
+        ("global", "user", "name", "Ada"),
+        ("local", "remote.a.b", "url", "x\ny"),
+        ("global", "core", "bare", "true"),
+    ])
+    assert_eq(entries(""), [])
+}
+
+test "text for a terminal" {
+    assert_eq(plain("a 1%\ra 100%\r\n\u{1b}[31mno\u{1b}[0m!\n\n"), "a 100%\nno!")
+}

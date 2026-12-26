@@ -394,6 +394,8 @@ pub enum Msg {
     Nameless(Commit),
     // programs it would have to run
     Hooked(Commit, Str),
+    // what git said when it did not make it
+    Refused(Commit, Str),
     // how much would be lost with a worktree
     Dirty(Str, Int),
     Trouble(Str),
@@ -3221,6 +3223,13 @@ fn act_on(mut a: App, m: Msg) {
             a.said = ""
             a.over = Some(question("This app runs no programs, and {what}", [("Cancel", All([])), ("Commit anyway", MakeIt({ c with anyway: true }))]))
         },
+        Refused(c, why) => {
+            a.said = ""
+            let o = question(if c.anyway { "Git did not commit" } else { "Git, or a hook it ran, stopped the commit" }, if c.anyway { [("Close", All([]))] } else { [("Close", All([])), ("Commit without its hooks", MakeIt({ c with anyway: true }))] })
+            let lines = why.lines().filter(|l| l.trim() != "")
+            // the end of it says what is wrong
+            a.over = Some({ o with list: o.list + lines.skip((lines.len() - 12).max(0)).map(|l| Choice { text: l.replace("\t", "    "), marked: [], note: "", does: None }) })
+        },
         Dirty(path, n) => {
             a.over = Some(question("{base(path)} has {many(n, "change")} that no commit has", [("Cancel", All([])), ("Remove it, and lose them", DropIt(path, true))]))
         },
@@ -3919,6 +3928,11 @@ test "what changed is staged, and a commit is made of it" {
     hears(mut t, ui.Pressed("Down", no_keys()))
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Make({ c with anyway: true })))
+    // git ran a hook that said no
+    t.tell(Refused(c, "one\n\ntwo\tx"))
+    assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "Commit without its hooks", "one", "two    x"]))
+    t.tell(Refused({ c with anyway: true }, "no key"))
+    assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "no key"]))
 }
 
 test "nothing is thrown away without a yes" {

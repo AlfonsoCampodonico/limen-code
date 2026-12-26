@@ -6,10 +6,13 @@
 // A step is a command's title ("Side by Side"), a line of the sidebar by its
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
+// With "helped" git itself does its part, given --grant exec=git too.
 // Folders of agents are given as to the app: --grant folder=codex=DIR:ro
 use agents
 use app
+use gitwork
 use ground
+use json
 use ui
 use work
 
@@ -28,10 +31,11 @@ fn main(root: Root) -> Result[(), Str] {
     let mut d = d
     let mut e = work.ears(agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode")))
     let now = root.clock.now_ms().value()
+    let tell: Option[fn(json.Value) -> Result[json.Value, Str]] = if args.contains("helped") { Some(|ask: json.Value| gitwork.answer(root.exec, root.fs, (top, root.fs), ask, |_| ())) } else { None }
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
-    settle(mut a, mut d, mut e, now, inbox)
-    for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone") {
+    settle(mut a, mut d, mut e, now, tell, inbox)
+    for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone" && s != "helped") {
         let start = root.clock.now_ns()
         let what = if s.starts_with("#") {
             app.Msg.Go(number(s.slice(1, s.len())))
@@ -51,7 +55,7 @@ fn main(root: Root) -> Result[(), Str] {
         app.step(mut a, what)
         keep(app.view(a))
         let there = root.clock.now_ns()
-        settle(mut a, mut d, mut e, now, inbox)
+        settle(mut a, mut d, mut e, now, tell, inbox)
         let ms = |t: Int[ns]| "{t.to_float() / 1000000.0:.1}"
         root.stderr.print("{s}: {ms(there - start)} ms, and the answers {ms(root.clock.now_ns() - there)}")
     }
@@ -61,7 +65,7 @@ fn main(root: Root) -> Result[(), Str] {
 }
 
 // Answers what is asked, until nothing is.
-fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, inbox: Chan[app.Msg]) {
+fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Option[fn(json.Value) -> Result[json.Value, Str]], inbox: Chan[app.Msg]) {
     let mut more = true
     while more {
         for ask in a.asks {
@@ -69,6 +73,7 @@ fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, inbox: C
             if let Err(e) = work.answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
         }
         a.asks = []
+        if let Some(f) = tell { work.attend(mut d, f, inbox) }
         more = false
         let mut some = true
         while some {
