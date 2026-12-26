@@ -23,6 +23,10 @@ Apple silicon comes first.
   file shows marks beside the lines that changed, and a press on one opens the
   diff. **Source Control** (⌥⌘G) lists what changed, by folder, and a
   second press goes back to the files.
+- **Markdown** as a page beside its text, which follows as you type (⌥⌘V), or
+  the page alone (⇧⌘V): tables, code, LaTeX, pictures from the folder, links
+  between files and boxes to tick. It is
+  [Limark](https://github.com/AlfonsoCampodonico/markdown)'s page.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
@@ -79,6 +83,7 @@ With `:ro` after the path it can write nothing.
 | ⌘Z, ⇧⌘Z | undo and redo |
 | ⌘/, ⇧⌘K | comment lines, and delete them |
 | ⌥↑, ⌥↓, with ⇧ too | move lines, and copy them |
+| ⌥⌘V, ⇧⌘V | Markdown's page beside the text, and alone |
 | ⌘N | a new file |
 | ⌘+, ⌘−, ⌘0 | text size |
 
@@ -91,6 +96,8 @@ previous change, `]` and `[` to files, and space scrolls.
   linked worktrees and submodules.
 - Filters: with `core.autocrlf` or Git LFS, files can show as changed when git
   says they are not.
+- Pictures from the web in Markdown, which show as their description: the app
+  has no network.
 - Your global gitignore, and changes to a file's mode alone.
 
 ## Work on it
@@ -107,9 +114,11 @@ previous change, `]` and `[` to files, and space scrolls.
 | `diff.lmn` | lines and words compared |
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
+| `sheet.lmn` | which line of a Markdown file is where on its page |
+| `md/`, `page/` | read Markdown and LaTeX, and lay them out; from Limark, with colours for code and pictures of HTML added |
 
 ```sh
-for f in *.lmn; do limen test "$f"; done
+for f in *.lmn md/*.lmn page/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
 ```
 

@@ -34,6 +34,7 @@ to the reader of `.git`.
 5. VSCode's explorer, search, source control, quick open, palette and find.
 6. Editing and saving, also inside a diff.
 7. The tree of commits.
+8. Markdown as a page.
 
 ## Next
 

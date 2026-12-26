@@ -8,7 +8,10 @@ use draw
 use find
 use git
 use graph
+use page/fonts
+use page/layout
 use paint
+use sheet
 use time
 use ui
 
@@ -50,6 +53,17 @@ pub struct App {
     size: Float,
     // the canvas's, without the bar under it
     area: (Float, Float),
+    // how Markdown is shown, and the page of the file that is
+    paged: Paged,
+    sheet: sheet.Sheet,
+    fonts: Option[fonts.Fonts],
+    // the pictures of Markdown files, by the file's name and theirs; None for
+    // one that is not there, or not yet
+    photos: Map[(Str, Str), Option[ui.Photo]],
+    // a heading to go to once its file is there
+    aim: Str,
+    // said once, in the bar
+    said: Str,
     // the tree of commits: its rows, the names of commits by theirs, whether
     // that is all of them, and what is asked for
     tree: List[graph.Row],
@@ -76,6 +90,14 @@ pub struct App {
     goal: Int,
     // what the worker is to do, in order
     pub asks: List[Ask],
+}
+
+// How a Markdown file is shown.
+enum Paged {
+    Text,
+    // the text, and its page at the right
+    Both,
+    Page,
 }
 
 pub enum Side {
@@ -160,6 +182,8 @@ struct Tab {
     frame: Option[draw.Frame],
     // where to go once it is there: a line, and from which byte to which
     wanted: Option[(Int, Int, Int)],
+    // how far down the page of a Markdown file is, where the text does not say
+    read: Float,
 }
 
 // From one place to another on one side, each a row and a byte in its line.
@@ -180,6 +204,9 @@ pub enum Ask {
     // the changes to compare, for this tab
     Load(Target, List[git.Change]),
     Read(Str),
+    // pictures, as a Markdown file calls them
+    Photos(Str, List[Str]),
+    Forget(List[ui.Photo]),
     // a text to find in all files
     Search(Str),
     ToClipboard(Str),
@@ -206,6 +233,8 @@ pub enum Msg {
     Refresh,
     Split,
     Whole,
+    // Markdown as this, or as text if it is so already
+    AsPage(Bool),
     Next,
     Before,
     NextFile,
@@ -261,6 +290,7 @@ pub enum Msg {
     Touched(Str, List[git.Change]),
     Loaded(Target, List[git.Change], List[doc.Section]),
     Pasted(Str),
+    Shown(Str, Str, Option[ui.Photo]),
     Saved(Str, Int, Str),
     Clash(Str),
     Created(Str),
@@ -296,6 +326,12 @@ pub fn first() -> App {
         whole: false,
         size: 12.5,
         area: (900.0, 600.0),
+        paged: Both,
+        sheet: sheet.blank(),
+        fonts: None,
+        photos: map(),
+        aim: "",
+        said: "",
         tree: [],
         refs: map(),
         tree_ended: false,
@@ -635,9 +671,11 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Action(ui.Icon.Up, "Previous Change", Before),
         ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
-        ui.Toggle(ui.Columns, "Side by Side", a.split, Split),
-        ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole),
-    ], titled))
+    ] + if reads(a) {
+        [ui.Toggle(ui.Columns, "Page Beside Text", a.paged == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", a.paged == Page, AsPage(true))]
+    } else {
+        [ui.Toggle(ui.Columns, "Side by Side", a.split, Split), ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole)]
+    }, titled))
 }
 
 // Between a file and what changed in it, as VSCode has beside its tabs.
@@ -722,6 +760,7 @@ fn many(n: Int, what: Str) -> Str {
 
 fn status(a: App) -> Str {
     if a.trouble != "" { return a.trouble }
+    if a.said != "" { return a.said }
     if in_tree(a) {
         let branches = a.refs.values().sum_by(|x| x.count(|n| n.kind == git.Named.Local))
         return "{many(a.tree.count(|x| x.commit.id != ""), "commit")}{if a.tree_ended { "" } else { " and more" }}, {if branches == 1 { "1 branch" } else { "{branches} branches" }}"
@@ -820,6 +859,9 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
             line,
+            tick("Markdown: Page", "shift+V", a.paged == Page, AsPage(true)),
+            tick("Markdown: Page Beside Text", "alt+V", a.paged == Both, AsPage(false)),
+            line,
             c("Zoom In", "=", true, Larger),
             c("Zoom Out", "-", true, Smaller),
             c("Reset Zoom", "0", true, Zoom),
@@ -882,9 +924,227 @@ fn is_split(a: App, t: Tab) -> Bool {
     if let Plain(_) = t.of { false } else { a.split }
 }
 
+// Whether a tab is a Markdown file, which has a page.
+fn is_read(t: Tab) -> Bool {
+    if let Plain(path) = t.of { sheet.is_markdown(path) && t.loaded && t.sections.len() == 1 && t.sections[0].note == "" } else { false }
+}
+
+fn reads(a: App) -> Bool { a.tabs.get(a.at).map(|t| is_read(t)) ?? false }
+
+// Whether there is only the page.
+fn only_page(a: App) -> Bool { a.paged == Page && reads(a) }
+
+fn half(a: App) -> Float { (a.area.0 / 2.0).to_int().to_float() }
+
+// Where the page is, where its text starts in that, and how wide it is.
+fn sheet_box(a: App) -> (Float, Float, Float) {
+    let x = if a.paged == Both { half(a) + 1.0 } else { 0.0 }
+    let room = a.area.0 - x - 56.0
+    let wide = greater(if room > 760.0 { 760.0 } else { room }, 120.0)
+    (x, x + (a.area.0 - x - wide) / 2.0, wide)
+}
+
+fn above() -> Float { 20.0 }
+
+fn sheet_most(a: App) -> Float { greater(a.sheet.page.height + above() * 2.0 - a.area.1, 0.0) }
+
+// How far down the page is. Beside its text it goes along with that.
+fn sheet_top(a: App, t: Tab) -> Float {
+    let end = sheet_most(a)
+    let f = frame(a, t)
+    let last = most(f, t)
+    if a.paged == Page || last <= 0.0 { return within(t.read, end) }
+    let line = greater(t.top / f.tall - 1.0, 0.0)
+    let y = a.sheet.down_to(line) + if line > 0.0 { above() } else { 0.0 }
+    // both come to their ends together
+    let near = (last - t.top) / (if last < f.height { last } else { f.height })
+    within(if near < 1.0 { y * near + end * (1.0 - near) } else { y }, end)
+}
+
+fn draw_sheet(a: App, t: Tab, mut out: List[ui.Shape]) {
+    let (x, left, _) = sheet_box(a)
+    let h = a.area.1
+    out.push(ui.Box(x, 0.0, a.area.0 - x, h, ui.Paper))
+    if x > 0.0 { out.push(ui.Box(x - 1.0, 0.0, 1.0, h, ui.Sheer(ui.Grey, 0.3))) }
+    let top = sheet_top(a, t) - above()
+    let all = a.sheet.page.slabs
+    let mut inside: List[ui.Shape] = []
+    for i in (all.partition_point(|s| s.y <= top) - 1).max(0)..<all.len() {
+        if all[i].y > top + h { break }
+        inside.push(ui.Placed(left - 2.0, all[i].y - top, all[i].slab.picture))
+    }
+    out.push(ui.Within(x, 0.0, a.area.0 - x, h, inside))
+    let end = sheet_most(a)
+    if end > 0.0 && a.paged == Page {
+        let tall = greater(h * h / (end + h), 24.0)
+        out.push(ui.Box(a.area.0 - 7.0, (top + above()) / end * (h - tall), 5.0, tall, ui.Sheer(ui.Grey, 0.35)))
+    }
+}
+
+// Lays the page out, and asks for its pictures.
+fn prepare_sheet(mut a: App) {
+    let t = a.tabs[a.at]
+    let Plain(path) = t.of else { return }
+    if a.paged == Text && a.aim == "" || !is_read(t) { return }
+    let letters = a.fonts ?? fonts.load()
+    a.fonts = Some(letters)
+    let mut photos: Map[Str, ui.Photo] = map()
+    for (key, photo) in a.photos.entries() {
+        if key.0 == path && let Some(p) = photo { photos[key.1] = p }
+    }
+    let (_, _, wide) = sheet_box(a)
+    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + 1.5, photos)
+    let anew = a.sheet.wants.filter(|w| !a.photos.contains((path, w)))
+    if anew.len() > 0 {
+        for w in anew { a.photos[(path, w)] = None }
+        a.asks.push(Photos(path, anew))
+    }
+    if a.aim != "" {
+        let name = a.aim
+        a.aim = ""
+        to_heading(mut a, name)
+    }
+    a.tabs[a.at].read = within(a.tabs[a.at].read, sheet_most(a))
+}
+
+fn to_heading(mut a: App, name: Str) {
+    let Some(line) = a.sheet.heading(name) else {
+        a.said = "No heading “{name}”"
+        return
+    }
+    if a.paged == Page { a.tabs[a.at].read = a.sheet.down_to(line.to_float()) + above() } else { to_top(mut a, line) }
+}
+
+// Puts the caret on a line of the file, and that at the top.
+fn to_top(mut a: App, line: Int) {
+    go_line(mut a, 0, false, line, 0, 0)
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    a.tabs[a.at].top = within((line + 1).to_float() * f.tall, most(f, t))
+}
+
+fn as_page(mut a: App, alone: Bool) {
+    let to = if alone { Page } else { Both }
+    let next = if a.paged == to { Text } else { to }
+    if reads(a) {
+        let t = a.tabs[a.at]
+        // the same place in the other view
+        if a.paged == Page {
+            let line = a.sheet.line_at(greater(t.read - above(), 0.0))
+            a.paged = next
+            let f = frame(a, t)
+            a.tabs[a.at].top = if t.read < 1.0 { 0.0 } else { within((line + 1).to_float() * f.tall, most(f, t)) }
+        } else if next == Page {
+            if a.paged == Both { a.tabs[a.at].read = sheet_top(a, t) } else { a.tabs[a.at].read = 0.0 }
+        }
+    }
+    a.paged = next
+}
+
+// The text has to be there for what is done in it.
+fn needs_text(mut a: App) {
+    if only_page(a) { as_page(mut a, false) }
+}
+
+// What is pressed on the page. Elsewhere the text goes to what is there.
+fn sheet_down(mut a: App, x: Float, y: Float, times: Int) {
+    let t = a.tabs[a.at]
+    let (_, left, _) = sheet_box(a)
+    let at = sheet_top(a, t) - above() + y
+    match a.sheet.page.hit(x - left, at) {
+        Some((layout.Web(url), _)) => {
+            // a Limen program can't start another, such as a browser
+            a.asks.push(ToClipboard(url))
+            a.said = "Copied {url}"
+        },
+        Some((layout.Note(name, heading), _)) => follow(mut a, name, heading),
+        Some((layout.Tag(name), _)) => {
+            act_on(mut a, Show(Side.Search))
+            act_on(mut a, Query("#{name}"))
+        },
+        Some((layout.Toggle(n), first)) => tick_box(mut a, first + n),
+        _ => {
+            let line = a.sheet.line_at(at)
+            if a.paged == Page {
+                if times > 1 {
+                    as_page(mut a, false)
+                    go_line(mut a, 0, false, line, 0, 0)
+                }
+            } else {
+                go_line(mut a, 0, false, line, 0, 0)
+            }
+        },
+    }
+}
+
+fn follow(mut a: App, name: Str, heading: Str) {
+    if name == "" { return to_heading(mut a, heading) }
+    let Some(path) = sheet.beside(this_file(a), name) else {
+        a.said = "{name} is outside of this folder"
+        return
+    }
+    let found = [path, "{path}.md"].find(|p| a.files.binary_search(p).is_some())
+    match found {
+        Some(p) => {
+            if sheet.is_markdown(p) { a.aim = heading }
+            go_to(mut a, Plain(p))
+        },
+        None => if a.files.any(|f| f.starts_with("{path}/")) {
+            a.side = Explorer
+            a.hidden = false
+            let mut up = path
+            while up != "" {
+                a.open["{up}/"] = true
+                up = folder(up)
+            }
+        } else {
+            a.said = "There is no {path}"
+        },
+    }
+}
+
+fn tick_box(mut a: App, line: Int) {
+    let t = a.tabs[a.at]
+    let s = t.sections[0]
+    let Some((at, sign)) = s.new.lines.get(line).flat_map(|l| sheet.box_on(l)) else { return }
+    if !s.free { return }
+    let mut d = a.drafts.get(s.path) ?? edit.draft(s.new.lines)
+    d.from = (line, at)
+    d.to = (line, at + 1)
+    d.write(sign)
+    a.drafts[s.path] = d
+    a.tabs[a.at].kept = true
+    shows_text(mut a, s.path, d.lines)
+}
+
+fn page_key(mut a: App, k: Str, held: ui.Held) {
+    let screen = a.area.1 - 40.0
+    let by = match k {
+        "Up" => if held.command { -1.0e9 } else { -40.0 },
+        "Down" => if held.command { 1.0e9 } else { 40.0 },
+        "PageUp" => -screen,
+        "PageDown" => screen,
+        " " => if held.shift { -screen } else { screen },
+        "Home" => -1.0e9,
+        "End" => 1.0e9,
+        "Tab" => {
+            return tab_by(mut a, if held.shift { -1 } else { 1 })
+        },
+        "]" => { return next_file(mut a, 1) },
+        "[" => { return next_file(mut a, -1) },
+        "Escape" => {
+            a.over = None
+            return
+        },
+        _ => { return },
+    }
+    a.tabs[a.at].read = a.tabs[a.at].read + by
+}
+
 fn frame(a: App, t: Tab) -> draw.Frame {
     let plain = if let Plain(_) = t.of { true } else { false }
-    let f = draw.frame(a.area.0, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
+    let wide = if a.paged == Both && is_read(t) { half(a) } else { a.area.0 }
+    let f = draw.frame(wide, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
     { f with left: (t.left / f.letter).to_int() }
 }
 
@@ -907,11 +1167,19 @@ fn bar() -> Float { 24.0 }
 fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
     if in_tree(a) { return [] }
-    let mut words = [(if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)]
+    let mut words = [if reads(a) {
+        (match a.paged {
+            Text => "Text",
+            Both => "Text and Page",
+            Page => "Page",
+        }, AsPage(a.paged == Both))
+    } else {
+        (if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)
+    }]
     let path = this_file(a)
     if path != "" { words.push((paint.name(path), Quick(">"))) }
-    if t.loaded && free_section(a).is_none() { words = [("Read Only", OpenFile)] + words }
-    if let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
+    if only_page(a) { words = [] + words } else if t.loaded && free_section(a).is_none() { words = [("Read Only", OpenFile)] + words }
+    if !only_page(a) && let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
         let n = chosen_text(a).len()
         let line = t.rows.line(t.sections, s.to.0, s.old).map(|l| l.at) ?? 0
         let more = if n > 0 { " ({n:,} selected)" } else { "" }
@@ -948,9 +1216,11 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
 pub fn board(a: App) -> List[ui.Shape] {
     let mut out = match a.tabs.get(a.at) {
         Some(_) if in_tree(a) => tree_shapes(a),
+        Some(_) if only_page(a) => [],
         Some(t) => shapes(a, t),
         None => nothing_open(a),
     }
+    if a.paged != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
     out
@@ -1416,6 +1686,7 @@ fn discard(mut a: App, path: Str) {
 
 // Which file of the tab the caret is in, if it can be written there.
 fn free_section(a: App) -> Option[Int] {
+    if only_page(a) { return None }
     let t = a.tabs.get(a.at)?
     let s = t.selected?
     if s.old && t.look.split { return None }
@@ -1494,6 +1765,7 @@ fn shows_text(mut a: App, path: Str, lines: List[Str]) {
 // ---------- finding in what is shown ----------
 
 fn find_here(mut a: App) {
+    needs_text(mut a)
     let Some(t) = a.tabs.get(a.at) else { return }
     // a word that is selected is what to find
     let some = chosen_text(a)
@@ -1571,6 +1843,7 @@ fn row_of(t: Tab, section: Int, old: Bool, line: Int) -> Option[Int] {
 
 // Selects a part of a line and brings it in sight, unfolding what hides it.
 fn go_line(mut a: App, section: Int, old: Bool, line: Int, from: Int, to: Int) {
+    needs_text(mut a)
     let i = a.at
     if row_of(a.tabs[i], section, old, line).is_none() {
         a.tabs[i].look.shut.remove(section)
@@ -1723,6 +1996,7 @@ fn prepare(mut a: App) {
         }
         return
     }
+    prepare_sheet(mut a)
     let t = a.tabs[a.at]
     let f = frame(a, t)
     a.tabs[a.at].top = within(t.top, most(f, t))
@@ -1812,7 +2086,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
     let look = doc.Look { split: a.split, whole: a.whole, only: if let Plain(_) = of { true } else { false }, open: map(), shut: map() }
-    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None }
+    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0 }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
             a.tabs[p.0] = t
@@ -2063,7 +2337,7 @@ fn selection(a: App) -> Option[Str] {
 }
 
 fn chosen_text(a: App) -> Str {
-    if a.tabs.get(a.at).flat_map(|t| t.selected).map(|s| s.from == s.to) ?? true { "" } else { selection(a) ?? "" }
+    if only_page(a) || a.tabs.get(a.at).flat_map(|t| t.selected).map(|s| s.from == s.to) ?? true { "" } else { selection(a) ?? "" }
 }
 
 fn everything(mut a: App) {
@@ -2249,6 +2523,20 @@ fn hear(mut a: App, what: ui.Input) {
     }
     if a.at >= a.tabs.len() { return }
     if in_tree(a) { return tree_hears(mut a, what) }
+    if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
+    if a.paged != Text && reads(a) {
+        let alone = a.paged == Page
+        match what {
+            ui.Down(x, y, times, _) if alone || x >= half(a) => { return sheet_down(mut a, x, y, times) },
+            ui.Wheel(_, dy) if alone || most(frame(a, a.tabs[a.at]), a.tabs[a.at]) <= 0.0 => {
+                a.tabs[a.at].read = a.tabs[a.at].read + dy
+                return
+            },
+            ui.Pressed(k, held) if alone => { return page_key(mut a, k, held) },
+            _ if alone => { return },
+            _ => {},
+        }
+    }
     match what {
         ui.Wheel(dx, dy) => {
             // a trackpad is never quite straight
@@ -2403,7 +2691,16 @@ fn act_on(mut a: App, m: Msg) {
         },
         Put(s) => a.asks.push(ToClipboard(s)),
         Pick => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Pick) } else { a.asks.push(AskFolder) },
-        Refresh => a.asks.push(Look),
+        Refresh => {
+            a.asks.push(Look)
+            // pictures may be others by now
+            a.asks.push(Forget(a.photos.values().flat_map(|p| match p {
+                Some(photo) => [photo],
+                None => [],
+            })))
+            a.photos = map()
+        },
+        Shown(path, name, photo) => { a.photos[(path, name)] = photo },
         Split => {
             a.split = !a.split
             for i in 0..<a.tabs.len() { again(mut a, i) }
@@ -2412,6 +2709,7 @@ fn act_on(mut a: App, m: Msg) {
             a.whole = !a.whole
             for i in 0..<a.tabs.len() { again(mut a, i) }
         },
+        AsPage(alone) => as_page(mut a, alone),
         Next => next_change(mut a, 1),
         Before => next_change(mut a, -1),
         NextFile => next_file(mut a, 1),
@@ -2507,7 +2805,7 @@ fn act_on(mut a: App, m: Msg) {
             again(mut a, a.at)
         },
         Opened(name, is_repo) => {
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, fonts: a.fonts }
         },
         Found(s) => found(mut a, s),
         FoundFiles(files) => { a.files = files },
@@ -2939,6 +3237,59 @@ test "a new file" {
     t.tell(Loaded(Plain("docs/new.md"), [], [doc.live("docs/new.md", "docs/new.md", "", bytes([]), bytes([]))]))
     hears(mut t, ui.Pressed("a", no_keys()))
     assert_eq(written(t.state), "a")
+}
+
+test "a Markdown file has its page beside it" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["docs/a.md", "docs/b.md", "src/x.go"] }))
+    hears(mut t, ui.Sized(1000.0, 500.0))
+    t.tell(Visit("docs/a.md", -1, 0, 0))
+    let long = "# One\n\n- [ ] do it\n\n[b](b.md#its-end) [two](#two) [web](https://a.b) ![p](p.png)\n\n" + (0..<60).map(|i| "line {i}\n\n").join("") + "## Two\n\nend\n"
+    let file = |p: Str, s: Str| doc.live(p, p, "", s.to_bytes(), s.to_bytes())
+    t.tell(Loaded(Plain("docs/a.md"), [], [file("docs/a.md", long)]))
+    // the text has the left half
+    assert_eq(frame(t.state, t.state.tabs[0]).width, 500.0)
+    assert_eq(t.state.asks.last(), Some(Photos("docs/a.md", ["p.png"])))
+    let asked = t.state.asks.len()
+    t.tell(Shown("docs/a.md", "p.png", Some(ui.no_photo(40.0, 30.0))))
+    assert_eq(t.state.asks.len(), asked)
+    let press = |a: App, n: Int| {
+        let s = a.sheet.page.slabs[n]
+        s.slab.hits.map(|h| ui.Down(sheet_box(a).1 + h.x + 2.0, s.y + h.y + 2.0 + above() - sheet_top(a, a.tabs[a.at]), 1, no_keys()))
+    }
+    // a box is ticked in the text, and that can be taken back
+    hears(mut t, press(t.state, 1)[0])
+    assert_eq(written(t.state).split("|")[2], "- [x] do it")
+    let links = press(t.state, 2)
+    hears(mut t, links[2])
+    assert_eq(t.state.asks.last(), Some(ToClipboard("https://a.b")))
+    assert_eq(status(t.state), "Copied https://a.b")
+    // both ends are reached together
+    hears(mut t, ui.Wheel(0.0, 1000000.0))
+    assert_eq(sheet_top(t.state, t.state.tabs[0]), sheet_most(t.state))
+    hears(mut t, ui.Wheel(0.0, -1000000.0))
+    assert_eq(sheet_top(t.state, t.state.tabs[0]), 0.0)
+    // alone, it scrolls by itself, and nothing is typed in what is not seen
+    assert(t.menu("Markdown: Page"))
+    let before = written(t.state)
+    hears(mut t, ui.Pressed("x", no_keys()))
+    assert_eq(written(t.state), before)
+    hears(mut t, press(t.state, 2)[1])
+    assert(t.state.tabs[0].read > 500.0)
+    let line = t.state.sheet.line_at(t.state.tabs[0].read)
+    // in the text it is at the same place, and find needs the text
+    assert(t.menu("Find"))
+    assert_eq(t.state.paged, Both)
+    assert(t.state.tabs[0].top > 500.0 && line > 40)
+    // a link opens the other file, at its heading
+    t.state.over = None
+    hears(mut t, ui.Wheel(0.0, -1000000.0))
+    hears(mut t, links[0])
+    assert_eq(t.state.asks.last(), Some(Read("docs/b.md")))
+    t.tell(Loaded(Plain("docs/b.md"), [], [file("docs/b.md", (0..<90).map(|i| "b {i}\n\n").join("") + "# Its end\n\nx\n" + (0..<90).map(|i| "c {i}\n\n").join(""))]))
+    assert_eq(here(t.state).map(|p| p.0), Some(180))
+    assert(t.menu("Markdown: Page Beside Text"))
+    assert_eq(frame(t.state, t.state.tabs[t.state.at]).width, 1000.0)
 }
 
 test "the tree of commits" {

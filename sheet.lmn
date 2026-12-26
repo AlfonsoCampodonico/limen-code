@@ -1,0 +1,161 @@
+// A Markdown file as a page: its blocks laid out, the pictures it wants, and
+// which line of the text is where on it. What reads and lays out (md/, page/)
+// is from Limark, https://github.com/AlfonsoCampodonico/markdown.
+use md/blocks
+use md/inline
+use page/fonts
+use page/layout
+use text
+use ui
+
+pub struct Sheet {
+    pub path: Str,
+    lines: List[Str],
+    doc: blocks.Doc,
+    pub page: layout.Page,
+    // the pictures it wants, as the file calls them
+    pub wants: List[Str],
+    width: Float,
+    size: Float,
+    photos: Map[Str, ui.Photo],
+}
+
+pub fn blank() -> Sheet {
+    Sheet { path: "", lines: [], doc: blocks.Doc { chunks: [], refs: map() }, page: layout.blank(), wants: [], width: 0.0, size: 0.0, photos: map() }
+}
+
+pub fn is_markdown(path: Str) -> Bool {
+    let low = path.to_lower()
+    [".md", ".markdown", ".mdown", ".mkd"].any(|e| low.ends_with(e))
+}
+
+// Reads the text again if it is another, and lays out what that changes.
+pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str], width: Float, size: Float, photos: Map[Str, ui.Photo]) {
+    let anew = self.path != path || self.lines != lines
+    if anew {
+        self.path = path
+        self.lines = lines
+        self.doc = blocks.parse(lines.join("\n"))
+        self.wants = pictures(self.doc)
+    }
+    if anew || self.width != width || self.size != size || self.photos != photos {
+        self.width = width
+        self.size = size
+        self.photos = photos
+        self.page = layout.page(layout.Paper { fonts: letters, size: size, refs: self.doc.refs, photos: photos }, self.doc, width, self.page)
+    }
+}
+
+// The pictures in a text that are files.
+fn pictures(doc: blocks.Doc) -> List[Str] {
+    let mut out: List[Str] = []
+    for c in doc.chunks {
+        if !c.source.contains("![") && !c.source.contains("<img") { continue }
+        if let Fenced(..) = c.block { continue }
+        among(inline.parse(c.source, doc.refs), mut out)
+    }
+    out.distinct()
+}
+
+fn among(spans: List[inline.Span], mut out: List[Str]) {
+    for s in spans {
+        match s {
+            inline.Picture(url, _) => if !url.contains("://") { out.push(url.trim()) },
+            inline.Strong(x) | inline.Slanted(x) | inline.Struck(x) | inline.Marked(x) | inline.Link(_, x) => among(x, mut out),
+            _ => {},
+        }
+    }
+}
+
+// How far down the page a line of the text is, and a part of the line.
+pub fn down_to(self: Sheet, line: Float) -> Float {
+    let all = self.page.slabs
+    let i = all.partition_point(|s| s.line.to_float() <= line)
+    if i == 0 { return 0.0 }
+    let s = all[i - 1]
+    let next = all.get(i).map(|n| n.line) ?? s.end
+    let part = (line - s.line.to_float()) / (next - s.line).max(1).to_float()
+    s.y + s.slab.height * (if part > 1.0 { 1.0 } else { part })
+}
+
+// The other way: the line that is so far down.
+pub fn line_at(self: Sheet, y: Float) -> Int {
+    let all = self.page.slabs
+    let i = all.partition_point(|s| s.y <= y)
+    if i == 0 { return 0 }
+    let s = all[i - 1]
+    let next = all.get(i).map(|n| n.line) ?? s.end
+    s.line + ((y - s.y) / s.slab.height * (next - s.line).to_float()).to_int().min((s.end - s.line - 1).max(0))
+}
+
+// The line of a heading, by its words or as an address has them.
+pub fn heading(self: Sheet, name: Str) -> Option[Int] {
+    let low = bare(name)
+    self.doc.chunks.find(|c| match c.block {
+        Heading(_, s) => bare(inline.words(inline.parse(s, self.doc.refs))) == low,
+        _ => false,
+    }).map(|c| c.line)
+}
+
+fn bare(s: Str) -> Str {
+    s.to_lower().chars().filter(|c| c.len() > 1 || text.is_alpha(c.bytes()[0]) || text.is_digit(c.bytes()[0])).join("")
+}
+
+// Where a file is that another one names, from the folder that is open. None
+// for one that is outside of it.
+pub fn beside(path: Str, name: Str) -> Option[Str] {
+    let from = if name.starts_with("/") { [] } else { path.split("/").take(path.split("/").len() - 1) }
+    let mut out: List[Str] = []
+    for part in from + name.replace("%20", " ").split("/") {
+        match part {
+            "" | "." => {},
+            ".." => {
+                let _ = out.pop()?
+            },
+            _ => out.push(part),
+        }
+    }
+    if out.is_empty() { None } else { Some(out.join("/")) }
+}
+
+// The box to tick on a line: where its sign is, and what it is to be.
+pub fn box_on(line: Str) -> Option[(Int, Str)] {
+    let i = line.index_of("[")?
+    match line.slice(i, i + 3) {
+        "[ ]" => Some((i + 1, "x")),
+        "[x]" | "[X]" => Some((i + 1, " ")),
+        _ => None,
+    }
+}
+
+fn of(s: Str) -> Sheet {
+    let mut out = blank()
+    out.update(fonts.load(), "a.md", s.split("\n"), 400.0, 14.0, map())
+    out
+}
+
+test "lines of the text are found on the page, and back" {
+    let s = of("# One\n\ntext\n\n- a\n- b\n- c\n\nend")
+    assert_eq([0, 2, 4, 8].map(|n| s.line_at(s.down_to(n.to_float()) + 0.5)), [0, 2, 4, 8])
+    assert(s.down_to(5.0) > s.down_to(4.0) && s.down_to(6.0) < s.down_to(8.0))
+    assert_eq(s.line_at(100000.0), 8)
+    assert_eq(blank().line_at(5.0), 0)
+}
+
+test "headings by their addresses" {
+    let s = of("# What it `may` do\n\n## Build it, now\n")
+    assert_eq((s.heading("build it now"), s.heading("What it may do"), s.heading("no")), (Some(2), Some(0), None))
+}
+
+test "pictures, and where files are" {
+    let s = of("![a](one.png) [![b](docs/two.png)](https://a.b)\n\n<p align=\"center\">\n<img width=\"300\" src=\"three.png\" alt=\"T\">\n</p>\n\n![w](https://a.b/c.png)\n\n```\n![x](no.png)\n```")
+    assert_eq(s.wants, ["one.png", "docs/two.png", "three.png"])
+    assert_eq(beside("docs/a.md", "../b%20c.png"), Some("b c.png"))
+    assert_eq(beside("docs/a.md", "./x/y.md"), Some("docs/x/y.md"))
+    assert_eq(beside("docs/a.md", "/y.md"), Some("y.md"))
+    assert_eq(beside("a.md", "../y.md"), None)
+}
+
+test "boxes to tick" {
+    assert_eq((box_on("  - [ ] a"), box_on("1. [X] b [ ]"), box_on("- [a](b)")), (Some((5, "x")), Some((4, " ")), None))
+}

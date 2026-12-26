@@ -5,6 +5,7 @@ use diff
 use doc
 use find
 use git
+use sheet
 use ui
 
 // What is open: a folder, and the repository in it if there is one.
@@ -68,6 +69,12 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
             },
             ToClipboard(s) => if let Err(e) = ui.copy(desk, s) { inbox.send(app.Msg.Trouble(e.message())) },
+            Photos(path, names) => if let Some(d) = on {
+                for name in names { inbox.send(app.Msg.Shown(path, name, picture(desk, d.fs, path, name))) }
+            },
+            Forget(photos) => {
+                for p in photos { ui.forget_photo(p) }
+            },
             Paste => match ui.paste(desk) {
                 Ok(Some(s)) => inbox.send(app.Msg.Pasted(s)),
                 Ok(None) => {},
@@ -84,6 +91,15 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], asks: Chan[app.Ask],
         // a large repository is not looked at all the time
         if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
     }
+}
+
+// A picture that a Markdown file has, from beside that file or, as notes often
+// say it, from the top of the folder. None if there is none that can be shown.
+fn picture(desk: Ui, fs: Fs, path: Str, name: Str) -> Option[ui.Photo] {
+    for p in [sheet.beside(path, name), sheet.beside("", name)] {
+        if let Some(p) = p && let Ok(data) = fs.read(p) { return ui.photo(desk, data.to_bytes()).ok() }
+    }
+    None
 }
 
 fn is_search(a: app.Ask) -> Bool {

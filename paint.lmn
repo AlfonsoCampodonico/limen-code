@@ -144,6 +144,27 @@ pub fn sign(path: Str) -> Str {
 
 // The coloured parts of each line, in order; none for a language that is not
 // known here.
+// A name for a file of what Markdown calls a language.
+pub fn file_in(language: Str) -> Str {
+    let low = language.to_lower()
+    match low {
+        "dockerfile" | "makefile" => low,
+        "limen" => "x.lmn",
+        "shell" | "bash" | "zsh" | "console" => "x.sh",
+        "golang" => "x.go",
+        "python" => "x.py",
+        "javascript" => "x.js",
+        "typescript" => "x.ts",
+        "rust" => "x.rs",
+        "ruby" => "x.rb",
+        "csharp" => "x.cs",
+        "kotlin" => "x.kt",
+        "ocaml" => "x.ml",
+        "terraform" => "x.tf",
+        _ => "x.{low}",
+    }
+}
+
 pub fn lines(path: Str, text: List[Str]) -> List[List[Span]] {
     let Some(l) = known(path) else { return text.map(|_| []) }
     // which of `long` goes on from the line before, or -1

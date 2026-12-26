@@ -24,7 +24,7 @@ jobs:
       - name: Test
         run: |
           failed=0
-          for f in *.lmn; do
+          for f in *.lmn md/*.lmn page/*.lmn; do
             echo "== $f"
             limen check "$f" || failed=1
             limen test "$f" || failed=1

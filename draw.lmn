@@ -58,7 +58,7 @@ pub fn columns(self: Frame, old: Bool) -> Int {
     (self.pane(old).1 / self.letter).to_int().max(1)
 }
 
-fn ink(p: paint.Paint) -> ui.Ink {
+pub fn ink(p: paint.Paint) -> ui.Ink {
     match p {
         Word => ui.Purple,
         Quoted => ui.Orange,
