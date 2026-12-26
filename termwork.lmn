@@ -11,6 +11,7 @@ foreign "c" {
     fn grantpt(fd: Int32) -> Int32
     fn unlockpt(fd: Int32) -> Int32
     fn ptsname(fd: Int32) -> Str
+    fn mkfifo(path: Str, mode: UInt16) -> Int32
     fn open_file(path: Str, flags: Int32, ..., mode: Int32) -> Int32 = "open"
     fn close(fd: Int32) -> Int32
     fn read(fd: Int32, mut into: Bytes, n: Int) -> Int
@@ -59,6 +60,29 @@ fn pair(c: Foreign) -> Result[Pair, Str] {
     let _ = set_flags(c, theirs, 2, 1)
     let _ = set_flags(c, ours, 4, (read_write | codes().no_wait).to_int32())
     Ok(Pair { ours: ours, theirs: theirs, name: name })
+}
+
+// A pipe with a name, for a program that is started with it. It is held at both
+// ends, so that nobody waits for the other one.
+pub fn pipe(c: Foreign, path: Str) -> Result[Int32, Str] {
+    let read_write = 2
+    let fd = if mkfifo(c, path, 0x180.to_uint16()) == 0 { open_file(c, path, (read_write | codes().no_wait).to_int32(), 0) } else { -1.to_int32() }
+    if fd < 0 { return Err("The system gives no pipe") }
+    let _ = set_flags(c, fd, 2, 1)
+    if fd >= 1024 {
+        let _ = close(c, fd)
+        return Err("Too much is open")
+    }
+    Ok(fd)
+}
+
+pub fn let_go(c: Foreign, fd: Int32) {
+    let _ = close(c, fd)
+}
+
+pub fn rest(c: Foreign, ms: Int) {
+    let mut none = bytes_of(0, 128)
+    let _ = to_read(c, 0, mut none, nothing(), nothing(), long(ms))
 }
 
 // How many columns and rows it has: whoever runs in it is told.
@@ -125,7 +149,7 @@ pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], s
             }
         })
         g.go(|| {
-            listen(c, p.ours, || ended.get().is_some(), say)
+            listen(c, p.ours, || ended.get().is_some(), |b| say(base64.encode(b)))
             read_all.close()
         })
     }
@@ -136,7 +160,7 @@ pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], s
     }
 }
 
-fn send(c: Foreign, fd: Int32, keys: Bytes) {
+pub fn send(c: Foreign, fd: Int32, keys: Bytes) {
     let mut left = keys
     let mut idle = 0
     // a program that reads nothing for a minute gets no more of it
@@ -157,7 +181,7 @@ fn send(c: Foreign, fd: Int32, keys: Bytes) {
 }
 
 // Passes on what is written, until the shell has ended and all of it is read.
-fn listen(c: Foreign, fd: Int32, over: fn() -> Bool, say: fn(Str)) {
+pub fn listen(c: Foreign, fd: Int32, over: fn() -> Bool, say: fn(Bytes)) {
     let mut failed = 0
     while failed < 40 {
         let last = over()
@@ -184,7 +208,7 @@ fn listen(c: Foreign, fd: Int32, over: fn() -> Bool, say: fn(Str)) {
             let _ = to_read(c, 0, mut fds, nothing(), nothing(), long(50))
         } else {
             failed = 0
-            say(base64.encode(some))
+            say(some)
         }
     }
 }

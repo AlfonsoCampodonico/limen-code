@@ -79,7 +79,7 @@ fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Op
     let mut more = true
     while more {
         for ask in a.asks {
-            if let Shell(..) = ask { continue }
+            if let Shell(..) | Session(..) = ask { continue }
             if work.hear(mut e, ask, now, inbox) { continue }
             if let Err(e) = work.answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
         }

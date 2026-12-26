@@ -459,10 +459,10 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             Watch(..) | Listen(..) => {
                 let _ = hear(mut ears, ask, clock.now_ms().value(), inbox)
             },
-            Tell(kind, id, at, text, again) => {
+            Tell(kind, id, at, text) => {
                 let s = |key: Str, of: Str| (key, json.Value.Str(of))
-                let _ = (with.send)("agent", [s("kind", agents.called(kind)), s("session", id), s("at", at), s("text", text), ("again", json.Value.Bool(again))], |_| (), |r| {
-                    inbox.send(app.Msg.Went(r.map(|v| v.as_str() ?? "")))
+                let _ = (with.send)("agent", [s("kind", agents.called(kind)), s("session", id), s("at", at), s("text", text)], |_| (), |r| {
+                    inbox.send(app.Msg.Went(r.map(|_| ())))
                 })
             },
             Notify(title, text) => {
@@ -499,11 +499,30 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     }
 }
 
-// Has the runner keep the terminals, in a task of its own: a key is not to wait
-// for a repository that is read.
-pub fn keep(with: errands.Errands, asks: Chan[(Int, app.ToShell)], inbox: Chan[app.Msg]) {
+// Has the runner keep the terminals and the sessions of Claude Code, in a task
+// of its own: a key is not to wait for a repository that is read.
+pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut known: Map[Int, Int] = map()
-    while let Some((id, what)) = asks.recv() {
+    let mut chats: Map[Int, Int] = map()
+    while let Some(ask) = asks.recv() {
+        if let Session(id, what) = ask {
+            match what {
+                Begin(b) => {
+                    let s = |key: Str, of: Str| (key, json.Value.Str(of))
+                    let y = |key: Str, of: Bool| (key, json.Value.Bool(of))
+                    chats[id] = (with.send)("chat", [s("at", b.at), s("session", b.session), s("way", b.way), y("fork", b.fork), y("behind", b.behind), y("trusted", b.trusted)], |x| inbox.send(app.Msg.Heard(id, x.as_str() ?? "")), |r| {
+                        inbox.send(app.Msg.ChatOver(id, r.map(|_| ())))
+                    })
+                },
+                Tell_(line) => if let Some(n) = chats.get(id) { (with.tell)(n, json.Value.Obj([json.field("line", json.Value.Str(line))])) },
+                Finish_ => if let Some(n) = chats.get(id) {
+                    chats.remove(id)
+                    (with.tell)(n, json.Value.Obj([json.field("end", json.Value.Bool(true))]))
+                },
+            }
+            continue
+        }
+        let Shell(id, what) = ask else { continue }
         match what {
             Start(at, columns, rows) => {
                 known[id] = (with.send)("terminal", [("at", json.Value.Str(at)), ("columns", json.Value.Int(columns)), ("rows", json.Value.Int(rows))], |x| {

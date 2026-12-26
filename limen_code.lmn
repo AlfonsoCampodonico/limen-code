@@ -24,7 +24,8 @@ fn main(root: Root) -> Result[(), IoError] {
     // window: dev/mac_app.sh has them
     let homes = agents.held(root.folder("claude"), root.folder("claude_open"), root.folder("codex"), root.folder("opencode"))
     let asks: Chan[app.Ask] = channel(4096)
-    let keys: Chan[(Int, app.ToShell)] = channel(4096)
+    // those that are not to wait for the others
+    let keys: Chan[app.Ask] = channel(4096)
     let inbox: Chan[app.Msg] = channel(0)
     let closed: Chan[()] = channel(0)
     // other programs are started by one beside this, where there is one
@@ -39,7 +40,10 @@ fn main(root: Root) -> Result[(), IoError] {
             let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {
                 app.step(mut a, m)
                 for ask in a.asks {
-                    if let Shell(id, what) = ask { keys.send((id, what)) } else { asks.send(ask) }
+                    match ask {
+                        Shell(..) | Session(..) => keys.send(ask),
+                        _ => asks.send(ask),
+                    }
                 }
                 a.asks = []
                 if a.over_now() { closed.close() }

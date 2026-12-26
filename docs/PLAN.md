@@ -28,6 +28,10 @@ to the reader of `.git`.
   list of what to do. Limen lets no program both start others and have the
   folders its user picks, and what it starts would be held to its sandbox. Two
   pipes join them, so neither needs the network or a file.
+- **Claude Code is talked with in its own JSON lines** (`--input-format
+  stream-json`), and the window makes the page of them. What it asks to do is
+  shown whole before it can be allowed, no answer is chosen beforehand, and only
+  the lasting permissions that Claude Code offers are offered.
 - **A terminal's bytes cross to the window** as they are, and the window makes
   the screen of them. The runner only holds the pseudo-terminal, which takes C:
   Limen has none of its own. The user chose that a shell starts without asking.
@@ -60,6 +64,7 @@ to the reader of `.git`.
 16. Pull requests, through `gh`: reading, making, reviewing and merging them.
 17. Who last changed each line of a file.
 18. Terminals: the user's own shell under the text.
+19. Sessions of Claude Code in the window, with what they ask.
 
 ## Next
 

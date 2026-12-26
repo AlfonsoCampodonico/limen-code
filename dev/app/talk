@@ -1,0 +1,22 @@
+#!/bin/sh
+# talk claude DIR FOLDER ARGS...: starts Claude Code in a folder, to be talked
+# with through the pipes "in" and "out" in DIR. Through a cat, for what
+# limen-code says about pipes on macOS.
+program=$1
+dir=$2
+cd "$3" || exit 126
+shift 3
+exec 3< "$dir/in" 4> "$dir/out"
+rm -f "$dir/in" "$dir/out"
+# a shell tells of what it kills, which is of no use to anyone
+exec 5>&2 2> /dev/null
+sh -c 'echo $$ > "$0/cat"; exec cat' "$dir" <&3 3<&- 4>&- 5>&- | {
+  "$program" "$@" >&4 2>&5 3<&- 4>&- 5>&-
+  code=$?
+  # the cat would wait for the next word, and the shell for the cat
+  while [ ! -s "$dir/cat" ]; do sleep 0.1; done
+  read -r cat < "$dir/cat"
+  rm -f "$dir/cat"
+  kill "$cat"
+  exit $code
+} 3<&-

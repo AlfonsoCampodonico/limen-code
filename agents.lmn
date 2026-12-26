@@ -211,14 +211,14 @@ fn items(v: json.Value, key: Str) -> List[json.Value] { v.get(key).flat_map(|x| 
 fn yes(v: json.Value, key: Str) -> Bool { v.get(key).flat_map(|x| x.as_bool()) ?? false }
 
 // The first line of a text, for a title or what a tool is given.
-fn line(s: Str) -> Str {
+pub fn line(s: Str) -> Str {
     let one = (s.trim().lines().get(0) ?? "").trim()
     let all = one.chars()
     if all.len() > 100 { all.take(99).join("") + "…" } else { one }
 }
 
 // What a tool was given that says the most of it.
-fn given(v: json.Value) -> Str {
+pub fn given(v: json.Value) -> Str {
     for key in ["command", "cmd", "file_path", "filePath", "path", "pattern", "query", "url", "description", "prompt"] {
         match v.get(key) {
             Some(Str(s)) => { return line(s) },
@@ -238,20 +238,28 @@ fn is_machine(s: Str) -> Bool { s == "" || s.starts_with("<") || s.starts_with("
 
 // ---------- what is said ----------
 
-enum Turn {
+pub enum Turn {
     Asked(Str),
     Said(Str),
     Did(Str, Str),
     // a file, and what was changed in it
     Changed(Str, Str),
+    // neither of the two said it
+    Noted(Str),
 }
 
 // A conversation as Markdown.
 fn sheet(a: Agent, turns: List[Turn], cut: Bool) -> Str {
     let mut out = ["# {if a.title == "" { "Session" } else { a.title }}", "", "*{called(a.kind)} in* {code(a.at)}{if a.branch == "" { "" } else { " *on* {code(a.branch)}" }}"]
     if cut { out = out + ["", "*What was said before this is not shown.*"] }
+    (out + spoken(turns, a.at)).join("\n") + "\n"
+}
+
+// What was said by an agent that works in a folder, as lines of Markdown.
+pub fn spoken(turns: List[Turn], at: Str) -> List[Str] {
+    let mut out: List[Str] = []
     // a file in the agent's folder is called as it is there
-    let near = |s: Str| if a.at != "" && s.starts_with("{a.at}/") { s.slice(a.at.len() + 1, s.len()) } else { s }
+    let near = |s: Str| if at != "" && s.starts_with("{at}/") { s.slice(at.len() + 1, s.len()) } else { s }
     let mut listed = false
     for t in turns {
         let tool = if let Did(..) = t { true } else { false }
@@ -262,6 +270,7 @@ fn sheet(a: Agent, turns: List[Turn], cut: Bool) -> Str {
                 for l in s.trim().lines() { out.push("> {l}") }
             },
             Said(s) => out.push(s.trim()),
+            Noted(s) => out.push("*{s.trim().replace("*", "").replace("\n", " ")}*"),
             Did(name, what) => out.push("- **{name}**{if what == "" { "" } else { " {code(near(what))}" }}"),
             Changed(path, change) => {
                 out.push("**Changed** {code(near(path))}")
@@ -276,10 +285,10 @@ fn sheet(a: Agent, turns: List[Turn], cut: Bool) -> Str {
             },
         }
     }
-    out.join("\n") + "\n"
+    out
 }
 
-fn code(s: Str) -> Str { "`{s.replace("`", "'")}`" }
+pub fn code(s: Str) -> Str { "`{s.replace("`", "'")}`" }
 
 // What changed from one text to another, with a sign before each line.
 fn compared(old: Str, new: Str) -> Str {
@@ -496,7 +505,7 @@ fn claude_turns(all: List[json.Value]) -> List[Turn] {
 }
 
 // A tool of Claude Code or OpenCode, which are named and used much alike.
-fn tool(name: Str, v: json.Value, mut out: List[Turn]) {
+pub fn tool(name: Str, v: json.Value, mut out: List[Turn]) {
     let path = if word(v, "file_path") != "" { word(v, "file_path") } else { word(v, "filePath") }
     let edits = items(v, "edits") + [v]
     match name.to_lower() {

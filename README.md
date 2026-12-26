@@ -68,7 +68,14 @@ Apple silicon comes first.
   those of today. A press shows what was said as a page that follows along, with
   each change as a diff, and *Open Changes* goes to all that is changed in the
   folder the agent works in. A notification says when one comes to wait, and
-  *Reply…* (⌥⌘R) says something to it.
+  *Reply…* (⌥⌘R) says something to Codex or OpenCode.
+- **Claude Code in the window** (⌥⌘N): a session in the folder that is open, in a
+  tab. The answer shows as it comes. Before it changes a file you see the change as
+  a diff, and before it runs something, the whole of it: ↑ and ↓ or a press choose
+  among the answers that Claude Code offers in a terminal, and what you type
+  instead goes back to it. ⇧↩ begins a line, Esc stops it, and ⇧Tab goes from *Ask
+  Before Edits* to *Edit Without Asking* to *Plan First*. *Continue Here* (⌥⌘R)
+  goes on with a session from the list.
 - **Terminals** (⌘J) under the text: your own login shell in the folder that is
   open, as many as you want (⌥⌘J), each with its name in the strip above. Colours,
   full-screen programs, the pointer and 10,000 lines back are there. The strip's
@@ -100,7 +107,8 @@ What takes another program is started by a second one beside the window,
 your files, your settings and the network. What holds it is a short list. It can
 start `git`, `gh`, `claude`, `codex`, `opencode` and what shows a notification, and
 nothing else of its own accord, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
-[hubwork.lmn](hubwork.lmn) and [replies.lmn](replies.lmn) know, not for a command.
+[hubwork.lmn](hubwork.lmn), [replies.lmn](replies.lmn) and
+[chatwork.lmn](chatwork.lmn) know, not for a command.
 A terminal is the exception: the shell in it is started when you open one, runs
 as you, and can do all that you can. The window sends it what you type and paste
 and what programs in it ask of any terminal, without asking you first.
@@ -127,12 +135,18 @@ ended counts as at work until it was quiet for ten minutes, and as waiting for
 you for an hour. What Codex does within the ChatGPT app is listed too, where that
 keeps it in `~/.codex`; chats with ChatGPT are not on the disk to be read.
 
-A reply starts the agent's own command: `claude --bg --resume`,
-`codex exec resume` or `opencode run --session`. A session of Claude Code that
-is open in a terminal stays there as it is, and a copy of it goes on with your
-reply. One that asks for a permission has to be answered where it runs. Codex
-and OpenCode do not say whether a window of theirs has a session open: such a
-window does not show the reply.
+Claude Code in the window is the `claude` that your shell finds, with your
+account, settings, hooks and permissions, talked with through a pipe as an editor
+does. It starts with the first thing you say. In a folder that Claude Code was
+never told to trust the app asks first, as that way of starting it does not. It
+ends with the tab's *End Session* or with the app, after the turn it is in. A
+session that is open in a terminal stays there as it is, and a copy of it goes on
+in the window. Pictures and slash commands that need a terminal's screen do not
+work there: the terminal has all of Claude Code.
+
+A reply to the others starts their own command, `codex exec resume` or
+`opencode run --session`. They do not say whether a window of theirs has a
+session open: such a window does not show the reply.
 
 ## Build it
 
@@ -164,6 +178,7 @@ With `:ro` after the path it can write nothing.
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
 | ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
+| ⌥⌘N | a new session of Claude Code |
 | ⌘J, ⌥⌘J | the terminals, and back; another one |
 | ⇧PgUp, ⇧PgDn | read back in a terminal |
 | ⌘B | the sidebar |
@@ -227,7 +242,9 @@ previous change, `]` and `[` to files, and space scrolls.
 | `termwork.lmn`, `seat.lmn` | make a terminal, and put the shell in it |
 | `term.lmn` | what the bytes that programs write make of a screen |
 | `shell.lmn` | a terminal as it is shown |
-| `replies.lmn` | says something to an agent |
+| `chat.lmn` | a session of Claude Code in the window: what it says, asks and is told |
+| `chatwork.lmn` | starts Claude Code and passes lines on, beside the window |
+| `replies.lmn` | says something to Codex or OpenCode |
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |
