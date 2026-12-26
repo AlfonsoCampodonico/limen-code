@@ -1,6 +1,6 @@
 # Plan
 
-An app to look at diffs in: fast, good and simple, in Limen from the window
+An editor to look at diffs in: fast, good and simple, in Limen from the window
 to the reader of `.git`.
 
 ## Decisions
@@ -15,7 +15,11 @@ to the reader of `.git`.
 - **The window never waits.** `app.lmn` is a pure function from what happened
   to a new state and a list of things to ask for. `work.lmn` answers from
   another task.
-- **Read only.** The first version has no way to write.
+- **One text for a file.** What is typed goes to a draft by the file's path,
+  and every tab that shows the file shows the draft, a diff too: it is compared
+  again at each key, which takes 7 ms for 10,000 lines. Only saving writes, and
+  only if the disk still has what was read. `.git` is never written.
+- **VSCode's layout and keys**, where a Mac's menus can have them.
 - **Myers' algorithm** in linear space, after lines found on one side only are
   set aside, with a limit on how long it looks for the shortest answer. Changes
   then slide to where a reader expects them, and lines of a change are paired
@@ -26,13 +30,16 @@ to the reader of `.git`.
 1. Diffs of lines and words.
 2. Repositories: loose objects, packs, the index, ignore rules, renames.
 3. Colours for code.
-4. The window: changes, history, files, tabs, search, selection, both layouts.
+4. The window: tabs, sidebar, selection, both layouts.
+5. VSCode's explorer, search, source control, quick open, palette and find.
+6. Editing and saving, also inside a diff.
+7. The tree of commits.
 
 ## Next
 
-1. Find text in a diff.
+1. Staging and committing, which means writing to `.git`.
 2. Compare two branches or commits.
 3. Linked worktrees and submodules.
 4. A history of one file, and blame.
-5. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
-6. Editing, if reading alone turns out not to be enough.
+5. Rename and delete files in the explorer.
+6. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

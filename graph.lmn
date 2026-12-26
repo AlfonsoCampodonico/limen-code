@@ -1,0 +1,150 @@
+// The tree of commits: which lane each one stands in, and the lines between
+// them. Only computing, and drawing one row.
+use git
+use ui
+
+pub struct Row {
+    pub commit: git.Commit,
+    // its lane, from the left
+    pub at: Int,
+    pub ink: Int,
+    // the lines over it and under it: from which lane to which, and in what
+    // colour. Those over it end at the row's middle, and the others start there
+    pub over: List[(Int, Int, Int)],
+    pub under: List[(Int, Int, Int)],
+    // how many lanes there are beside it
+    pub wide: Int,
+}
+
+struct Lane {
+    // the commit it leads to, "" while nothing is in it
+    to: Str,
+    ink: Int,
+}
+
+// The rows of commits that come with the children before their parents.
+pub fn rows(commits: List[git.Commit]) -> List[Row] {
+    let mut lanes: List[Lane] = []
+    let mut out: List[Row] = []
+    let mut inks = 0
+    for c in commits {
+        let known = lanes.with_index().find(|p| p.1.to == c.id).map(|p| p.0)
+        let at = known ?? free(lanes)
+        if at == lanes.len() { lanes.push(Lane { to: "", ink: 0 }) }
+        if known.is_none() {
+            lanes[at].ink = inks
+            inks = inks + 1
+        }
+        let ink = lanes[at].ink
+        let mut over: List[(Int, Int, Int)] = []
+        let mut under: List[(Int, Int, Int)] = []
+        let mut wide = at + 1
+        for (j, l) in lanes.with_index() {
+            if l.to == "" { continue }
+            wide = wide.max(j + 1)
+            over.push((j, if l.to == c.id { at } else { j }, l.ink))
+            if l.to != c.id { under.push((j, j, l.ink)) }
+        }
+        for (j, l) in lanes.with_index() {
+            if l.to == c.id { lanes[j].to = "" }
+        }
+        for (k, p) in c.parents.with_index() {
+            if k == 0 {
+                lanes[at] = Lane { to: p, ink: ink }
+                under.push((at, at, ink))
+                continue
+            }
+            // another parent's lane may be there already
+            if let Some(q) = lanes.with_index().find(|q| q.1.to == p) {
+                under.push((at, q.0, q.1.ink))
+                continue
+            }
+            let to = free(lanes)
+            if to == lanes.len() { lanes.push(Lane { to: "", ink: 0 }) }
+            lanes[to] = Lane { to: p, ink: inks }
+            under.push((at, to, inks))
+            inks = inks + 1
+            wide = wide.max(to + 1)
+        }
+        while lanes.len() > 0 && lanes[lanes.len() - 1].to == "" {
+            let _ = lanes.pop()
+        }
+        out.push(Row { commit: c, at: at, ink: ink, over: over, under: under, wide: wide })
+    }
+    out
+}
+
+fn free(lanes: List[Lane]) -> Int {
+    lanes.with_index().find(|p| p.1.to == "").map(|p| p.0) ?? lanes.len()
+}
+
+// ---------- drawing ----------
+
+pub fn step() -> Float { 14.0 }
+
+// The middle of a lane.
+pub fn across(lane: Int) -> Float { 14.0 + lane.to_float() * step() }
+
+pub fn colour(n: Int) -> ui.Ink {
+    match n % 7 {
+        0 => ui.Blue,
+        1 => ui.Orange,
+        2 => ui.Purple,
+        3 => ui.Green,
+        4 => ui.Pink,
+        5 => ui.Teal,
+        _ => ui.Red,
+    }
+}
+
+// The lines and the dot of a row, from `y` on and so tall. `more` is how much
+// further its lines go on, for what is unfolded under it.
+pub fn draw(r: Row, y: Float, tall: Float, more: Float, here: Bool, mut out: List[ui.Shape]) {
+    let middle = y + tall / 2.0
+    for (from, to, n) in r.over { line(across(from), y, across(to), middle, n, mut out) }
+    for (from, to, n) in r.under {
+        line(across(from), middle, across(to), y + tall, n, mut out)
+        if more > 0.0 { line(across(to), y + tall, across(to), y + tall + more, n, mut out) }
+    }
+    let x = across(r.at)
+    out.push(ui.Disc(x, middle, 4.5, colour(r.ink)))
+    // hollow where the work is now, and for what is not committed
+    if here { out.push(ui.Disc(x, middle, 2.5, ui.Paper)) }
+}
+
+fn line(x: Float, y: Float, x2: Float, y2: Float, n: Int, mut out: List[ui.Shape]) {
+    if x == x2 {
+        out.push(ui.Stroke([(x, y), (x2, y2)], 2.0, colour(n)))
+        return
+    }
+    // from one lane to another in a curve that leaves and arrives upright
+    let parts = 10
+    out.push(ui.Stroke((0..<parts + 1).map(|i| {
+        let t = i.to_float() / parts.to_float()
+        (x + (x2 - x) * t * t * (3.0 - 2.0 * t), y + (y2 - y) * t)
+    }), 2.0, colour(n)))
+}
+
+// ---------- tests ----------
+
+pub fn made_up(id: Str, parents: List[Str]) -> git.Commit {
+    git.Commit { id: id, tree: "", parents: parents, author: "Ann", time: 0, made: 0, zone: 0, title: id, message: id }
+}
+
+test "a branch that is merged has a lane of its own" {
+    // m merges b into a, both from r
+    let all = rows([made_up("m", ["a", "b"]), made_up("a", ["r"]), made_up("b", ["r"]), made_up("r", [])])
+    assert_eq(all.map(|r| r.at), [0, 0, 1, 0])
+    assert_eq(all[0].under, [(0, 0, 0), (0, 1, 1)])
+    assert_eq(all[1].over, [(0, 0, 0), (1, 1, 1)])
+    // both lead to r
+    assert_eq(all[3].over, [(0, 0, 0), (1, 0, 1)])
+    assert_eq(all[3].under, [])
+}
+
+test "two branches, and a lane that is used again" {
+    let all = rows([made_up("x", ["r"]), made_up("y", ["r"]), made_up("r", ["q"]), made_up("z", ["q"]), made_up("q", [])])
+    assert_eq(all.map(|r| (r.at, r.wide)), [(0, 1), (1, 2), (0, 2), (1, 2), (0, 2)])
+    // z begins there: nothing is over it but the lane beside
+    assert_eq(all[3].over, [(0, 0, 0)])
+}

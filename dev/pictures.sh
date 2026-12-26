@@ -6,8 +6,8 @@ cd "$(dirname "$0")/.."
 limen=$(command -v "${LIMEN:-limen}") drive=$1/dev/ui/drive.sh repo=$2
 mkdir -p build/pictures
 for look in light dark; do
-  # the first change; one column; the last commit
+  # the first change; one column; the tree of commits; the list of commands
   UI_LOOK=$look UI_BEHIND=1 UI_SHOT="$PWD/build/pictures/$look" sh "$drive" "$limen" limen_code.lmn \
-    "2500 s 1;3500 p;3700 bSide by side;4500 p;4700 bHistory;5200 s 0;6500 p;7500 q" --grant "fs=$repo:ro"
+    "2500 s 1;3500 p;3700 bSide by Side;4500 p;4700 bGit Graph;6500 p;6700 mCommand Palette…;7500 p;8500 q" --grant "fs=$repo"
 done
 ls build/pictures

@@ -55,7 +55,7 @@ fn like_c(quotes: Str, words: Str) -> Lang {
 // What a file is written in, to say it.
 pub fn name(path: Str) -> Str {
     let last = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
-    let ending = last.to_lower().slice((last.last_index_of(".") ?? last.len() - 1) + 1, last.len())
+    let ending = last.to_lower().slice((last.last_index_of(".") ?? (last.len() - 1)) + 1, last.len())
     match ending {
         "lmn" => "Limen",
         "md" | "markdown" | "mdx" => "Markdown",

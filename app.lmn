@@ -7,6 +7,7 @@ use edit
 use draw
 use find
 use git
+use graph
 use paint
 use time
 use ui
@@ -49,6 +50,15 @@ pub struct App {
     size: Float,
     // the canvas's, without the bar under it
     area: (Float, Float),
+    // the tree of commits: its rows, the names of commits by theirs, whether
+    // that is all of them, and what is asked for
+    tree: List[graph.Row],
+    refs: Map[Str, List[git.Ref]],
+    tree_ended: Bool,
+    tree_asked: Int,
+    // which commit in it is chosen, and whether what it holds is unfolded
+    picked: Str,
+    spread: Bool,
     over: Option[Over],
     // what is looked for in the tab that is shown, and where it is
     matches: List[Match],
@@ -59,7 +69,7 @@ pub struct App {
     // the window goes once nothing is left to save
     leaving: Bool,
     // what waits until all is saved
-    after: Option[Msg],
+    after: Option[(List[Str], Msg)],
     waiting: Bool,
     // the column the caret keeps as it goes up and down, or -1
     goal: Int,
@@ -125,6 +135,8 @@ pub enum Target {
     PartOf(Str, Str),
     // a file as it is
     Plain(Str),
+    // the commits of every branch, as a tree
+    Tree,
 }
 
 struct Tab {
@@ -161,6 +173,8 @@ pub enum Ask {
     AskFolder,
     Look,
     Log(Int),
+    // so many commits of every branch
+    Graph(Int),
     ListFiles(git.Commit),
     // the changes to compare, for this tab
     Load(Target, List[git.Change]),
@@ -210,6 +224,7 @@ pub enum Msg {
     CopyLines(Int),
     SaveThis,
     SaveAll,
+    SaveOne(Str),
     // over what is on the disk by now
     Overwrite(Str),
     // forgets what was changed and not saved
@@ -218,8 +233,8 @@ pub enum Msg {
     // one after the other
     All(List[Msg]),
     Leave,
-    // once nothing is left to save
-    After(Msg),
+    // once these are saved
+    After(List[Str], Msg),
     Keep,
     ToTab(Int),
     TabBy(Int),
@@ -241,6 +256,7 @@ pub enum Msg {
     FoundFiles(List[Str]),
     Results(Str, List[find.Found]),
     Logged(List[git.Commit], Bool),
+    Graphed(List[git.Commit], List[git.Ref], Bool),
     Touched(Str, List[git.Change]),
     Loaded(Target, List[git.Change], List[doc.Section]),
     Pasted(Str),
@@ -279,6 +295,12 @@ pub fn first() -> App {
         whole: false,
         size: 12.5,
         area: (900.0, 600.0),
+        tree: [],
+        refs: map(),
+        tree_ended: false,
+        tree_asked: 0,
+        picked: "",
+        spread: false,
         over: None,
         matches: [],
         drag: Nothing,
@@ -352,6 +374,9 @@ fn places(a: App) -> List[(ui.Place, Act)] {
     }
 }
 
+// The sidebar's lines, to look at without a window.
+pub fn lines(a: App) -> List[Str] { a.list.map(|p| "{p.0}") }
+
 fn has(text: Str, query: Str) -> Bool {
     text.to_lower().contains(query)
 }
@@ -380,6 +405,7 @@ fn history(a: App, mut out: List[(ui.Place, Act)]) {
     let open = !a.shut.contains("Commits")
     out.push((ui.Fold(open, ui.Section("Commits")), Turn("Commits")))
     if !open { return }
+    if q == "" { out.push((ui.Place(ui.Link, "Git Graph"), To(Tree))) }
     for c in a.log {
         if q != "" && !has(c.title, q) && !has(c.author, q) && !c.id.starts_with(q) { continue }
         let unfolded = a.open.contains(c.id)
@@ -504,12 +530,14 @@ fn title(t: Target) -> Str {
         Made(id) => id.slice(0, 7),
         PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
         Plain(path) => base(path),
+        Tree => "Git Graph",
     }
 }
 
 fn icon(t: Target) -> ui.Icon {
     match t {
         Made(_) => ui.Clock,
+        Tree => ui.Link,
         AllWork(_) => ui.Copies,
         _ => ui.Document,
     }
@@ -529,7 +557,9 @@ pub fn view(a: App) -> ui.Node[Msg] {
     let page = if a.name == "" {
         ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i))
     } else {
-        let menu = if shown.is_some() {
+        let menu = if in_tree(a) {
+            commit_menu(a, a.picked)
+        } else if shown.is_some() {
             [
                 usable(free_section(a).is_some(), ui.Item("Cut", "X", Cut)),
                 usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)),
@@ -556,6 +586,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Mode(ui.Copies, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
         ui.Mode(ui.Lens, "Search", a.side == Side.Search && !a.hidden, Show(Side.Search)),
         ui.Mode(ui.Web, "Source Control", a.side == Source && !a.hidden, Show(Source)),
+        if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") },
         ui.Space,
         changes_or_file(a),
         ui.Action(ui.Icon.Up, "Previous Change", Before),
@@ -571,7 +602,7 @@ fn changes_or_file(a: App) -> ui.Tool[Msg] {
     let path = this_file(a)
     match a.tabs.get(a.at).map(|t| t.of) {
         Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
-        Some(Plain(_)) | None => ui.NoAction(ui.Copies, "Open Changes"),
+        Some(Plain(_)) | Some(Tree) | None => ui.NoAction(ui.Copies, "Open Changes"),
         _ => ui.Action(ui.Document, "Open File", OpenFile),
     }
 }
@@ -582,6 +613,21 @@ fn branch_name(a: App) -> Str {
 
 fn usable(yes: Bool, e: ui.Entry[Msg]) -> ui.Entry[Msg] {
     if yes { e } else { ui.Off(e) }
+}
+
+fn commit_menu(a: App, id: Str) -> List[ui.Entry[Msg]] {
+    let Some(c) = commit_of(a, id) else { return [] }
+    [
+        ui.Item("Open Changes", "", Reveal(Made(c.id))),
+        ui.Line,
+        ui.Item("Copy Commit ID", "", Put(c.id)),
+        ui.Item("Copy Commit Message", "", Put(c.message)),
+    ]
+}
+
+fn commit_of(a: App, id: Str) -> Option[git.Commit] {
+    let known = a.log.find(|c| c.id == id)
+    if known.is_some() { known } else { a.tree.find(|r| r.commit.id == id && id != "").map(|r| r.commit) }
 }
 
 // The menu of a line of the sidebar.
@@ -598,12 +644,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
-        Commit(c) => [
-            ui.Item("Open Changes", "", Reveal(Made(c.id))),
-            ui.Line,
-            ui.Item("Copy Commit ID", "", Put(c.id)),
-            ui.Item("Copy Commit Message", "", Put(c.message)),
-        ],
+        Commit(c) => commit_menu(a, c.id),
         _ => [],
     }
 }
@@ -638,6 +679,10 @@ fn many(n: Int, what: Str) -> Str {
 
 fn status(a: App) -> Str {
     if a.trouble != "" { return a.trouble }
+    if in_tree(a) {
+        let branches = a.refs.values().sum_by(|x| x.count(|n| n.kind == git.Named.Local))
+        return "{many(a.tree.len(), "commit")}{if a.tree_ended { "" } else { " and more" }}, {if branches == 1 { "1 branch" } else { "{branches} branches" }}"
+    }
     let Some(t) = a.tabs.get(a.at) else {
         return if a.is_repo { "{many(a.staged.len() + a.changed.len(), "change")}" } else { "" }
     }
@@ -726,6 +771,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Explorer", "shift+E", a.side == Explorer && !a.hidden, Show(Explorer)),
             tick("Search", "", a.side == Side.Search && !a.hidden, Show(Side.Search)),
             tick("Source Control", "alt+G", a.side == Source && !a.hidden, Show(Source)),
+            c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             tick("Primary Side Bar", "B", !a.hidden, ToggleSide),
             line,
             tick("Side by Side", "D", a.split, Split),
@@ -747,6 +793,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Previous Editor", "alt+Left", a.tabs.len() > 1, TabBy(-1)),
         ]),
     ]
+}
+
+// A command by its title, for what drives the app without a window.
+pub fn command(a: App, title: Str) -> Option[Msg] {
+    commands(a).flat_map(|p| p.1).find(|c| c.title == title && c.on).flat_map(|c| c.does)
 }
 
 fn entry(c: Command) -> ui.Entry[Msg] {
@@ -812,6 +863,7 @@ fn bar() -> Float { 24.0 }
 // What is at the bar's right end, each with its left side and its width.
 fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
+    if in_tree(a) { return [] }
     let mut words = [(if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)]
     let path = this_file(a)
     if path != "" { words.push((paint.name(path), Quick(">"))) }
@@ -852,6 +904,7 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
 // Everything on the canvas while a folder is open.
 pub fn board(a: App) -> List[ui.Shape] {
     let mut out = match a.tabs.get(a.at) {
+        Some(_) if in_tree(a) => tree_shapes(a),
         Some(t) => shapes(a, t),
         None => nothing_open(a),
     }
@@ -871,6 +924,190 @@ fn nothing_open(a: App) -> List[ui.Shape] {
         out.push(ui.Words(w / 2.0 + 10.0, y, k, 13.0, ui.Beside, ui.Plain))
     }
     out
+}
+
+// ---------- the tree of commits ----------
+
+fn in_tree(a: App) -> Bool { a.tabs.get(a.at).map(|t| t.of) == Some(Tree) }
+
+fn tree_page() -> Int { 500 }
+
+fn tree_tall() -> Float { 24.0 }
+
+fn dirt(a: App) -> Int { a.staged.len() + a.changed.len() }
+
+// The line under the chosen commit, by number: who made it and when, then its
+// message, then its files.
+enum Under {
+    Told(Str),
+    Of(git.Change),
+}
+
+fn unfolded(a: App) -> List[Under] {
+    if !a.spread { return [] }
+    let Some(c) = commit_of(a, a.picked) else { return [] }
+    let mut out = [Told("{c.id.slice(0, 10)}  {c.author}, {day(c)}{if c.parents.len() > 1 { ", a merge" } else { "" }}")]
+    // the title is in the row
+    for line in c.message.split("\n").skip(1).skip_while(|l| l.trim() == "").take(12) { out.push(Told(line)) }
+    match a.touched.get(c.id) {
+        Some(files) => {
+            for f in files.take(200) { out.push(Of(f)) }
+            if files.len() > 200 { out.push(Told("and {files.len() - 200} more files")) }
+            if files.is_empty() { out.push(Told("No changes from its first parent")) }
+        },
+        None => out.push(Told("Loading…")),
+    }
+    out
+}
+
+fn picked_row(a: App) -> Int {
+    a.tree.with_index().find(|p| p.1.commit.id == a.picked).map(|p| p.0) ?? -1
+}
+
+fn tree_lines(a: App) -> Int { a.tree.len() + unfolded(a).len() }
+
+fn pick(mut a: App, i: Int, spread: Bool) {
+    let Some(r) = a.tree.get(i) else { return }
+    a.picked = r.commit.id
+    a.spread = spread && r.commit.id != ""
+    if a.spread && !a.touched.contains(r.commit.id) { a.asks.push(ListFiles(r.commit)) }
+}
+
+fn open_row(mut a: App, i: Int) {
+    let Some(r) = a.tree.get(i) else { return }
+    if r.commit.id == "" { go_to(mut a, AllWork(a.changed.is_empty())) } else { open_commit(mut a, r.commit) }
+}
+
+fn tree_hears(mut a: App, what: ui.Input) {
+    let row = picked_row(a)
+    let more = unfolded(a)
+    // which commit is at a height, or which line under the chosen one
+    let at = |y: Float| {
+        let n = ((a.tabs[a.at].top + y) / tree_tall()).to_int()
+        if row < 0 || n <= row { (n, -1) } else if n <= row + more.len() { (row, n - row - 1) } else { (n - more.len(), -1) }
+    }
+    match what {
+        ui.Wheel(_, dy) => { a.tabs[a.at].top = a.tabs[a.at].top + dy },
+        ui.Aside(_, y) => {
+            let (i, k) = at(y)
+            if k < 0 && i != row { pick(mut a, i, false) }
+        },
+        ui.Down(_, y, times, _) => {
+            let (i, k) = at(y)
+            if k >= 0 {
+                if let Some(Of(f)) = more.get(k) { go_to(mut a, PartOf(a.picked, f.path)) }
+            } else if times > 1 {
+                open_row(mut a, i)
+            } else {
+                pick(mut a, i, !(i == row && a.spread))
+            }
+        },
+        ui.Pressed(k, held) => match k {
+            "Up" | "Down" | "PageUp" | "PageDown" | "Home" | "End" => {
+                let last = a.tree.len() - 1
+                let page = (a.area.1 / tree_tall()).to_int() - 1
+                let to = match k {
+                    "Up" => if held.command { 0 } else { row - 1 },
+                    "Down" => if held.command { last } else { row + 1 },
+                    "PageUp" => row - page,
+                    "PageDown" => row + page,
+                    "Home" => 0,
+                    _ => last,
+                }.max(0).min(last)
+                pick(mut a, to, false)
+                let y = to.to_float() * tree_tall()
+                let top = a.tabs[a.at].top
+                if y < top { a.tabs[a.at].top = y }
+                if y + tree_tall() > top + a.area.1 { a.tabs[a.at].top = y + tree_tall() - a.area.1 }
+            },
+            " " | "Right" => pick(mut a, row, k == "Right" || !a.spread),
+            "Left" | "Escape" => { a.spread = false },
+            "Enter" => open_row(mut a, row),
+            "Tab" => tab_by(mut a, if held.shift { -1 } else { 1 }),
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+fn tree_shapes(a: App) -> List[ui.Shape] {
+    let (w, h) = a.area
+    let mut out = [ui.Box(0.0, 0.0, w, h, ui.Paper)]
+    let t = a.tabs[a.at]
+    if a.tree.is_empty() {
+        out.push(ui.Words(w / 2.0, h / 3.0, if t.loaded { "No commits yet" } else { "Loading…" }, 14.0, ui.Around, ui.Faint))
+        return out
+    }
+    let tall = tree_tall()
+    let row = picked_row(a)
+    let more = unfolded(a)
+    let room = more.len().to_float() * tall
+    let mut inside: List[ui.Shape] = []
+    let first = (t.top / tall).to_int()
+    // with the chosen one far over the top, its lines still may be in sight
+    let from = if row >= 0 && first > row { (first - more.len()).max(row) } else { first }
+    for i in from..<a.tree.len() {
+        let y = (i.to_float() * tall) + (if row >= 0 && i > row { room } else { 0.0 }) - t.top
+        if y > h { break }
+        tree_row(a, a.tree[i], y, if i == row { room } else { 0.0 }, i == row, mut inside)
+        if i != row { continue }
+        let left = graph.across(a.tree[i].wide) + 4.0
+        for (k, u) in more.with_index() {
+            let top = y + (k + 1).to_float() * tall
+            if top > h || top + tall < 0.0 { continue }
+            let middle = top + tall / 2.0
+            inside.push(ui.Box(left - 8.0, top, w - left + 8.0, tall, ui.Sheer(ui.Grey, 0.08)))
+            match u {
+                Told(text) => inside.push(ui.Within(left, top, w - left - 8.0, tall, [ui.Words(left, middle, text, 12.5, ui.Beside, if k == 0 { ui.Faint } else { ui.Plain })])),
+                Of(f) => {
+                    let mark = letter(f.how)
+                    let name = base(f.path)
+                    inside.push(ui.Coded(left, middle, mark, 12.0, true, false, ui.Beside, draw.mark_ink(mark)))
+                    inside.push(ui.Within(left + 18.0, top, w - left - 26.0, tall, [
+                        ui.Coded(left + 18.0, middle, name, 12.0, false, false, ui.Beside, ui.Plain),
+                        ui.Coded(left + 18.0 + (doc.column(name, name.len()) + 2).to_float() * 7.2, middle, folder(f.path), 12.0, false, false, ui.Beside, ui.Faint),
+                    ]))
+                },
+            }
+        }
+    }
+    out.push(ui.Within(0.0, 0.0, w, h, inside))
+    out
+}
+
+fn tree_row(a: App, r: graph.Row, y: Float, more: Float, picked: Bool, mut out: List[ui.Shape]) {
+    let w = a.area.0
+    let tall = tree_tall()
+    let middle = y + tall / 2.0
+    let c = r.commit
+    if picked { out.push(ui.Box(0.0, y, w, tall, ui.Sheer(ui.Accent, 0.18))) }
+    graph.draw(r, y, tall, more, c.id == "" || c.id == a.head.commit, mut out)
+    let mut x = graph.across(r.wide) + 4.0
+    // who, when and which, where there is room for it
+    let end = if w > 760.0 { w - 300.0 } else if w > 520.0 { w - 86.0 } else { w - 8.0 }
+    let mut words: List[ui.Shape] = []
+    for n in a.refs.get(c.id) ?? [] {
+        if c.id == "" { break }
+        let here = n.kind == git.Named.Local && n.name == a.head.branch
+        let wide = doc.column(n.name, n.name.len()).to_float() * 6.6 + 12.0
+        let ink = match n.kind {
+            Local => graph.colour(r.ink),
+            Remote => ui.Grey,
+            Label => ui.Yellow,
+        }
+        words.push(ui.Box(x, y + 4.0, wide, tall - 8.0, ui.Sheer(ink, if here { 0.45 } else { 0.22 })))
+        words.push(ui.Coded(x + 6.0, middle, n.name, 11.0, here, false, ui.Beside, ui.Plain))
+        x = x + wide + 5.0
+    }
+    words.push(ui.Lettered(x + 2.0, middle, c.title, 13.0, false, c.id == "", ui.Beside, ui.Plain))
+    let start = graph.across(r.wide)
+    out.push(ui.Within(start, y, greater(end - start - 8.0, 0.0), tall, words))
+    if c.id == "" { return }
+    if w > 520.0 { out.push(ui.Coded(w - 12.0, middle, c.id.slice(0, 7), 11.5, false, false, ui.Before, ui.Faint)) }
+    if w > 760.0 {
+        out.push(ui.Within(w - 300.0, y, 124.0, tall, [ui.Words(w - 300.0, middle, c.author, 12.0, ui.Beside, ui.Faint)]))
+        out.push(ui.Words(w - 80.0, middle, day(c), 12.0, ui.Before, ui.Faint))
+    }
 }
 
 // ---------- what stands over the text ----------
@@ -1085,7 +1322,7 @@ fn question(title: Str, answers: List[(Str, Msg)]) -> Over {
 fn ask_to_save(mut a: App, paths: List[Str], what: Str, then: Msg) {
     let name = if paths.len() == 1 { base(paths[0]) } else { many(paths.len(), "file") }
     a.over = Some(question("{name} {if paths.len() == 1 { "is" } else { "are" }} not saved", [
-        ("Save, and {what.to_lower()}", All([SaveAll, After(then)])),
+        ("Save, and {what.to_lower()}", All(paths.map(|p| SaveOne(p)) + [After(paths, then)])),
         ("{what} without saving", All([Discard(paths), then])),
         ("Cancel", All([])),
     ]))
@@ -1184,8 +1421,8 @@ fn changing(mut a: App, does: fn(mut edit.Draft)) {
     go_line(mut a, i, false, d.from.0, d.from.1, d.from.1)
     let begin = a.tabs[a.at].selected.map(|s| s.from)
     go_line(mut a, i, false, d.to.0, d.to.1, d.to.1)
-    if let Some(s) = a.tabs[a.at].selected && d.from != d.to && let Some(row) = row_of(a.tabs[a.at], i, false, d.from.0) {
-        a.tabs[a.at].selected = Some({ s with from: (row, begin.map(|b| b.1) ?? 0) })
+    if let Some(end) = a.tabs[a.at].selected && d.from != d.to && let Some(row) = row_of(a.tabs[a.at], i, false, d.from.0) {
+        a.tabs[a.at].selected = Some({ end with from: (row, begin.map(|b| b.1) ?? 0) })
     }
 }
 
@@ -1343,7 +1580,7 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     let i = t.rows.section_at(first)
     if t.sections.len() > 0 && t.top > t.rows.heads[i].to_float() * f.tall {
         // the next one pushes it out
-        let next = (t.rows.heads.get(i + 1) ?? t.rows.rows.len() + 2).to_float() * f.tall - t.top
+        let next = (t.rows.heads.get(i + 1) ?? (t.rows.rows.len() + 2)).to_float() * f.tall - t.top
         let y = if next < f.tall { next - f.tall } else { 0.0 }
         let mut name = [ui.Box(0.0, y, f.width - draw.strip(), f.tall, ui.Paper)]
         draw.head(f, t.sections[i], y, mut name)
@@ -1432,6 +1669,16 @@ fn within(x: Float, most: Float) -> Float {
 // Makes the pictures of what is in sight now, and lets go of the others.
 fn prepare(mut a: App) {
     if a.at >= a.tabs.len() { return }
+    if in_tree(a) {
+        let all = tree_lines(a).to_float() * tree_tall() - a.area.1 + tree_tall()
+        a.tabs[a.at].top = within(a.tabs[a.at].top, greater(all, 0.0))
+        // more of it before the end is in sight
+        if !a.tree_ended && a.tabs[a.at].loaded && a.tree_asked <= a.tree.len() && a.tabs[a.at].top > all - 3000.0 {
+            a.tree_asked = a.tree_asked + tree_page()
+            a.asks.push(Graph(a.tree_asked))
+        }
+        return
+    }
     let t = a.tabs[a.at]
     let f = frame(a, t)
     a.tabs[a.at].top = within(t.top, most(f, t))
@@ -1547,10 +1794,21 @@ fn current(a: App, of: Target) -> List[git.Change] {
 fn go_to(mut a: App, of: Target) {
     let ask = match of {
         Plain(path) => Read(path),
+        Tree => {
+            a.tree_asked = tree_page()
+            Graph(tree_page())
+        },
         PartOf(id, path) => Load(of, (a.touched.get(id) ?? []).filter(|c| c.path == path)),
         _ => Load(of, current(a, of)),
     }
     open(mut a, of, ask)
+}
+
+fn open_commit(mut a: App, c: git.Commit) {
+    match a.touched.get(c.id) {
+        Some(files) => open(mut a, Made(c.id), Load(Made(c.id), files)),
+        None => open(mut a, Made(c.id), ListFiles(c)),
+    }
 }
 
 fn act(mut a: App, what: Act) {
@@ -1566,10 +1824,7 @@ fn act(mut a: App, what: Act) {
             let shown = a.tabs.get(a.at).map(|t| t.of) == Some(Made(c.id))
             if shown || !a.open.contains(c.id) { turn(mut a, c.id) }
             if !shown {
-                match a.touched.get(c.id) {
-                    Some(files) => open(mut a, Made(c.id), Load(Made(c.id), files)),
-                    None => open(mut a, Made(c.id), ListFiles(c)),
-                }
+                open_commit(mut a, c)
             }
         },
     }
@@ -1949,6 +2204,7 @@ fn hear(mut a: App, what: ui.Input) {
         return
     }
     if a.at >= a.tabs.len() { return }
+    if in_tree(a) { return tree_hears(mut a, what) }
     match what {
         ui.Wheel(dx, dy) => {
             // a trackpad is never quite straight
@@ -1980,6 +2236,8 @@ fn hear(mut a: App, what: ui.Input) {
 }
 
 fn found(mut a: App, s: git.Status) {
+    let more = s.staged.len() + s.changed.len()
+    if a.tabs.any(|t| t.of == Tree) && more != dirt(a) { a.asks.push(Graph(a.tree_asked)) }
     let moved = s.head != a.head
     a.head = s.head
     a.staged = s.staged
@@ -2094,9 +2352,7 @@ fn act_on(mut a: App, m: Msg) {
         ToLine(n) => if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
-            Made(id) => if let Some(c) = a.log.find(|c| c.id == id) {
-                if a.tabs.get(a.at).map(|t| t.of) != Some(of) { act(mut a, Commit(c)) }
-            },
+            Made(id) => if let Some(c) = commit_of(a, id) { open_commit(mut a, c) },
             _ => go_to(mut a, of),
         },
         Put(s) => a.asks.push(ToClipboard(s)),
@@ -2142,6 +2398,7 @@ fn act_on(mut a: App, m: Msg) {
         SaveAll => {
             for path in dirty(a) { save(mut a, path, false) }
         },
+        SaveOne(path) => save(mut a, path, false),
         Overwrite(path) => save(mut a, path, true),
         Discard(paths) => {
             for path in paths { discard(mut a, path) }
@@ -2152,9 +2409,9 @@ fn act_on(mut a: App, m: Msg) {
                 d.keep(version, text)
                 a.drafts[path] = d
             }
-            if let Some(m) = a.after && !a.has_unsaved() {
+            if let Some((paths, next)) = a.after && !paths.any(|p| is_dirty(a, p)) {
                 a.after = None
-                act_on(mut a, m)
+                act_on(mut a, next)
             }
         },
         Clash(path) => {
@@ -2172,10 +2429,10 @@ fn act_on(mut a: App, m: Msg) {
             if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
         },
         All(some) => {
-            for m in some { act_on(mut a, m) }
+            for x in some { act_on(mut a, x) }
         },
         Leave => { a.leaving = true },
-        After(m) => if a.has_unsaved() { a.after = Some(m) } else { act_on(mut a, m) },
+        After(paths, next) => if paths.any(|p| is_dirty(a, p)) { a.after = Some((paths, next)) } else { act_on(mut a, next) },
         Everything => everything(mut a),
         Keep => if a.at < a.tabs.len() { a.tabs[a.at].kept = true },
         ToTab(i) => if i >= 0 && i < a.tabs.len() { a.at = i },
@@ -2216,9 +2473,18 @@ fn act_on(mut a: App, m: Msg) {
             a.log = log
             a.log_ended = ended
         },
+        Graphed(commits, refs, ended) => {
+            // what is not committed yet stands over it all
+            let all = if dirt(a) > 0 && a.head.commit != "" { [{ graph.made_up("", [a.head.commit]) with title: "Uncommitted changes ({dirt(a)})", author: "" }] + commits } else { commits }
+            a.tree = graph.rows(all)
+            a.refs = refs.group_by(|n| n.commit)
+            a.tree_ended = ended
+            a.tree_asked = a.tree_asked.max(commits.len())
+            if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Tree) { a.tabs[p.0].loaded = true }
+        },
         Touched(id, files) => {
             a.touched[id] = files
-            a.asks.push(Load(Made(id), files))
+            if a.tabs.any(|t| t.of == Made(id)) { a.asks.push(Load(Made(id), files)) }
         },
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
         Trouble(s) => {
@@ -2378,7 +2644,7 @@ test "a change on the disk is read again, and the rest is left" {
 
 test "history opens a commit and its files" {
     let mut t = began()
-    let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, zone: 60, title: "Add it", message: "Add it" }
+    let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, made: 0, zone: 60, title: "Add it", message: "Add it" }
     t.tell(Logged([c], true))
     assert(t.click("Source Control"))
     assert(lists(t.state, "Ann, 01 Jan 2026, 0123456"))
@@ -2609,4 +2875,30 @@ test "a new file" {
     t.tell(Loaded(Plain("docs/new.md"), [], [doc.live("docs/new.md", "docs/new.md", "", bytes([]), bytes([]))]))
     hears(mut t, ui.Pressed("a", no_keys()))
     assert_eq(written(t.state), "a")
+}
+
+test "the tree of commits" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.choose("Git Graph"))
+    assert_eq(t.state.asks.last(), Some(Graph(500)))
+    let some = [graph.made_up("m", ["a", "b"]), graph.made_up("a", ["r"]), graph.made_up("b", ["r"]), graph.made_up("r", [])]
+    t.tell(Graphed(some, [git.Ref { name: "main", kind: git.Named.Local, commit: "m" }], true))
+    // what is not committed is the first row
+    assert_eq(t.state.tree.len(), 5)
+    assert_eq(status(t.state), "5 commits, 1 branch")
+    hears(mut t, ui.Down(300.0, 24.0 * 3.5, 1, no_keys()))
+    assert_eq(t.state.asks.last(), Some(ListFiles(some[2])))
+    let asked = t.state.asks.len()
+    t.tell(Touched("b", [changed("x.go", Modified)]))
+    // its files are listed, and nothing is compared until one is pressed
+    assert_eq(t.state.asks.len(), asked)
+    assert("{board(t.state)}".contains("x.go"))
+    hears(mut t, ui.Down(300.0, 24.0 * 5.5, 1, no_keys()))
+    assert_eq(t.state.asks.last(), Some(Load(PartOf("b", "x.go"), [changed("x.go", Modified)])))
+    t.tell(Reveal(Tree))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    assert_eq(t.state.picked, "r")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(ListFiles(some[3])))
 }

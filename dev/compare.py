@@ -106,6 +106,17 @@ else:
                 else:
                     more += int(c[0]) - int(g[0])
         same(w[:10] + " files", seen, set(theirs))
+    refs = {}
+    for l in git("show-ref", "-d").splitlines():
+        at, name = l.split(" ", 1)
+        kind = name.split("/")[1]
+        if kind in ("heads", "remotes", "tags") and not (kind == "remotes" and name.endswith("/HEAD")):
+            refs[name.split("/", 2)[2].removesuffix("^{}")] = at  # a tag's own commit comes after it
+    all_ = probe("refs")
+    same("branches and tags", {l[4:] for l in all_ if l.startswith("ref ")}, {f"{at} {name}" for name, at in refs.items()})
+    tree = {l[7:].strip() for l in all_ if l.startswith("commit ")}
+    same("the tree", tree, set(git("rev-list", "--parents", "--branches", "--tags", "--remotes").splitlines()))
+    print(f"{len(refs)} branches and tags, {len(tree)} commits in the tree")
     print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal")
 print("FAILED" if bad else "ok")
 sys.exit(bool(bad))

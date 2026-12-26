@@ -18,7 +18,9 @@ printf 'secret\n' > docs/.gitignore
 git add -A && git commit -qm "first"
 git update-index --index-version 4
 for i in 2 3 4; do seq $i 300 > src/numbers.txt; git commit -qam "edit $i"; done
+git tag -a packed -m 'a tag of its own' HEAD~1
 git gc -q
+git tag -a loose -m 'and one in a file' && git tag plain HEAD~2 && git branch a/deep/one HEAD~3
 git checkout -qb side && echo side > open.txt && git commit -qam "side"
 git checkout -q main && echo main > open.txt && git commit -qam "main"
 git merge -q side > /dev/null 2>&1 || true

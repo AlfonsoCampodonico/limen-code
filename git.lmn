@@ -352,6 +352,71 @@ pub fn head(self: Repo) -> Result[Head, Str] {
     Ok(Head { branch: short, commit: self.resolve(name) })
 }
 
+// A name for a commit.
+pub struct Ref {
+    // without what says its kind: "main", "origin/main", "v1.0"
+    pub name: Str,
+    pub kind: Named,
+    pub commit: Str,
+}
+
+pub enum Named {
+    Local,
+    Remote,
+    Label,
+}
+
+// Every branch and tag, by name.
+pub fn refs(mut self: Repo) -> List[Ref] {
+    let mut all: Map[Str, Str] = map()
+    let mut last = ""
+    for line in (self.git.read("packed-refs") ?? "").lines() {
+        if line.starts_with("^") {
+            // the commit that the tag before it is of
+            if last != "" { all[last] = line.slice(1, line.len()).trim() }
+        } else if !line.starts_with("#") && line.len() > self.wide * 2 {
+            last = line.slice(self.wide * 2 + 1, line.len()).trim()
+            all[last] = line.slice(0, self.wide * 2)
+        }
+    }
+    // one in a file of its own is newer
+    for under in ["refs/heads", "refs/remotes", "refs/tags"] { self.loose(under, mut all) }
+    let mut out: List[Ref] = []
+    for (name, id) in all.entries() {
+        let (kind, start) = if name.starts_with("refs/heads/") {
+            (Local, 11)
+        } else if name.starts_with("refs/remotes/") && !name.ends_with("/HEAD") {
+            (Remote, 13)
+        } else if name.starts_with("refs/tags/") {
+            (Label, 10)
+        } else {
+            continue
+        }
+        out.push(Ref { name: name.slice(start, name.len()), kind: kind, commit: id })
+    }
+    out.sort_by(|r| r.name)
+}
+
+fn loose(mut self: Repo, under: Str, mut all: Map[Str, Str]) {
+    for name in self.git.list(under) ?? [] {
+        let path = "{under}/{name}"
+        if self.git.is_dir(path) {
+            self.loose(path, mut all)
+        } else if let Ok(text) = self.git.read(path) && !text.starts_with("ref: ") {
+            let id = text.trim()
+            all[path] = if path.starts_with("refs/tags/") { self.peeled(id) } else { id }
+        }
+    }
+}
+
+// The commit a tag is of.
+fn peeled(mut self: Repo, id: Str) -> Str {
+    let Ok(o) = self.read(id) else { return id }
+    if o.kind != Kind.Tag { return id }
+    let first = o.data.to_str().split("\n")[0]
+    if first.starts_with("object ") { self.peeled(first.slice(7, first.len())) } else { id }
+}
+
 fn resolve(self: Repo, name: Str) -> Str {
     if let Ok(text) = self.git.read(name) {
         return text.trim()
@@ -372,6 +437,8 @@ pub struct Commit {
     // when it was made, in seconds since 1970, and the author's zone, in minutes
     pub time: Int,
     pub zone: Int,
+    // when it got its place among the others, which a rebase changes
+    pub made: Int,
     pub title: Str,
     pub message: Str,
 }
@@ -383,7 +450,7 @@ pub fn commit(mut self: Repo, id: Str) -> Result[Commit, Str] {
     }
     let text = o.data.to_str()
     let end = text.index_of("\n\n") ?? text.len()
-    let mut c = Commit { id: id, tree: "", parents: [], author: "", time: 0, zone: 0, title: "", message: text.slice(end + 2, text.len()).trim() }
+    let mut c = Commit { id: id, tree: "", parents: [], author: "", time: 0, zone: 0, made: 0, title: "", message: text.slice(end + 2, text.len()).trim() }
     for line in text.slice(0, end).split("\n") {
         if line.starts_with("tree ") {
             c.tree = line.slice(5, line.len())
@@ -397,6 +464,9 @@ pub fn commit(mut self: Repo, id: Str) -> Result[Commit, Str] {
             c.time = (when.get(0) ?? "").parse_int() ?? 0
             let zone = (when.get(1) ?? "").parse_int() ?? 0
             c.zone = zone / 100 * 60 + zone % 100
+        } else if line.starts_with("committer ") {
+            let when = line.slice((line.last_index_of("> ") ?? line.len()) + 2, line.len()).split(" ")
+            c.made = (when.get(0) ?? "").parse_int() ?? 0
         }
     }
     c.title = c.message.split("\n")[0]
@@ -416,13 +486,25 @@ pub fn walk(mut self: Repo, from: Str) -> Result[Walk, Str] {
     Ok(Walk { next: [self.commit(from)?], seen: map([(from, true)]) })
 }
 
+// The same from several.
+pub fn walk_all(mut self: Repo, from: List[Str]) -> Walk {
+    let mut w = Walk { next: [], seen: map() }
+    for id in from {
+        if id == "" || w.seen.contains(id) { continue }
+        w.seen[id] = true
+        // a name can lead to what is no commit
+        if let Ok(c) = self.commit(id) { w.next.push(c) }
+    }
+    w
+}
+
 // Up to `n` more of them.
 pub fn more(mut self: Repo, mut w: Walk, n: Int) -> List[Commit] {
     let mut out: List[Commit] = []
     while out.len() < n && w.next.len() > 0 {
         let mut at = 0
         for i in 1..<w.next.len() {
-            if w.next[i].time > w.next[at].time { at = i }
+            if w.next[i].made > w.next[at].made { at = i }
         }
         let c = w.next[at]
         let last = w.next.pop() ?? c

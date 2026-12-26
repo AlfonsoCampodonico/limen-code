@@ -10,7 +10,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 # All it may ever do: a window, the folder picked in the system's dialog, and
-# the clipboard to copy to. The Finder starts an app without arguments, so
+# the clipboard. The Finder starts an app without arguments, so
 # these are built into the program, or before limen could do that given to it
 # by a small script.
 grants="--grant ui=window --grant ui=files --grant ui=clipboard"

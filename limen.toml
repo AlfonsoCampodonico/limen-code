@@ -1,9 +1,9 @@
 [package]
 name = "limen-code"
-version = "0.1.0"
-description = "A fast, simple desktop app for reading diffs"
+version = "0.2.0"
+description = "A fast, simple desktop editor for git repositories and their diffs"
 
 # What `limen run` gives the program: a window, the folder the user picks in
-# the system's dialog, and the clipboard to copy to. No network, no programs.
+# the system's dialog, and the clipboard. No network, no programs.
 [grants]
 ui = ["window", "files", "clipboard"]

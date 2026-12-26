@@ -63,12 +63,14 @@ def drawn(b, inks):
         elif k == ")":
             out.append("</svg>")
         elif k in ("f", "s"):
-            if k == "s":
-                word()
+            wide = word() if k == "s" else ""
             c, m, n = (word() for _ in range(3))
             at = [f"{word()},{word()}" for _ in range(int(n))]
             if k == "f":
                 out.append(f"<polygon points='{' '.join(at)}' {colour(c, m, inks)}/>")
+            else:
+                ink = colour(c, m, inks).replace("fill", "stroke")
+                out.append(f"<polyline points='{' '.join(at)}' fill='none' stroke-width='{wide}' {ink}/>")
         elif k == "d":
             x, y, r, c, m = (word() for _ in range(5))
             out.append(f"<circle cx='{x}' cy='{y}' r='{r}' {colour(c, m, inks)}/>")

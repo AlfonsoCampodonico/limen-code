@@ -46,7 +46,13 @@ fn main(root: Root) -> Result[(), Str] {
                 }
             }
         },
-        _ => { return Err("status or log") },
+        "refs" => {
+            let refs = r.refs()
+            for n in refs { out.print("ref {n.commit} {n.name}") }
+            let mut w = r.walk_all(refs.map(|n| n.commit))
+            for c in r.more(mut w, 1000000) { out.print("commit {c.id} {c.parents.join(" ")}") }
+        },
+        _ => { return Err("status, log or refs") },
     }
     Ok(())
 }

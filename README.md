@@ -1,29 +1,38 @@
 # Limen Code
 
-A desktop app for reading diffs, written in [Limen](https://github.com/AlfonsoCampodonico/limen-lang).
-It opens a git repository and shows what changed: what is staged, what is
-not, and every commit. macOS on Apple silicon comes first.
+A desktop editor for git repositories, written in
+[Limen](https://github.com/AlfonsoCampodonico/limen-lang): fast, simple, and
+made for looking at what changed. It has VSCode's layout and keys. macOS on
+Apple silicon comes first.
 
 ![A commit side by side, with the words that changed marked](docs/side-by-side.png)
 
 ![The same commit in one column, in the dark](docs/one-column-dark.png)
 
-- Side by side or in one column, with the words that changed marked in their
-  lines and code coloured for about 40 kinds of file.
-- All of a commit's files in one scroll, with unchanged lines folded away. A
-  press on a fold opens it, and one on a file's name shuts the file.
-- History, the repository's files, and a search over each.
+- **Diffs** side by side or in one column, with the words that changed marked
+  in their lines and code coloured for about 40 kinds of file. All of a
+  commit's files are in one scroll, with unchanged lines folded away.
+- **Write in a file, also inside its diff**, and see the diff change as you
+  type. The old side is only to read. A file that was changed elsewhere
+  meanwhile is not written over without asking.
+- **Git graph**: every branch, tag and merge as a tree. A press on a commit
+  unfolds its message and files.
+- **Explorer** with every file of the folder in git's colours. A file shows
+  marks beside the lines that changed, and a press on one opens the diff.
+- **Go to a file**, **command palette**, **find** in a file and **search** in
+  all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It only reads. There is no editing, staging or committing.
+It does not stage or commit, and has no terminal and no extensions.
 
 ## What it may do
 
 A Limen program can do only what it is granted, and macOS's sandbox holds it
 to that. This one is granted a window, the folder you pick in the system's
-dialog, and the clipboard to copy to. It has no network and starts no other
-program, `git` included: [git.lmn](git.lmn) reads `.git` itself, and
-[diff.lmn](diff.lmn) compares the files.
+dialog, and the clipboard. It writes there only the files you save or make. It
+has no network and starts no other program, `git` included: [git.lmn](git.lmn)
+reads `.git` itself and never writes to it, and [diff.lmn](diff.lmn) compares
+the files.
 
 ## Build it
 
@@ -40,23 +49,37 @@ The app is signed for the Mac that built it, not notarised.
 To start it on a repository from a terminal:
 
 ```sh
-limen run limen_code.lmn --grant fs=PATH/TO/REPO:ro
+limen run limen_code.lmn --grant fs=PATH/TO/REPO
 ```
+
+With `:ro` after the path it can write nothing.
 
 ## Keys
 
 | Keys | |
 |---|---|
-| `n`, `p`, or ⌘↓, ⌘↑ | next and previous change |
-| `]`, `[`, or ⌥⌘↓, ⌥⌘↑ | next and previous file |
-| `j`, `k`, arrows, space, Home, End | scroll |
-| ⌘1, ⌘2, ⌘3 | changes, history, files |
-| ⌘P | go to a file |
+| ⌘P, then a name or `name:line` | go to a file |
+| ⇧⌘P | every command, with its keys |
+| ⌘F, ⌘G, ⇧⌘G | find, next and previous |
+| ⇧⌘F | search in all files |
+| ⇧⌘E, ⌥⌘G, ⌥⇧⌘G | explorer, source control, git graph |
+| ⌘B | the sidebar |
+| F7, ⇧F7 | next and previous change |
+| ⌥⌘↓, ⌥⌘↑ | next and previous file |
+| ⌥⌘→, ⌥⌘← | next and previous tab |
+| ⌘W, ⇧⌘T | close a tab, and open it again |
+| ⌘K | keep a tab: the next file opens beside it |
 | ⌘D | side by side or one column |
 | ⌘E | whole files or only what is near a change |
-| ⌘K | keep a tab: the next file opens beside it |
-| ⌘C | copy what is selected, from one side only |
-| ⌘+, ⌘− | text size |
+| ⌘S, ⌥⌘S | save, and save all |
+| ⌘Z, ⇧⌘Z | undo and redo |
+| ⌘/, ⇧⌘K | comment lines, and delete them |
+| ⌥↑, ⌥↓, with ⇧ too | move lines, and copy them |
+| ⌘N | a new file |
+| ⌘+, ⌘−, ⌘0 | text size |
+
+In what is only to read, a commit for one, `n` and `p` go to the next and the
+previous change, `]` and `[` to files, and space scrolls.
 
 ## What it does not read yet
 
@@ -72,8 +95,11 @@ limen run limen_code.lmn --grant fs=PATH/TO/REPO:ro
 |---|---|
 | `limen_code.lmn` | starts the window and the worker |
 | `app.lmn` | what the window shows and what each press does; no I/O |
-| `work.lmn` | reads the disk, beside the window |
+| `work.lmn` | reads and writes the disk, beside the window |
 | `git.lmn`, `ignore.lmn` | repositories |
+| `edit.lmn` | what typing does to a text, and undo |
+| `find.lmn` | texts in files, and names by a few letters |
+| `graph.lmn` | the tree of commits |
 | `diff.lmn` | lines and words compared |
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
@@ -84,6 +110,8 @@ limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against 
 ```
 
 [docs/PLAN.md](docs/PLAN.md) has the design and what comes next.
+
+`shot.lmn` works the app without a window and prints a picture of it.
 
 ## Licence
 

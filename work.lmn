@@ -8,7 +8,7 @@ use git
 use ui
 
 // What is open: a folder, and the repository in it if there is one.
-struct Desk {
+pub struct Desk {
     // only read, but for the files that are saved
     fs: Fs,
     full: Fs,
@@ -16,6 +16,10 @@ struct Desk {
     // what the window was last told
     told: Option[git.Status],
     files: List[Str],
+    // the branches as the tree of commits was last made of them, and how many
+    // commits of it were asked for
+    refs: List[git.Ref],
+    tree: Int,
 }
 
 // Answers the window until `asks` is closed. `here` is a folder to begin
@@ -111,18 +115,17 @@ fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
     }.flat_map(|x| x)
 }
 
-fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
-    let full = fs
-    let fs = full.read_only()
+pub fn open(fs: Fs, name: Str, inbox: Chan[app.Msg]) -> Option[Desk] {
+    let read = fs.read_only()
     let mut trouble = ""
-    let repo = match git.open(fs) {
+    let repo = match git.open(read) {
         Ok(r) => r,
         Err(e) => {
             trouble = e
             None
         },
     }
-    let mut d = Desk { fs: fs, full: full, repo: repo, told: None, files: [] }
+    let mut d = Desk { fs: read, full: fs, repo: repo, told: None, files: [], refs: [], tree: 0 }
     inbox.send(app.Msg.Opened(name, repo.is_some()))
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
@@ -153,7 +156,7 @@ fn create(d: Desk, path: Str) -> Result[(), Str] {
     d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
 }
 
-fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
+pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
     match ask {
         Save(path, text, base, version) => {
             save(d, path, text, base, version, inbox)?
@@ -190,8 +193,30 @@ fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
     let mut r = r
     d.repo = None
     let done = from(mut r, mut d.told, ask, inbox)
+    if let Graph(n) = ask {
+        d.tree = n
+        d.refs = r.refs()
+        tree(mut r, d, inbox)
+    } else if ask == app.Ask.Look && d.tree > 0 {
+        // a fetch, or a commit made elsewhere
+        let refs = r.refs()
+        if refs != d.refs {
+            d.refs = refs
+            tree(mut r, d, inbox)
+        }
+    }
     d.repo = Some(r)
     done
+}
+
+fn tree(mut r: git.Repo, d: Desk, inbox: Chan[app.Msg]) {
+    let here = match r.head() {
+        Ok(h) => h.commit,
+        Err(_) => "",
+    }
+    let mut w = r.walk_all([here] + d.refs.map(|n| n.commit))
+    let some = r.more(mut w, d.tree)
+    inbox.send(app.Msg.Graphed(some, d.refs, w.is_done()))
 }
 
 fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
