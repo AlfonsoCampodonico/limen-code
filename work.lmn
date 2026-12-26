@@ -214,9 +214,8 @@ fn tree(mut r: git.Repo, d: Desk, inbox: Chan[app.Msg]) {
         Ok(h) => h.commit,
         Err(_) => "",
     }
-    let mut w = r.walk_all([here] + d.refs.map(|n| n.commit))
-    let some = r.more(mut w, d.tree)
-    inbox.send(app.Msg.Graphed(some, d.refs, w.is_done()))
+    let (some, ended) = r.tree_from([here] + d.refs.map(|n| n.commit), d.tree)
+    inbox.send(app.Msg.Graphed(some, d.refs, ended))
 }
 
 fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {

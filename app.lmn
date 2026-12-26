@@ -56,6 +56,7 @@ pub struct App {
     refs: Map[Str, List[git.Ref]],
     tree_ended: Bool,
     tree_asked: Int,
+    tree_waits: Bool,
     // which commit in it is chosen, and whether what it holds is unfolded
     picked: Str,
     spread: Bool,
@@ -299,6 +300,7 @@ pub fn first() -> App {
         refs: map(),
         tree_ended: false,
         tree_asked: 0,
+        tree_waits: false,
         picked: "",
         spread: false,
         over: None,
@@ -577,7 +579,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
             Explorer => "Filter files",
             Search => "Search",
-            Source => "Filter changes and commits",
+            Source => "Filter changes",
         }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), page))))
     }
     let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(t.of) } else { "● {title(t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
@@ -681,7 +683,7 @@ fn status(a: App) -> Str {
     if a.trouble != "" { return a.trouble }
     if in_tree(a) {
         let branches = a.refs.values().sum_by(|x| x.count(|n| n.kind == git.Named.Local))
-        return "{many(a.tree.len(), "commit")}{if a.tree_ended { "" } else { " and more" }}, {if branches == 1 { "1 branch" } else { "{branches} branches" }}"
+        return "{many(a.tree.count(|x| x.commit.id != ""), "commit")}{if a.tree_ended { "" } else { " and more" }}, {if branches == 1 { "1 branch" } else { "{branches} branches" }}"
     }
     let Some(t) = a.tabs.get(a.at) else {
         return if a.is_repo { "{many(a.staged.len() + a.changed.len(), "change")}" } else { "" }
@@ -1673,8 +1675,9 @@ fn prepare(mut a: App) {
         let all = tree_lines(a).to_float() * tree_tall() - a.area.1 + tree_tall()
         a.tabs[a.at].top = within(a.tabs[a.at].top, greater(all, 0.0))
         // more of it before the end is in sight
-        if !a.tree_ended && a.tabs[a.at].loaded && a.tree_asked <= a.tree.len() && a.tabs[a.at].top > all - 3000.0 {
+        if !a.tree_ended && a.tabs[a.at].loaded && !a.tree_waits && a.tabs[a.at].top > all - 3000.0 {
             a.tree_asked = a.tree_asked + tree_page()
+            a.tree_waits = true
             a.asks.push(Graph(a.tree_asked))
         }
         return
@@ -2479,7 +2482,7 @@ fn act_on(mut a: App, m: Msg) {
             a.tree = graph.rows(all)
             a.refs = refs.group_by(|n| n.commit)
             a.tree_ended = ended
-            a.tree_asked = a.tree_asked.max(commits.len())
+            a.tree_waits = false
             if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Tree) { a.tabs[p.0].loaded = true }
         },
         Touched(id, files) => {
@@ -2886,7 +2889,7 @@ test "the tree of commits" {
     t.tell(Graphed(some, [git.Ref { name: "main", kind: git.Named.Local, commit: "m" }], true))
     // what is not committed is the first row
     assert_eq(t.state.tree.len(), 5)
-    assert_eq(status(t.state), "5 commits, 1 branch")
+    assert_eq(status(t.state), "4 commits, 1 branch")
     hears(mut t, ui.Down(300.0, 24.0 * 3.5, 1, no_keys()))
     assert_eq(t.state.asks.last(), Some(ListFiles(some[2])))
     let asked = t.state.asks.len()

@@ -521,6 +521,44 @@ pub fn more(mut self: Repo, mut w: Walk, n: Int) -> List[Commit] {
     out
 }
 
+// The first `n` commits of a tree, each after all of its children, and whether
+// that is all of them. By time alone a parent can come first, where commits
+// have the same time or a clock was wrong, so the walk goes some way further.
+pub fn tree_from(mut self: Repo, from: List[Str], n: Int) -> (List[Commit], Bool) {
+    let mut w = self.walk_all(from)
+    let some = self.more(mut w, n + 1000)
+    let out = after_children(some, w.next, n)
+    (out, w.is_done() && out.len() == some.len())
+}
+
+fn after_children(some: List[Commit], later: List[Commit], n: Int) -> List[Commit] {
+    // how many children of each are still to come
+    let mut left: Map[Str, Int] = map()
+    for c in some + later {
+        for p in c.parents { left[p] = left.get(p) ?? 0 + 1 }
+    }
+    let at: Map[Str, Int] = map(some.with_index().map(|p| (p.1.id, p.0)))
+    let mut ready = (0..<some.len()).filter(|i| left.get(some[i].id) ?? 0 == 0)
+    let mut out: List[Commit] = []
+    while out.len() < n && ready.len() > 0 {
+        let mut best = 0
+        for k in 1..<ready.len() {
+            let (a, b) = (some[ready[k]].made, some[ready[best]].made)
+            if a > b || a == b && ready[k] < ready[best] { best = k }
+        }
+        let c = some[ready[best]]
+        let last = ready.pop() ?? 0
+        if best < ready.len() { ready[best] = last }
+        out.push(c)
+        for p in c.parents {
+            let more = left.get(p) ?? 1 - 1
+            left[p] = more
+            if more == 0 && let Some(i) = at.get(p) { ready.push(i) }
+        }
+    }
+    out
+}
+
 pub fn is_done(self: Walk) -> Bool {
     self.next.is_empty()
 }
@@ -1049,6 +1087,15 @@ test "a delta copies and adds" {
 
 test "a file's name" {
     assert_eq(name_of("hello\n".to_bytes(), 20), "ce013625030ba8dba906f756967f9e9ca394464a")
+}
+
+test "children come before their parents, whatever their times" {
+    let c = |id: Str, parents: List[Str], made: Int| Commit { id: id, tree: "", parents: parents, author: "", time: 0, zone: 0, made: made, title: "", message: "" }
+    let all = [c("a", ["r"], 5), c("r", [], 5), c("m", ["b", "a"], 5), c("b", ["r"], 1)]
+    assert_eq(after_children(all, [], 9).map(|x| x.id), ["m", "a", "b", "r"])
+    assert_eq(after_children(all, [], 2).map(|x| x.id), ["m", "a"])
+    // a child that the walk has not got to holds its parent back
+    assert_eq(after_children(all, [c("z", ["a"], 0)], 9).map(|x| x.id), ["m", "b"])
 }
 
 // For the tests of what uses these.

@@ -49,8 +49,7 @@ fn main(root: Root) -> Result[(), Str] {
         "refs" => {
             let refs = r.refs()
             for n in refs { out.print("ref {n.commit} {n.name}") }
-            let mut w = r.walk_all(refs.map(|n| n.commit))
-            for c in r.more(mut w, 1000000) { out.print("commit {c.id} {c.parents.join(" ")}") }
+            for c in r.tree_from(refs.map(|n| n.commit), 1000000).0 { out.print("commit {c.id} {c.parents.join(" ")}") }
         },
         _ => { return Err("status, log or refs") },
     }

@@ -116,6 +116,12 @@ else:
     same("branches and tags", {l[4:] for l in all_ if l.startswith("ref ")}, {f"{at} {name}" for name, at in refs.items()})
     tree = {l[7:].strip() for l in all_ if l.startswith("commit ")}
     same("the tree", tree, set(git("rev-list", "--parents", "--branches", "--tags", "--remotes").splitlines()))
+    seen = set()
+    for l in all_:
+        if l.startswith("commit "):
+            id_, *parents = l[7:].split()
+            seen.add(id_)
+            same("a parent before its child " + id_, {p for p in parents if p in seen}, set())
     print(f"{len(refs)} branches and tags, {len(tree)} commits in the tree")
     print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal")
 print("FAILED" if bad else "ok")
