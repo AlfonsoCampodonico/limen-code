@@ -27,34 +27,56 @@ pub struct Whose {
 
 struct Reader {
     r: git.Repo,
+    // what comes before the files
+    before: List[Str],
 }
 
 fn commit(mut self: Reader, id: Bytes) -> Result[Bytes, Str] { self.read(id) }
 
 fn read(mut self: Reader, id: Bytes) -> Result[Bytes, Str] { Ok((self.r.read(hash.hex(id))?).data) }
 
-fn moved(mut self: Reader, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str] { self.r.was_called(hash.hex(old), hash.hex(new), path) }
+fn moved(mut self: Reader, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str] {
+    if !new.is_empty() { return self.r.was_called(hash.hex(old), hash.hex(new), path) }
+    // the file on the disk, while something is being merged
+    for id in self.before {
+        if (self.r.commit(id)?).tree == hash.hex(old) { return self.r.came_from(id, path) }
+    }
+    Ok(None)
+}
 
 // What is being worked out.
 pub struct Work {
     pub path: Str,
+    before: List[Str],
     b: blame.Blame,
     commits: Map[Str, git.Commit],
 }
 
 // Begins with a file's text, or with the file in a commit if none is given.
-pub fn start(mut r: git.Repo, commit: Str, path: Str, text: Option[Bytes]) -> Result[Work, Str] {
+// `was` is what the file is called in that commit, if it has moved since.
+pub fn start(mut r: git.Repo, commit: Str, path: Str, was: Str, text: Option[Bytes]) -> Result[Work, Str] {
     let id = r.id_of(commit)?
-    let mut from = Reader { r: r }
+    let others = if text.is_some() { r.merging() } else { [] }
+    let before = [hash.hex(id)] + others.map(|o| hash.hex(o))
+    let mut from = Reader { r: r, before: before }
     let ends = r.ends_at()
-    let b = blame.start(id.len(), id, path, text, mut from, ends, r.merging())?
+    // each of the commits that are merged may have another name for it
+    let name = if others.is_empty() { was } else { path }
+    if !others.is_empty() && was == path && !r.in_conflict(path) {
+        let mut there = false
+        for o in [id] + others {
+            if blame.start(id.len(), o, path, None, mut from, ends).is_ok() { there = true }
+        }
+        if !there { return Err("there is no file {path} in that commit") }
+    }
+    let b = blame.start(id.len(), id, name, text, mut from, ends, others)?
     r = from.r
-    Ok(Work { path: path, b: b, commits: map() })
+    Ok(Work { path: path, before: before, b: b, commits: map() })
 }
 
 // Looks at some commits more, and says whether that was all.
 pub fn go_on(mut self: Work, mut r: git.Repo, most: Int) -> Result[Bool, Str] {
-    let mut from = Reader { r: r }
+    let mut from = Reader { r: r, before: self.before }
     let done = self.b.go_on(most, mut from)
     r = from.r
     done

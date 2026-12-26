@@ -852,6 +852,17 @@ pub fn was_called(mut self: Repo, old: Str, new: Str, path: Str) -> Result[Optio
     Ok(found.find(|c| c.how == Renamed && c.path == path).map(|c| c.was))
 }
 
+// What a file on the disk was called in a commit that has it no more, going by
+// what is staged.
+pub fn came_from(mut self: Repo, commit: Str, path: Str) -> Result[Option[Str], Str] {
+    let head = { self.head()? with commit: commit }
+    let went = (self.since(head, self.index()?)?).filter(|c| c.how == Deleted && c.path != path)
+    let found = self.moved(went + [{ change(Added, path, ("", 0), ("", 33188)) with on_disk: true }])
+    Ok(found.find(|c| c.how == Renamed && c.path == path).map(|c| c.was))
+}
+
+pub fn in_conflict(self: Repo, path: Str) -> Bool { self.index().map(|x| x.files.any(|f| f.path == path && f.stage > 0)) ?? false }
+
 // The commits that are being merged into the one that is checked out.
 pub fn merging(self: Repo) -> List[Bytes] {
     let mut out: List[Bytes] = []
@@ -1307,6 +1318,12 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
 }
 
 fn staged(mut self: Repo, head: Head, index: Index) -> Result[List[Change], Str] {
+    let all = self.since(head, index)?
+    Ok(self.moved(all))
+}
+
+// The same, with a file that moved as one that went and one that came.
+fn since(mut self: Repo, head: Head, index: Index) -> Result[List[Change], Str] {
     let root = if head.commit == "" { "" } else { (self.commit(head.commit)?).tree }
     if root != "" && index.trees.get("") == Some(root) {
         return Ok([])
@@ -1330,7 +1347,7 @@ fn staged(mut self: Repo, head: Head, index: Index) -> Result[List[Change], Str]
     for (path, e) in last.entries() {
         out.push(change(Deleted, path, (e.id, e.mode), ("", 0)))
     }
-    Ok(self.moved(out))
+    Ok(out)
 }
 
 fn gather(mut self: Repo, id: Str, under: Str, trees: Map[Str, Str], mut files: Map[Str, Entry], mut same: Map[Str, Bool]) -> Result[(), Str] {

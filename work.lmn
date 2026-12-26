@@ -675,9 +675,9 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         WhoWrote(path, commit, was, text) => {
             let Some(r) = d.repo else { return Ok(()) }
             let mut r = r
-            let w = whose.start(mut r, commit, was, Some(text.to_bytes()))
+            let w = whose.start(mut r, commit, path, was, Some(text.to_bytes()))
             d.repo = Some(r)
-            d.whose = w.ok().map(|w| ({ w with path: path }, 0))
+            d.whose = w.ok().map(|w| (w, 0))
             // a file that the commit has not has no lines of anybody
             if w.is_err() { inbox.send(app.Msg.Written(path, whose.Whose { parts: [], commits: map(), done: true, alone: true })) }
             return Ok(())

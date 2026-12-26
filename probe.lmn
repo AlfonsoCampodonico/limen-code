@@ -88,7 +88,7 @@ fn main(root: Root) -> Result[(), Str] {
             let text = if args.len() > 2 { None } else { Some((work.read(args[1]).map_error(|e| e.message())?).to_bytes()) }
             // one that has moved since is called otherwise there, as the app asks for it
             let was = if text.is_none() { args[1] } else { (r.status()?).staged.find(|c| c.path == args[1] && c.how == git.How.Renamed).map(|c| c.was) ?? args[1] }
-            let begun = whose.start(mut r, at, was, text)
+            let begun = whose.start(mut r, at, args[1], was, text)
             // all of a file that is in no commit yet is new, and the app says nothing of it
             if let Err(e) = begun && let Some(b) = text && e.starts_with("there is no file") {
                 for i in 0..<diff.text(b.to_str()).lines.len() { out.print("0 {i + 1}") }

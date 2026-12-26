@@ -77,7 +77,8 @@ pub interface Source {
     // What is in a tree or a file.
     fn read(mut self, id: Bytes) -> Result[Bytes, Str]
     // What a file was called in a parent that has none of its name: from the
-    // parent's tree, the tree of the commit and its path there.
+    // parent's tree, the tree of the commit and its path there. That tree is
+    // empty for the file on the disk, which is only asked during a merge.
     fn moved(mut self, old: Bytes, new: Bytes, path: Str) -> Result[Option[Str], Str]
 }
 
@@ -96,7 +97,9 @@ pub fn start[S: Source](wide: Int, commit: Bytes, path: Str, disk: Option[Bytes]
             at = way_to(o.tree, path, [], wide, mut from)?
         }
     }
-    let Some(way) = at else { return Err("there is no file {path} in that commit") }
+    // one that has another name in all of them was moved by the merge
+    if at.is_none() && others.is_empty() { return Err("there is no file {path} in that commit") }
+    let way = at ?? []
     let mut text = b.disk
     if disk.is_some() {
         c = Commit { id: none, tree: none, parents: [commit] + others, time: 1 << 60, text: none }
@@ -221,7 +224,7 @@ fn look[S: Source](mut self: Blame, s: Suspect, mut from: S) -> Result[(), Str] 
         if !has(parents.take(k), w) { parents[k] = Some((c, s.path, w)) }
     }
     for (k, p) in s.commit.parents.with_index() {
-        if found[k] || s.commit.id.is_empty() { continue }
+        if found[k] || s.commit.id.is_empty() && s.commit.parents.len() < 2 { continue }
         let c = self.commit(p, mut from)?
         let Some(old) = from.moved(c.tree, s.commit.tree, s.path)? else { continue }
         let Some(w) = way_to(c.tree, old, [], self.wide, mut from)? else { continue }
