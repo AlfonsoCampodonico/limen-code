@@ -38,7 +38,10 @@ runner="$app/Contents/Resources/runner"
 mkdir -p "$runner"
 "$limen" build runner.lmn -o "$runner/limen-code-runner"
 codesign --force --sign - "$runner/limen-code-runner"
-cp dev/app/start dev/app/run dev/app/in dev/app/notify "$runner/"
+# and what a terminal's shell starts as
+"$limen" build seat.lmn -o "$runner/limen-code-seat"
+codesign --force --sign - "$runner/limen-code-seat"
+cp dev/app/start dev/app/run dev/app/in dev/app/notify dev/app/seat "$runner/"
 cp dev/app/limen-code "$app/Contents/MacOS/"
 chmod +x "$runner"/* "$app/Contents/MacOS/limen-code"
 

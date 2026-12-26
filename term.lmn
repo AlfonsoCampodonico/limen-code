@@ -1,0 +1,1015 @@
+// A terminal's screen: what the bytes that programs write make of it, and the
+// lines that have gone up out of it. It is what xterm does, as far as programs
+// of today use it. No I/O: what a program asks it is answered in `replies`.
+
+// A line of cells. Each has a letter by its code point, with an accent over it
+// 21 bits further up, or 0 for none, or -1 for the right half of a wide one;
+// and how it looks (below).
+pub struct Line {
+    pub cells: List[Int],
+    pub looks: List[Int],
+    // whether the text goes on in the next one
+    pub on: Bool,
+    // another one whenever something in it is
+    pub mark: Int,
+}
+
+// How a cell looks, in one number: the ink's 25 bits, the ground's, and what
+// else there is. An ink is 0 for the usual one, 1 to 256 for one of the 256
+// known by number, or the 25th bit and red, green and blue.
+pub fn ink(look: Int) -> Int { look & 0x1ffffff }
+
+pub fn ground(look: Int) -> Int { (look >> 25) & 0x1ffffff }
+
+pub fn is(look: Int, what: Int) -> Bool { look & what != 0 }
+
+pub fn bold() -> Int { 1 << 50 }
+
+pub fn dim() -> Int { 1 << 51 }
+
+pub fn italic() -> Int { 1 << 52 }
+
+pub fn under() -> Int { 1 << 53 }
+
+pub fn turned() -> Int { 1 << 54 }
+
+pub fn hidden() -> Int { 1 << 55 }
+
+pub fn struck() -> Int { 1 << 56 }
+
+fn grounds() -> Int { 0x1ffffff << 25 }
+
+// Where writing goes on, and how.
+struct Pen {
+    x: Int,
+    y: Int,
+    look: Int,
+    // the line is full, and the next letter goes to the next one
+    full: Bool,
+    // letters are parts of lines and corners, in either of two sets, and which
+    // set it is
+    drawn: (Bool, Bool),
+    second: Bool,
+    // rows are counted from the top of the part that scrolls
+    within: Bool,
+}
+
+// What the bytes so far are the start of.
+enum Part {
+    Text,
+    // after an escape, and what came between
+    Escape(Int),
+    Control,
+    // to the end of a text for the terminal, and whether an escape came
+    Said,
+    Ending,
+}
+
+pub struct Term {
+    pub columns: Int,
+    pub rows: Int,
+    pub screen: List[Line],
+    // the lines above, and how many of them were let go
+    pub past: List[Line],
+    pub gone: Int,
+    pen: Pen,
+    kept: Pen,
+    // the screen and the pen of the shell while a program has one of its own
+    other: Option[(List[Line], Pen)],
+    // the part that scrolls, first and last row
+    top: Int,
+    last: Int,
+    // where the tab key stops, but for every eighth
+    stops: Option[List[Int]],
+    wraps: Bool,
+    inserts: Bool,
+    pub shows_pen: Bool,
+    // 0 to 2 a block, to 4 a line under it, to 6 a line before it
+    pub shape: Int,
+    // how programs want to hear of keys and of the pointer: 0, or 9, 1000,
+    // 1002 or 1003, and whether as text
+    pub arrows: Bool,
+    pub brackets: Bool,
+    pub pointer: Int,
+    pub as_text: Bool,
+    pub focus: Bool,
+    pub title: Str,
+    part: Part,
+    args: Bytes,
+    // a letter of several bytes: what is known of it, and how many are to come
+    letter: Int,
+    more: Int,
+    before: Int,
+    marks: Int,
+    // what the program is to be told
+    pub replies: Str,
+    pub rings: Int,
+}
+
+fn fresh_pen() -> Pen { Pen { x: 0, y: 0, look: 0, full: false, drawn: (false, false), second: false, within: false } }
+
+fn many(x: Int, n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for _ in 0..<n { out.push(x) }
+    out
+}
+
+fn blank(n: Int, look: Int, mark: Int) -> Line { Line { cells: many(0, n), looks: many(look & grounds(), n), on: false, mark: mark } }
+
+pub fn new(columns: Int, rows: Int) -> Term {
+    let (w, h) = (columns.max(2), rows.max(1))
+    let mut screen: List[Line] = []
+    for i in 0..<h { screen.push(blank(w, 0, i + 1)) }
+    Term {
+        columns: w,
+        rows: h,
+        screen: screen,
+        past: [],
+        gone: 0,
+        pen: fresh_pen(),
+        kept: fresh_pen(),
+        other: None,
+        top: 0,
+        last: h - 1,
+        stops: None,
+        wraps: true,
+        inserts: false,
+        shows_pen: true,
+        shape: 0,
+        arrows: false,
+        brackets: false,
+        pointer: 0,
+        as_text: false,
+        focus: false,
+        title: "",
+        part: Text,
+        args: bytes_of(0, 0),
+        letter: 0,
+        more: 0,
+        before: 0,
+        marks: h,
+        replies: "",
+        rings: 0,
+    }
+}
+
+pub fn at(self: Term) -> (Int, Int) { (self.pen.x, self.pen.y) }
+
+// Whether a program has the whole screen, and nothing goes to the past.
+pub fn is_full(self: Term) -> Bool { self.other.is_some() }
+
+// How many lines there are with those above the screen.
+pub fn len(self: Term) -> Int { self.past.len() + self.screen.len() }
+
+pub fn line(self: Term, i: Int) -> Option[Line] {
+    if i < self.past.len() { self.past.get(i) } else { self.screen.get(i - self.past.len()) }
+}
+
+fn enough() -> Int { 10000 }
+
+fn touch(mut self: Term, y: Int) {
+    self.marks = self.marks + 1
+    self.screen[y].mark = self.marks
+}
+
+// ---------- another size ----------
+
+// Lines are not broken anew. What a narrower screen has no room for is kept,
+// and seen again in a wider one.
+pub fn resize(mut self: Term, columns: Int, rows: Int) {
+    let (w, h) = (columns.max(2), rows.max(1))
+    if w == self.columns && h == self.rows { return }
+    let taller = h - self.rows
+    // the shell's screen is held at its bottom, a program's own is not
+    if let Some((lines, pen)) = self.other {
+        let (l, p) = self.fitted(lines, pen, h)
+        self.other = Some((l, p))
+        let mut own = self.screen.take(h)
+        while own.len() < h { own.push(blank(w, 0, 0)) }
+        self.screen = own
+        self.pen.y = self.pen.y.min(h - 1)
+    } else {
+        let (l, p) = self.fitted(self.screen, self.pen, h)
+        self.kept.y = (self.kept.y + p.y - self.pen.y).max(0).min(h - 1)
+        self.screen = l
+        self.pen = p
+    }
+    if taller != 0 || w != self.columns {
+        self.top = 0
+        self.last = h - 1
+    }
+    self.columns = w
+    self.rows = h
+    self.pen.x = self.pen.x.min(w - 1)
+    self.pen.full = false
+    for y in 0..<h {
+        self.widen(y)
+        self.touch(y)
+    }
+    if let Some((lines, pen)) = self.other { self.other = Some((lines, { pen with x: pen.x.min(w - 1), full: false })) }
+}
+
+// A line has a cell for each column.
+fn widen(mut self: Term, y: Int) {
+    let more = self.columns - self.screen[y].cells.len()
+    if more > 0 {
+        self.screen[y].cells = self.screen[y].cells + many(0, more)
+        self.screen[y].looks = self.screen[y].looks + many(0, more)
+    }
+}
+
+// The shell's lines on a screen of so many rows: empty ones under the pen go
+// first, then those at the top go up, and they come back when there is room.
+fn fitted(mut self: Term, lines: List[Line], pen: Pen, h: Int) -> (List[Line], Pen) {
+    let mut lines = lines
+    let mut pen = pen
+    while lines.len() > h && lines.len() - 1 > pen.y && lines[lines.len() - 1].cells.all(|c| c == 0) { let _ = lines.pop() }
+    let over = lines.len() - h
+    if over > 0 {
+        for l in lines.take(over) { self.past.push(l) }
+        lines = lines.skip(over)
+        pen.y = (pen.y - over).max(0)
+    } else {
+        let back = (0 - over).min(self.past.len())
+        if back > 0 {
+            lines = self.past.skip(self.past.len() - back) + lines
+            self.past.truncate(self.past.len() - back)
+            pen.y = pen.y + back
+        }
+        while lines.len() < h { lines.push(blank(self.columns, 0, 0)) }
+    }
+    (lines, pen)
+}
+
+// ---------- what is written ----------
+
+pub fn feed(mut self: Term, b: Bytes) {
+    let n = b.len()
+    let mut i = 0
+    while i < n {
+        let c = b[i]
+        i = i + 1
+        match self.part {
+            Text => {
+                if self.more > 0 {
+                    if c & 0xc0 == 0x80 {
+                        self.letter = self.letter << 6 | c & 0x3f
+                        self.more = self.more - 1
+                        if self.more == 0 { self.put(self.letter) }
+                        continue
+                    }
+                    // it broke off
+                    self.more = 0
+                    self.put(0xfffd)
+                }
+                if c >= 0x20 && c < 0x7f { self.put(c) } else if c < 0x20 { self.control(c) } else if c >= 0xc2 && c < 0xe0 {
+                    self.letter = c & 0x1f
+                    self.more = 1
+                } else if c >= 0xe0 && c < 0xf0 {
+                    self.letter = c & 0xf
+                    self.more = 2
+                } else if c >= 0xf0 && c < 0xf5 {
+                    self.letter = c & 7
+                    self.more = 3
+                } else if c > 0x7f { self.put(0xfffd) }
+            },
+            Escape(between) => {
+                if c < 0x20 { self.control(c) } else if c < 0x30 { self.part = Escape(c) } else {
+                    self.part = Text
+                    self.escape(between, c)
+                }
+            },
+            Control => {
+                if c < 0x20 { self.control(c) } else if c < 0x40 {
+                    if self.args.len() < 256 { self.args.push(c) }
+                } else if c < 0x7f {
+                    self.part = Text
+                    let args = self.args
+                    self.args = bytes_of(0, 0)
+                    self.command(args, c)
+                }
+            },
+            Said => {
+                if c == 7 || c == 0x18 || c == 0x1a {
+                    self.part = Text
+                    self.said()
+                } else if c == 0x1b { self.part = Ending } else if self.args.len() < 4096 { self.args.push(c) }
+            },
+            Ending => {
+                self.part = Text
+                self.said()
+                // any other escape ends it too, and is one itself
+                if c == 0x1b { self.part = Escape(0) } else if c != 0x5c { self.escape(0, c) }
+            },
+        }
+    }
+}
+
+fn control(mut self: Term, c: Int) {
+    match c {
+        7 => { self.rings = self.rings + 1 },
+        8 => {
+            self.pen.x = (self.pen.x - 1).max(0)
+            self.pen.full = false
+        },
+        9 => self.tab(1),
+        10 | 11 | 12 => self.down(),
+        13 => {
+            self.pen.x = 0
+            self.pen.full = false
+        },
+        14 => { self.pen.second = true },
+        15 => { self.pen.second = false },
+        0x18 | 0x1a => { self.part = Text },
+        0x1b => {
+            self.args = bytes_of(0, 0)
+            self.part = Escape(0)
+        },
+        _ => {},
+    }
+}
+
+fn tab(mut self: Term, by: Int) {
+    let all = self.stops ?? (0..<self.columns).filter(|x| x % 8 == 0)
+    for _ in 0..<by.abs().min(self.columns) {
+        let next = if by > 0 { all.find(|x| x > self.pen.x) } else { all.filter(|x| x < self.pen.x).last() }
+        self.pen.x = (next ?? if by > 0 { self.columns - 1 } else { 0 }).min(self.columns - 1)
+    }
+    self.pen.full = false
+}
+
+fn put(mut self: Term, letter: Int) {
+    let c = if letter >= 0x60 && letter < 0x7f && (if self.pen.second { self.pen.drawn.1 } else { self.pen.drawn.0 }) { drawn_as(letter) } else { letter }
+    let wide = width(c)
+    let w = self.columns
+    if wide == 0 {
+        // over the letter before it
+        let x = if self.pen.full { self.pen.x } else { self.pen.x - 1 }
+        if x >= 0 {
+            let x = if self.screen[self.pen.y].cells[x] == -1 && x > 0 { x - 1 } else { x }
+            let was = self.screen[self.pen.y].cells[x]
+            if was > 0 && was >> 21 == 0 && is_accent(c) {
+                self.screen[self.pen.y].cells[x] = was | c << 21
+                self.touch(self.pen.y)
+            }
+        }
+        return
+    }
+    if self.wraps && (self.pen.full || self.pen.x + wide > w) {
+        self.screen[self.pen.y].on = true
+        self.pen.x = 0
+        self.down()
+    }
+    self.pen.full = false
+    let x = self.pen.x.min(w - wide)
+    let y = self.pen.y
+    if self.inserts { self.shift_right(wide) }
+    // half a wide letter is none
+    if self.screen[y].cells[x] == -1 && x > 0 { self.screen[y].cells[x - 1] = 0 }
+    if x + wide < w && self.screen[y].cells[x + wide] == -1 { self.screen[y].cells[x + wide] = 0 }
+    self.screen[y].cells[x] = c
+    self.screen[y].looks[x] = self.pen.look
+    if wide == 2 {
+        self.screen[y].cells[x + 1] = -1
+        self.screen[y].looks[x + 1] = self.pen.look
+    }
+    self.touch(y)
+    self.before = c
+    if x + wide >= w {
+        self.pen.x = w - 1
+        self.pen.full = true
+    } else { self.pen.x = x + wide }
+}
+
+fn down(mut self: Term) {
+    self.pen.full = false
+    if self.pen.y == self.last { self.up(1) } else if self.pen.y < self.rows - 1 { self.pen.y = self.pen.y + 1 }
+}
+
+fn up(mut self: Term, n: Int) { self.up_from(self.top, n, self.top == 0 && self.other.is_none()) }
+
+// Lines from `top` to the end of the part that scrolls go up, to the past if
+// they are to be kept.
+fn up_from(mut self: Term, top: Int, n: Int, keep: Bool) {
+    let n = n.min(self.last - top + 1).max(0)
+    for _ in 0..<n {
+        self.marks = self.marks + 1
+        if keep { self.past.push(self.screen[top]) }
+        for y in top..<self.last { self.screen[y] = self.screen[y + 1] }
+        self.screen[self.last] = blank(self.columns, self.pen.look, self.marks)
+    }
+    if self.past.len() > enough() + 1000 {
+        let over = self.past.len() - enough()
+        self.past = self.past.skip(over)
+        self.gone = self.gone + over
+    }
+}
+
+fn down_from(mut self: Term, top: Int, n: Int) {
+    let n = n.min(self.last - top + 1).max(0)
+    for _ in 0..<n {
+        self.marks = self.marks + 1
+        for k in 0..<self.last - top { self.screen[self.last - k] = self.screen[self.last - k - 1] }
+        self.screen[top] = blank(self.columns, self.pen.look, self.marks)
+    }
+}
+
+fn shift_right(mut self: Term, n: Int) {
+    let (x, y, w) = (self.pen.x, self.pen.y, self.columns)
+    let l = self.screen[y]
+    let n = n.min(w - x)
+    self.screen[y].cells = l.cells.take(x) + many(0, n) + l.cells.slice_of(x, w - n)
+    self.screen[y].looks = l.looks.take(x) + many(self.pen.look & grounds(), n) + l.looks.slice_of(x, w - n)
+    self.touch(y)
+}
+
+fn shift_left(mut self: Term, n: Int) {
+    let (x, y, w) = (self.pen.x, self.pen.y, self.columns)
+    let l = self.screen[y]
+    let n = n.min(w - x)
+    self.screen[y].cells = l.cells.take(x) + l.cells.slice_of(x + n, w) + many(0, n)
+    self.screen[y].looks = l.looks.take(x) + l.looks.slice_of(x + n, w) + many(self.pen.look & grounds(), n)
+    self.touch(y)
+}
+
+fn slice_of(self: List[Int], from: Int, to: Int) -> List[Int] { self.take(to).skip(from) }
+
+// Clears cells of a row, also those out of sight when that is to its end.
+fn clear(mut self: Term, y: Int, from: Int, to: Int) {
+    let to = if to >= self.columns { self.screen[y].cells.len() } else { to }
+    let look = self.pen.look & grounds()
+    for x in from.max(0)..<to {
+        self.screen[y].cells[x] = 0
+        self.screen[y].looks[x] = look
+    }
+    if to >= self.columns { self.screen[y].on = false }
+    self.touch(y)
+}
+
+// ---------- commands ----------
+
+fn escape(mut self: Term, between: Int, c: Int) {
+    match (between, c) {
+        (0, 0x5b) => {
+            self.args = bytes_of(0, 0)
+            self.part = Control
+        },
+        // texts for the terminal, of which only a title is known
+        (0, 0x5d) => {
+            self.args = bytes_of(0, 0)
+            self.part = Said
+        },
+        (0, 0x50) | (0, 0x58) | (0, 0x5e) | (0, 0x5f) => {
+            self.args = "-".to_bytes()
+            self.part = Said
+        },
+        (0, 0x37) => { self.kept = self.pen },
+        (0, 0x38) => { self.pen = { self.kept with x: self.kept.x.min(self.columns - 1), y: self.kept.y.min(self.rows - 1) } },
+        (0, 0x44) => self.down(),
+        (0, 0x45) => {
+            self.pen.x = 0
+            self.down()
+        },
+        (0, 0x48) => {
+            let all = self.stops ?? (0..<self.columns).filter(|x| x % 8 == 0)
+            self.stops = Some((all + [self.pen.x]).distinct().sort())
+        },
+        (0, 0x4d) => {
+            self.pen.full = false
+            if self.pen.y == self.top { self.down_from(self.top, 1) } else { self.pen.y = (self.pen.y - 1).max(0) }
+        },
+        // all as it was at first, but for the past
+        (0, 0x63) => {
+            let was = self
+            self = { new(was.columns, was.rows) with past: was.past, gone: was.gone, marks: was.marks, replies: was.replies, rings: was.rings }
+            for y in 0..<self.rows { self.touch(y) }
+        },
+        (0x28, _) => { self.pen.drawn = (c == 0x30, self.pen.drawn.1) },
+        (0x29, _) => { self.pen.drawn = (self.pen.drawn.0, c == 0x30) },
+        (0x23, 0x38) => {
+            for y in 0..<self.rows {
+                self.screen[y].cells = many(0x45, self.columns)
+                self.screen[y].looks = many(0, self.columns)
+                self.touch(y)
+            }
+        },
+        _ => {},
+    }
+}
+
+// The numbers of a command, with -1 for one that is not said.
+fn numbers(s: Str) -> List[Int] { s.split(";").map(|p| p.parse_int().map(|n| n.max(0).min(100000)) ?? -1) }
+
+fn command(mut self: Term, args: Bytes, c: Int) {
+    let all = args.to_str()
+    let first = args.get(0) ?? 0
+    let sign = if first >= 0x3c { all.slice(0, 1) } else { "" }
+    let mut end = all.len()
+    while end > sign.len() && args[end - 1] < 0x30 { end = end - 1 }
+    let between = all.slice(end, all.len())
+    let said = all.slice(sign.len(), end)
+    let ns = numbers(said)
+    // the first number, where 0 and none are 1
+    let n = (ns.get(0) ?? 1).max(1)
+    let kind = (ns.get(0) ?? 0).max(0)
+    let (w, h) = (self.columns, self.rows)
+    if between != "" {
+        match (between, c) {
+            (" ", 0x71) => { self.shape = kind },
+            // what is set is asked for, and is not known here
+            ("$", 0x70) => { self.replies = self.replies + "\u{1b}[{sign}{kind};{if sign == "?" { self.setting(kind) } else { 0 }}$y" },
+            ("!", 0x70) => {
+                self.pen = { fresh_pen() with x: self.pen.x, y: self.pen.y }
+                self.top = 0
+                self.last = h - 1
+                self.wraps = true
+                self.inserts = false
+                self.shows_pen = true
+                self.arrows = false
+            },
+            _ => {},
+        }
+        return
+    }
+    if sign != "" {
+        match (sign, c) {
+            ("?", 0x68) => {
+                for x in ns { self.set(x, true) }
+            },
+            ("?", 0x6c) => {
+                for x in ns { self.set(x, false) }
+            },
+            ("?", 0x4a) => self.command(said.to_bytes(), c),
+            ("?", 0x4b) => self.command(said.to_bytes(), c),
+            (">", 0x63) => { self.replies = self.replies + "\u{1b}[>0;1;0c" },
+            _ => {},
+        }
+        return
+    }
+    let to = |mut t: Term, x: Int, y: Int| {
+        t.pen.x = x.max(0).min(t.columns - 1)
+        t.pen.y = y.max(0).min(t.rows - 1)
+        t.pen.full = false
+    }
+    let (x, y) = (self.pen.x, self.pen.y)
+    match c {
+        0x41 => to(mut self, x, (y - n).max(if y >= self.top { self.top } else { 0 })),
+        0x42 | 0x65 => to(mut self, x, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
+        0x43 | 0x61 => to(mut self, x + n, y),
+        0x44 => to(mut self, x - n, y),
+        0x45 => to(mut self, 0, (y + n).min(if y <= self.last { self.last } else { h - 1 })),
+        0x46 => to(mut self, 0, (y - n).max(if y >= self.top { self.top } else { 0 })),
+        0x47 | 0x60 => to(mut self, n - 1, y),
+        0x48 | 0x66 => {
+            let column = (ns.get(1) ?? 1).max(1) - 1
+            if self.pen.within { to(mut self, column, (self.top + n - 1).min(self.last)) } else { to(mut self, column, n - 1) }
+        },
+        0x64 => to(mut self, x, if self.pen.within { self.top + n - 1 } else { n - 1 }),
+        0x49 => self.tab(n),
+        0x5a => self.tab(-n),
+        0x4a => {
+            self.pen.full = false
+            match kind {
+                0 => {
+                    self.clear(y, x, w)
+                    for r in y + 1..<h { self.clear(r, 0, w) }
+                },
+                1 => {
+                    for r in 0..<y { self.clear(r, 0, w) }
+                    self.clear(y, 0, x + 1)
+                },
+                2 => {
+                    for r in 0..<h { self.clear(r, 0, w) }
+                },
+                3 => {
+                    self.gone = self.gone + self.past.len()
+                    self.past = []
+                },
+                _ => {},
+            }
+        },
+        0x4b => {
+            self.pen.full = false
+            match kind {
+                0 => self.clear(y, x, w),
+                1 => self.clear(y, 0, x + 1),
+                2 => self.clear(y, 0, w),
+                _ => {},
+            }
+        },
+        0x4c => if y >= self.top && y <= self.last {
+            self.down_from(y, n)
+            to(mut self, 0, y)
+        },
+        0x4d => if y >= self.top && y <= self.last {
+            self.up_from(y, n, false)
+            to(mut self, 0, y)
+        },
+        0x40 => {
+            self.pen.full = false
+            self.shift_right(n)
+        },
+        0x50 => {
+            self.pen.full = false
+            self.shift_left(n)
+        },
+        0x58 => {
+            self.pen.full = false
+            self.clear(y, x, (x + n).min(w))
+        },
+        0x53 => self.up(n),
+        0x54 => if ns.len() < 2 { self.down_from(self.top, n) },
+        0x62 => if self.before > 0 {
+            for _ in 0..<n.min(w * h) { self.put(self.before) }
+        },
+        0x63 => { self.replies = self.replies + "\u{1b}[?62;22c" },
+        0x6e => match kind {
+            5 => { self.replies = self.replies + "\u{1b}[0n" },
+            6 => { self.replies = self.replies + "\u{1b}[{y + 1 - if self.pen.within { self.top } else { 0 }};{x + 1}R" },
+            _ => {},
+        },
+        0x67 => if kind == 3 { self.stops = Some([]) } else if kind == 0 {
+            let all = self.stops ?? (0..<w).filter(|x| x % 8 == 0)
+            self.stops = Some(all.filter(|s| s != x))
+        },
+        0x68 => if ns.contains(4) { self.inserts = true },
+        0x6c => if ns.contains(4) { self.inserts = false },
+        0x6d => { self.pen.look = looked(self.pen.look, said) },
+        0x72 => {
+            let from = n - 1
+            let last = (if (ns.get(1) ?? -1) <= 0 { h } else { ns[1] }).min(h) - 1
+            if from < last {
+                self.top = from
+                self.last = last
+                to(mut self, 0, if self.pen.within { from } else { 0 })
+            }
+        },
+        0x73 => { self.kept = self.pen },
+        0x75 => self.escape(0, 0x38),
+        0x74 => if kind == 18 { self.replies = self.replies + "\u{1b}[8;{h};{w}t" },
+        _ => {},
+    }
+}
+
+// 1 for a setting that is on, 2 for one that is off, 0 for one not known.
+fn setting(self: Term, n: Int) -> Int {
+    let says = |yes: Bool| if yes { 1 } else { 2 }
+    match n {
+        1 => says(self.arrows),
+        6 => says(self.pen.within),
+        7 => says(self.wraps),
+        25 => says(self.shows_pen),
+        9 | 1000 | 1002 | 1003 => says(self.pointer == n),
+        1004 => says(self.focus),
+        1006 => says(self.as_text),
+        1049 | 1047 | 47 => says(self.other.is_some()),
+        2004 => says(self.brackets),
+        _ => 0,
+    }
+}
+
+fn set(mut self: Term, n: Int, yes: Bool) {
+    match n {
+        1 => { self.arrows = yes },
+        6 => {
+            self.pen = { self.pen with within: yes, x: 0, y: if yes { self.top } else { 0 }, full: false }
+        },
+        7 => { self.wraps = yes },
+        25 => { self.shows_pen = yes },
+        9 | 1000 | 1002 | 1003 => { self.pointer = if yes { n } else { 0 } },
+        1004 => { self.focus = yes },
+        1006 => { self.as_text = yes },
+        2004 => { self.brackets = yes },
+        1048 => self.escape(0, if yes { 0x37 } else { 0x38 }),
+        47 | 1047 | 1049 => {
+            if yes && self.other.is_none() {
+                self.other = Some((self.screen, self.pen))
+                let look = self.pen.look
+                self.screen = (0..<self.rows).map(|_| blank(self.columns, look, 0))
+            } else if !yes && let Some((lines, pen)) = self.other {
+                self.screen = lines
+                self.other = None
+                self.pen = if n == 1049 { pen } else { { self.pen with look: pen.look } }
+                for y in 0..<self.rows { self.widen(y) }
+                // a program that broke off leaves these behind
+                self.pointer = 0
+                self.shape = 0
+            }
+            self.top = 0
+            self.last = self.rows - 1
+            for y in 0..<self.rows { self.touch(y) }
+        },
+        _ => {},
+    }
+}
+
+// A text for the terminal is over: only its title is of use here.
+fn said(mut self: Term) {
+    let s = self.args.to_str()
+    self.args = bytes_of(0, 0)
+    if s.starts_with("0;") || s.starts_with("2;") { self.title = s.slice(2, s.len()).chars().filter(|c| c >= " " && c != "\u{7f}").take(200).join("") }
+}
+
+// The look after a command for it.
+fn looked(was: Int, said: Str) -> Int {
+    let mut look = was
+    // parts are told apart by ":" too, where a colour's space may stand
+    let ns = said.split(";").flat_map(|p| {
+        let q = p.split(":")
+        if q.len() == 1 { [p] } else if q[0] == "4" { [if q[1] == "0" { "24" } else { "4" }] } else if q.len() >= 6 && q[1] == "2" { [q[0], "2"] + q.skip(3).take(3) } else { q }
+    }).map(|p| p.parse_int() ?? 0)
+    let has = |look: Int, what: Int, yes: Bool| if yes { look | what } else { look & (what ^ -1) }
+    let mut i = 0
+    while i < ns.len() {
+        let n = ns[i]
+        i = i + 1
+        match n {
+            0 => { look = 0 },
+            1 => { look = has(look, bold(), true) },
+            2 => { look = has(look, dim(), true) },
+            3 => { look = has(look, italic(), true) },
+            4 | 21 => { look = has(look, under(), true) },
+            7 => { look = has(look, turned(), true) },
+            8 => { look = has(look, hidden(), true) },
+            9 => { look = has(look, struck(), true) },
+            22 => { look = has(look, bold() | dim(), false) },
+            23 => { look = has(look, italic(), false) },
+            24 => { look = has(look, under(), false) },
+            27 => { look = has(look, turned(), false) },
+            28 => { look = has(look, hidden(), false) },
+            29 => { look = has(look, struck(), false) },
+            38 | 48 | 58 => {
+                let mut to = 0
+                if ns.get(i) == Some(5) {
+                    to = (ns.get(i + 1) ?? 0).max(0).min(255) + 1
+                    i = i + 2
+                } else if ns.get(i) == Some(2) {
+                    let part = |k: Int| (ns.get(i + k) ?? 0).max(0).min(255)
+                    to = 1 << 24 | part(1) << 16 | part(2) << 8 | part(3)
+                    i = i + 4
+                }
+                if n == 38 { look = inked(look, to) } else if n == 48 { look = grounded(look, to) }
+            },
+            39 => { look = inked(look, 0) },
+            49 => { look = grounded(look, 0) },
+            _ => {
+                if n >= 30 && n <= 37 { look = inked(look, n - 29) }
+                if n >= 40 && n <= 47 { look = grounded(look, n - 39) }
+                if n >= 90 && n <= 97 { look = inked(look, n - 81) }
+                if n >= 100 && n <= 107 { look = grounded(look, n - 91) }
+            },
+        }
+    }
+    look
+}
+
+fn inked(look: Int, to: Int) -> Int { look & (0x1ffffff ^ -1) | to }
+
+fn grounded(look: Int, to: Int) -> Int { look & (grounds() ^ -1) | to << 25 }
+
+// ---------- letters ----------
+
+// Parts of lines and corners, for a program that has only small letters.
+fn drawn_as(c: Int) -> Int {
+    let all = [0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba, 0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7]
+    all.get(c - 0x60) ?? c
+}
+
+fn is_accent(c: Int) -> Bool { c >= 0x300 && c < 0x370 || c >= 0x1ab0 && c < 0x1b00 || c >= 0x1dc0 && c < 0x1e00 || c >= 0x20d0 && c < 0x2100 || c >= 0xfe20 && c < 0xfe30 }
+
+// How many cells a letter takes.
+pub fn width(c: Int) -> Int {
+    if c < 0x300 { return 1 }
+    if is_accent(c) || c >= 0x200b && c <= 0x200f || c == 0x2060 || c >= 0xfe00 && c < 0xfe10 || c == 0xfeff || c >= 0xe0100 && c < 0xe01f0 { return 0 }
+    if c < 0x1100 { return 1 }
+    if c <= 0x115f || c >= 0x2e80 && c <= 0x303e || c >= 0x3041 && c <= 0x33ff || c >= 0x3400 && c <= 0x4dbf || c >= 0x4e00 && c <= 0xa4cf || c >= 0xa960 && c <= 0xa97f || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xfe30 && c <= 0xfe6f || c >= 0xff00 && c <= 0xff60 || c >= 0xffe0 && c <= 0xffe6 { return 2 }
+    // the skin of an emoji is a part of it
+    if c >= 0x1f3fb && c <= 0x1f3ff { return 0 }
+    if c >= 0x1f300 && c <= 0x1f64f || c >= 0x1f680 && c <= 0x1f6ff && ![0x1f6cb, 0x1f6cd, 0x1f6ce, 0x1f6cf].contains(c) || c >= 0x1f7e0 && c <= 0x1f7eb || c >= 0x1f90c && c <= 0x1f9ff || c >= 0x1fa70 && c <= 0x1faff || c >= 0x1f1e6 && c <= 0x1f1ff && false || c >= 0x20000 && c <= 0x3fffd { return 2 }
+    if [0x231a, 0x231b, 0x23e9, 0x23ea, 0x23eb, 0x23ec, 0x23f0, 0x23f3, 0x25fd, 0x25fe, 0x2614, 0x2615, 0x267f, 0x2693, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26d4, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26fa, 0x26fd, 0x2705, 0x270a, 0x270b, 0x2728, 0x274c, 0x274e, 0x2753, 0x2754, 0x2755, 0x2757, 0x2795, 0x2796, 0x2797, 0x27b0, 0x2b1b, 0x2b1c, 0x2b50, 0x2b55, 0x1f004, 0x1f0cf, 0x1f18e, 0x1f201].contains(c) || c >= 0x2648 && c <= 0x2653 { return 2 }
+    1
+}
+
+// The text of a cell.
+pub fn written(cell: Int) -> Str {
+    if cell == -1 { return "" }
+    if cell == 0 { return " " }
+    let c = cell & 0x1fffff
+    if cell >> 21 != 0 { "{c.to_char()}{(cell >> 21).to_char()}" } else { c.to_char() }
+}
+
+// ---------- what is selected ----------
+
+// Places are a line, counted from the first there ever was, and a column.
+pub fn text(self: Term, from: (Int, Int), to: (Int, Int)) -> Str {
+    let (from, to) = if to < from { (to, from) } else { (from, to) }
+    let mut out = ""
+    for n in from.0..<to.0 + 1 {
+        let Some(l) = self.line(n - self.gone) else { continue }
+        let a = if n == from.0 { from.1 } else { 0 }
+        let b = if n == to.0 { to.1.min(l.cells.len()) } else { l.cells.len() }
+        let part = l.cells.slice_of(a, b)
+        let goes_on = l.on && n < to.0
+        // what was never written is not there
+        let mut end = part.len()
+        while end > 0 && part[end - 1] == 0 { end = end - 1 }
+        out = out + part.take(end).map(|c| written(c)).join("")
+        if n < to.0 && !goes_on { out = out + "\n" }
+    }
+    out
+}
+
+// The word at a place, for a double click: up to a space or a bracket.
+pub fn word(self: Term, at: (Int, Int)) -> ((Int, Int), (Int, Int)) {
+    let Some(l) = self.line(at.0 - self.gone) else { return (at, at) }
+    let ends = |c: Int| c == 0 || c == 0x20 || "\"'`()[]\{\}<>|;,".bytes().contains(c)
+    let x = at.1.min(l.cells.len() - 1).max(0)
+    if ends(l.cells[x]) { return ((at.0, x), (at.0, x + 1)) }
+    let mut a = x
+    let mut b = x + 1
+    while a > 0 && !ends(l.cells[a - 1]) { a = a - 1 }
+    while b < l.cells.len() && !ends(l.cells[b]) { b = b + 1 }
+    ((at.0, a), (at.0, b))
+}
+
+// ---------- keys ----------
+
+// What a program hears of a key; None for one that means nothing to it.
+pub fn key(self: Term, k: Str, shift: Bool, alt: Bool, command: Bool) -> Option[Str] {
+    let with = 1 + (if shift { 1 } else { 0 }) + if alt { 2 } else { 0 }
+    let turn = |c: Str| if with > 1 { "\u{1b}[1;{with}{c}" } else if self.arrows { "\u{1b}O{c}" } else { "\u{1b}[{c}" }
+    let page = |n: Int| if with > 1 { "\u{1b}[{n};{with}~" } else { "\u{1b}[{n}~" }
+    Some(match k {
+        "Enter" => if alt || shift { "\u{1b}\r" } else { "\r" },
+        "Tab" => if shift { "\u{1b}[Z" } else { "\t" },
+        "Escape" => "\u{1b}",
+        // as a Mac's own fields have it: ⌘ is the line and ⌥ the word
+        "Backspace" => if command { "\u{15}" } else if alt { "\u{1b}\u{7f}" } else { "\u{7f}" },
+        "Left" => if command { "\u{1}" } else if alt && !shift { "\u{1b}b" } else { turn("D") },
+        "Right" => if command { "\u{5}" } else if alt && !shift { "\u{1b}f" } else { turn("C") },
+        "Up" => turn("A"),
+        "Down" => turn("B"),
+        "Home" => turn("H"),
+        "End" => turn("F"),
+        "Delete" => if alt && !shift { "\u{1b}d" } else { page(3) },
+        "PageUp" => page(5),
+        "PageDown" => page(6),
+        "F1" => if with > 1 { turn("P") } else { "\u{1b}OP" },
+        "F2" => if with > 1 { turn("Q") } else { "\u{1b}OQ" },
+        "F3" => if with > 1 { turn("R") } else { "\u{1b}OR" },
+        "F4" => if with > 1 { turn("S") } else { "\u{1b}OS" },
+        "F5" => page(15),
+        "F6" => page(17),
+        "F7" => page(18),
+        "F8" => page(19),
+        "F9" => page(20),
+        "F10" => page(21),
+        "F11" => page(23),
+        "F12" => page(24),
+        _ => {
+            if command { return None }
+            k
+        },
+    })
+}
+
+// What it hears of a text that is pasted. What would end the paste early is
+// taken out of it, so that nothing in it is run before it was read.
+pub fn pasted(self: Term, s: Str) -> Str {
+    let s = s.replace("\r\n", "\n").replace("\n", "\r")
+    if self.brackets { "\u{1b}[200~{s.replace("\u{1b}", "")}\u{1b}[201~" } else { s.replace("\u{1b}", "") }
+}
+
+// What it hears of the pointer at a cell: 0 to 2 for a button, 32 more for one
+// that moves, and 64 and 65 for the wheel. None if it does not want to.
+pub fn pointed(self: Term, button: Int, x: Int, y: Int, down: Bool) -> Option[Str] {
+    if self.pointer == 0 || self.pointer == 9 && (!down || button > 2) || button & 32 != 0 && self.pointer < 1002 { return None }
+    let (x, y) = (x.max(0).min(self.columns - 1), y.max(0).min(self.rows - 1))
+    if self.as_text { return Some("\u{1b}[<{button};{x + 1};{y + 1}{if down { "M" } else { "m" }}") }
+    if x > 94 || y > 94 { return None }
+    Some("\u{1b}[M{(32 + if down { button } else { 3 }).to_char()}{(33 + x).to_char()}{(33 + y).to_char()}")
+}
+
+// ---------- tests ----------
+
+fn after(columns: Int, rows: Int, s: Str) -> Term {
+    let mut t = new(columns, rows)
+    t.feed(s.to_bytes())
+    t
+}
+
+fn seen(t: Term) -> List[Str] { t.screen.map(|l| l.cells.take(t.columns).map(|c| written(c)).join("").trim()) }
+
+test "lines wrap, and go up into the past" {
+    let mut t = after(5, 2, "abcdefg\r\nhi")
+    assert_eq(seen(t), ["fg", "hi"])
+    assert_eq(t.past.map(|l| (l.cells.len(), l.on)), [(5, true)])
+    assert_eq(t.text((0, 0), (2, 5)), "abcdefg\nhi")
+    assert_eq(t.at(), (2, 1))
+    // a full line wraps only once something follows
+    let u = after(3, 2, "abc\r\nd")
+    assert_eq(seen(u), ["abc", "d"])
+    // more of it is not kept for ever
+    for i in 0..<12000 { t.feed("{i}\r\n".to_bytes()) }
+    assert(t.past.len() <= 11000 && t.gone > 0)
+    assert_eq(t.gone + t.len(), 12003)
+}
+
+test "a program moves about, clears and writes over" {
+    let t = after(10, 4, "one\r\ntwo\r\nthree\u{1b}[1;2HX\u{1b}[2;1H\u{1b}[K\u{1b}[3;3H\u{1b}[1P\u{1b}[4;1Hend\u{1b}[2D!\u{1b}[H\u{1b}[2C\u{1b}[@")
+    assert_eq(seen(t), ["oX e", "", "thee", "e!d"])
+    let u = after(6, 4, "a\r\nb\r\nc\r\nd\u{1b}[2;3r\u{1b}[3;1H\nx\u{1b}[r\u{1b}[1;1H\u{1b}M\u{1b}[4;1Hz")
+    assert_eq(seen(u), ["", "a", "c", "z"])
+    let v = after(6, 3, "a\r\nb\r\nc\u{1b}[1;1H\u{1b}[L\u{1b}[3;1H\u{1b}[M")
+    assert_eq(seen(v), ["", "a", ""])
+}
+
+test "colours and the rest of a look" {
+    let t = after(20, 1, "\u{1b}[1;31ma\u{1b}[0;48;5;200mb\u{1b}[38;2;1;2;3mc\u{1b}[38:2::4:5:6;7md\u{1b}[22;27;39;49;4:3me\u{1b}[94mf\u{1b}[mg")
+    let l = t.screen[0].looks
+    assert_eq((ink(l[0]), is(l[0], bold()), ground(l[0])), (2, true, 0))
+    assert_eq((ink(l[1]), ground(l[1])), (0, 201))
+    assert_eq(ink(l[2]), 1 << 24 | 0x010203)
+    assert_eq((ink(l[3]), is(l[3], turned())), (1 << 24 | 0x040506, true))
+    assert_eq((ink(l[4]), ground(l[4]), is(l[4], under()), is(l[4], turned())), (0, 0, true, false))
+    assert_eq(ink(l[5]), 13)
+    assert_eq(l[6], 0)
+    // what is cleared has the ground of the pen
+    assert_eq(ground(after(4, 1, "\u{1b}[44m\u{1b}[K").screen[0].looks[3]), 5)
+}
+
+test "letters of several bytes, wide ones and accents" {
+    let mut t = new(8, 2)
+    for c in "ñ漢e\u{301}🎉".to_bytes().to_list() { t.feed(bytes([c])) }
+    assert_eq(seen(t)[0], "ñ漢e\u{301}🎉")
+    assert_eq(t.at(), (6, 0))
+    // over half of one, all of it goes
+    t.feed("\u{1b}[1;3Hx".to_bytes())
+    assert_eq(seen(t)[0], "ñ xe\u{301}🎉")
+    assert_eq(seen(after(3, 2, "ab漢")), ["ab", "漢"])
+    t.feed(bytes([13, 0xff, 0xe2, 65]))
+    assert_eq(seen(t)[0].slice(0, 7), "\u{fffd}\u{fffd}A")
+    assert_eq(seen(after(4, 1, "\u{1b}(0lqx\u{1b}(Bq")), ["┌─│q"])
+}
+
+test "a program with a screen of its own" {
+    let mut t = after(6, 2, "one\r\ntwo\u{1b}[?1049h\u{1b}[Hfull\r\n\n\n\u{1b}[?25l\u{1b}[?1002;1006h")
+    assert(t.is_full() && !t.shows_pen && t.past.is_empty())
+    assert_eq(t.pointed(0, 2, 1, true), Some("\u{1b}[<0;3;2M"))
+    assert_eq(t.pointed(32, 2, 1, true), Some("\u{1b}[<32;3;2M"))
+    t.resize(8, 3)
+    t.feed("\u{1b}[?1049l!".to_bytes())
+    assert_eq(seen(t), ["one", "two!", ""])
+    assert_eq(t.pointed(0, 2, 1, true), None)
+}
+
+test "another size" {
+    let mut t = after(6, 4, "a\r\nb\r\nc\r\nabcdef")
+    t.resize(3, 2)
+    assert_eq(seen(t), ["c", "abc"])
+    assert_eq((t.past.len(), t.at()), (2, (2, 1)))
+    t.resize(7, 4)
+    assert_eq(seen(t), ["a", "b", "c", "abcdef"])
+    // what is empty under the pen goes first
+    let mut u = after(6, 5, "a\r\nb")
+    u.resize(6, 2)
+    assert_eq((seen(u), u.past.len(), u.at()), (["a", "b"], 0, (1, 1)))
+}
+
+test "what is asked is answered" {
+    let t = after(9, 3, "ab\u{1b}[6n\u{1b}[c\u{1b}[?2004h\u{1b}[?2004$p\u{1b}]0;a title\u{7}\u{1b}]52;c;aGk=\u{1b}\\\u{1b}P+q\u{1b}\\!")
+    assert_eq(t.replies, "\u{1b}[1;3R\u{1b}[?62;22c\u{1b}[?2004;1$y")
+    assert_eq((t.title, seen(t)[0]), ("a title", "ab!"))
+    assert_eq(t.pasted("x\r\ny\u{1b}[201~z"), "\u{1b}[200~x\ry[201~z\u{1b}[201~")
+}
+
+test "keys" {
+    let mut t = new(9, 3)
+    let k = |t: Term, k: Str| t.key(k, false, false, false)
+    assert_eq((k(t, "Up"), k(t, "é"), k(t, "Enter"), k(t, "F5"), k(t, "\u{3}")), (Some("\u{1b}[A"), Some("é"), Some("\r"), Some("\u{1b}[15~"), Some("\u{3}")))
+    t.feed("\u{1b}[?1h".to_bytes())
+    assert_eq((k(t, "Up"), t.key("Up", true, false, false)), (Some("\u{1b}OA"), Some("\u{1b}[1;2A")))
+    assert_eq((t.key("Left", false, true, false), t.key("Left", false, false, true), t.key("Backspace", false, true, false)), (Some("\u{1b}b"), Some("\u{1}"), Some("\u{1b}\u{7f}")))
+}
+
+test "words" {
+    let t = after(30, 1, "cd (src/a.go) x")
+    assert_eq(t.word((0, 6)), ((0, 4), (0, 12)))
+    assert_eq(t.word((0, 2)), ((0, 2), (0, 3)))
+}
+
+// Commands of any kind, one after another.
+fuzz "any commands" for all (ns: List[Int], s: Str) {
+    let parts = ["\u{1b}[", "\u{1b}", "[", "?", ";", "1", "2", "7", "49", "25", "H", "J", "K", "L", "M", "P", "@", "S", "T", "X", "r", "h", "l", "m", "b", "A", "B", "C", "D", "\n", "\r", "\t", "8", "c", "漢", "e\u{301}", "abc", "#", "(", "0", "\u{1b}]0;", "\u{7}", s]
+    let b = ns.map(|n| parts[(n % parts.len()).abs()]).join("").to_bytes()
+    let mut t = new(7, 4)
+    t.feed(b)
+    t.resize(3, 9)
+    t.feed(b)
+    t.resize(9, 2)
+    t.feed(b)
+    assert_eq(t.screen.len(), 2)
+    assert(t.screen.all(|l| l.cells.len() >= 9 && l.cells.len() == l.looks.len()))
+    assert(t.at().0 < 9 && t.at().1 < 2)
+    let _ = t.text((t.gone, 0), (t.gone + t.len(), 0))
+}

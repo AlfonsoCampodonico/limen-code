@@ -11,7 +11,7 @@ export GIT_TERMINAL_PROMPT=0
 # through a cat, for what limen-code says about pipes on macOS. Only the runner
 # keeps "tell", or the window would not see it end.
 cat <&5 5<&- 6>&- | ./limen-code-runner --no-sandbox --grant fs=/ --grant 'env=*' --grant exec=git --grant exec=gh \
-  --grant 'exec=./in claude|codex|opencode' --grant exec=./notify \
+  --grant 'exec=./in claude|codex|opencode' --grant exec=./notify --grant exec=./seat --grant foreign=c \
   -- "$dir/scratch" >&6 5<&- 6>&- &
 exec 5<&- 6>&-
 wait

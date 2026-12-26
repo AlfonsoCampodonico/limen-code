@@ -28,6 +28,11 @@ to the reader of `.git`.
   list of what to do. Limen lets no program both start others and have the
   folders its user picks, and what it starts would be held to its sandbox. Two
   pipes join them, so neither needs the network or a file.
+- **A terminal's bytes cross to the window** as they are, and the window makes
+  the screen of them. The runner only holds the pseudo-terminal, which takes C:
+  Limen has none of its own. The user chose that a shell starts without asking.
+- **A terminal's keys go through a field out of sight**, as `ui` tells a canvas of
+  no key with Control, but gives a field's `takes` to the program.
 - **VSCode's layout and keys**, where a Mac's menus can have them.
 - **Myers' algorithm** in linear space, after lines found on one side only are
   set aside, with a limit on how long it looks for the shortest answer. Changes
@@ -54,6 +59,7 @@ to the reader of `.git`.
 15. Making, switching, renaming and deleting branches.
 16. Pull requests, through `gh`: reading, making, reviewing and merging them.
 17. Who last changed each line of a file.
+18. Terminals: the user's own shell under the text.
 
 ## Next
 

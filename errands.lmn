@@ -6,6 +6,7 @@
 //
 //   {"id": 7, "do": "notify", ...}    something to do
 //   {"id": 7, "stop": true}           no longer
+//   {"id": 7, "hear": ...}            said to it meanwhile
 //   {"id": 7, "out": ...}             said in between
 //   {"id": 7, "ok": ...}              done
 //   {"id": 7, "err": "why"}           not done
@@ -29,6 +30,8 @@ pub struct Errands {
     // both must be quick with it.
     pub send: fn(Str, List[(Str, json.Value)], fn(json.Value), fn(Result[json.Value, Str])) -> Int,
     pub stop: fn(Int),
+    // says something to it, after what was said before
+    pub tell: fn(Int, json.Value),
     // takes a line from the runner
     pub hear: fn(Str),
     // the next line for it
@@ -58,6 +61,7 @@ pub fn new() -> Errands {
             }
             id
         },
+        tell: |id, what| if waits.get().contains(id) { lines.send(line([("id", json.Value.Int(id)), ("hear", what)])) },
         stop: |id| if waits.get().contains(id) { lines.send(line([("id", json.Value.Int(id)), ("stop", json.Value.Bool(true))])) },
         hear: |s| if let Ok(v) = json.parse(s) {
             if v.get("ready").is_some() { ready.set(true) }

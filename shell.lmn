@@ -1,0 +1,238 @@
+// A terminal as the panel under the editor has it: its screen, what of it is
+// in sight and selected, and how it is drawn.
+use term
+use ui
+
+pub struct Shell {
+    // it is known by this to the worker
+    pub id: Int,
+    pub at: Str,
+    pub term: term.Term,
+    // how many lines up from the end it is read
+    pub up: Int,
+    // what is selected: lines counted from the first there was, and columns
+    pub from: (Int, Int),
+    pub to: (Int, Int),
+    // the lines in sight, drawn, by their marks, and what they were drawn with
+    drawn: Map[Int, ui.Picture],
+    size: Float,
+}
+
+pub fn new(id: Int, at: Str, columns: Int, rows: Int) -> Shell {
+    Shell { id: id, at: at, term: term.new(columns, rows), up: 0, from: (0, 0), to: (0, 0), drawn: map(), size: 0.0 }
+}
+
+pub fn tall(size: Float) -> Float { (size * 1.32).to_int().to_float() }
+
+// JetBrains Mono's letters are 0.6 of its size wide
+pub fn letter(size: Float) -> Float { size * 0.6 }
+
+pub fn feed(mut self: Shell, b: Bytes) {
+    let was = self.term.gone + self.term.len()
+    let full = self.term.is_full()
+    self.term.feed(b)
+    // what is being read stays where it is
+    if self.up > 0 { self.up = self.up + self.term.gone + self.term.len() - was }
+    if self.term.is_full() != full { self.unselect() }
+    self.keep_in()
+}
+
+fn keep_in(mut self: Shell) { self.up = if self.term.is_full() { 0 } else { self.up.max(0).min(self.term.past.len()) } }
+
+pub fn scroll(mut self: Shell, lines: Int) {
+    self.up = self.up - lines
+    self.keep_in()
+}
+
+pub fn has_selected(self: Shell) -> Bool { self.from != self.to }
+
+pub fn selected(self: Shell) -> Str { if self.from == self.to { "" } else { self.term.text(self.from, self.to) } }
+
+pub fn unselect(mut self: Shell) { self.to = self.from }
+
+// The line, counted from the first there was, that is in a row in sight.
+pub fn line_in(self: Shell, row: Int) -> Int { self.term.gone + self.term.past.len() - self.up + row }
+
+// Draws the lines that are in sight and not drawn yet.
+pub fn prepare(mut self: Shell, size: Float) {
+    let mut now: Map[Int, ui.Picture] = map()
+    let was = if self.size == size { self.drawn } else { map() }
+    for r in 0..<self.term.rows {
+        let Some(l) = self.term.line(self.line_in(r) - self.term.gone) else { continue }
+        now[l.mark] = was.get(l.mark) ?? picture(l, self.term.columns, size)
+    }
+    self.drawn = now
+    self.size = size
+}
+
+// With its top left corner there. `keys` is whether it has the keyboard.
+pub fn draw(self: Shell, x: Float, y: Float, keys: Bool, mut out: List[ui.Shape]) {
+    let (high, wide) = (tall(self.size), letter(self.size))
+    let (from, to) = if self.to < self.from { (self.to, self.from) } else { (self.from, self.to) }
+    for r in 0..<self.term.rows {
+        let n = self.line_in(r)
+        let Some(l) = self.term.line(n - self.term.gone) else { continue }
+        let top = y + r.to_float() * high
+        if let Some(p) = self.drawn.get(l.mark) { out.push(ui.Placed(x, top, p)) }
+        if from != to && n >= from.0 && n <= to.0 {
+            let a = if n == from.0 { from.1 } else { 0 }
+            let b = if n == to.0 { to.1.min(self.term.columns) } else { self.term.columns }
+            if b > a { out.push(ui.Box(x + a.to_float() * wide, top, (b - a).to_float() * wide, high, ui.Sheer(ui.Accent, 0.3))) }
+        }
+    }
+    let (px, py) = self.pen()
+    if !self.term.shows_pen || py >= self.term.rows { return }
+    let (left, top) = (x + px.to_float() * wide, y + py.to_float() * high)
+    if !keys {
+        // only its edge
+        for b in [(left, top, wide, 1.0), (left, top + high - 1.0, wide, 1.0), (left, top, 1.0, high), (left + wide - 1.0, top, 1.0, high)] {
+            out.push(ui.Box(b.0, b.1, b.2, b.3, ui.Faint))
+        }
+        return
+    }
+    out.push(match self.term.shape {
+        3 | 4 => ui.Box(left, top + high - 2.0, wide, 2.0, ui.Plain),
+        5 | 6 => ui.Box(left, top, 2.0, high, ui.Plain),
+        _ => ui.Box(left, top, wide, high, ui.Sheer(ui.Plain, 0.45)),
+    })
+}
+
+// Where writing goes on, by its column and its row in sight.
+pub fn pen(self: Shell) -> (Int, Int) {
+    let (x, y) = self.term.at()
+    (x, y + self.up)
+}
+
+fn picture(l: term.Line, columns: Int, size: Float) -> ui.Picture {
+    let (high, wide) = (tall(size), letter(size))
+    let n = columns.min(l.cells.len())
+    let mut out: List[ui.Shape] = []
+    // the grounds first, as letters can reach out of their cells
+    let mut x = 0
+    while x < n {
+        let look = l.looks[x]
+        let mut end = x + 1
+        while end < n && l.looks[end] == look { end = end + 1 }
+        if let Some(under) = ground_of(look) { out.push(ui.Box(x.to_float() * wide, 0.0, (end - x).to_float() * wide, high, under)) }
+        x = end
+    }
+    x = 0
+    while x < n {
+        let (c, look) = (l.cells[x], l.looks[x])
+        let lined = term.is(look, term.under()) || term.is(look, term.struck())
+        if c == -1 || (c == 0 || c == 32) && !lined {
+            x = x + 1
+            continue
+        }
+        // letters that are as wide as they should be go together, and any other
+        // stands alone in its place
+        let mut end = x + 1
+        if is_even(c) {
+            while end < n && l.looks[end] == look && is_even(l.cells[end]) { end = end + 1 }
+        } else if end < n && l.cells[end] == -1 { end = end + 1 }
+        let mut words = ""
+        for k in x..<end { words = words + term.written(l.cells[k]) }
+        let ink = ink_of(look)
+        let left = x.to_float() * wide
+        if !term.is(look, term.hidden()) {
+            let text = words.trim()
+            if text != "" {
+                let before = words.len() - "{words}.".trim().len() + 1
+                out.push(ui.Coded(left + before.to_float() * wide, high / 2.0, text, size, term.is(look, term.bold()), term.is(look, term.italic()), ui.Beside, ink))
+            }
+        }
+        let long = (end - x).to_float() * wide
+        if term.is(look, term.under()) { out.push(ui.Box(left, high - 2.0, long, 1.0, ink)) }
+        if term.is(look, term.struck()) { out.push(ui.Box(left, high / 2.0, long, 1.0, ink)) }
+        x = end
+    }
+    ui.picture(columns.to_float() * wide, high, out)
+}
+
+// Whether the font of the app has it, as wide as all others: Latin, Greek and
+// Cyrillic letters, and lines to draw with.
+fn is_even(c: Int) -> Bool { c >= 0 && c < 0x250 || c >= 0x370 && c < 0x530 || c >= 0x2010 && c < 0x2027 || c >= 0x2500 && c < 0x25a0 }
+
+fn ink_of(look: Int) -> ui.Ink {
+    let turned = term.is(look, term.turned())
+    let n = if turned { term.ground(look) } else { term.ink(look) }
+    let own = if n == 0 { if turned { ui.Paper } else { ui.Plain } } else { colour(n) }
+    if term.is(look, term.dim()) { ui.Sheer(own, 0.55) } else { own }
+}
+
+fn ground_of(look: Int) -> Option[ui.Ink] {
+    let turned = term.is(look, term.turned())
+    let n = if turned { term.ink(look) } else { term.ground(look) }
+    match n {
+        0 => if turned { Some(ui.Plain) } else { None },
+        // black and white under a text are shades of the paper, in both styles
+        1 => if turned { Some(colour(n)) } else { Some(ui.Sheer(ui.Grey, 0.3)) },
+        8 | 16 => if turned { Some(colour(n)) } else { Some(ui.Sheer(ui.Grey, 0.5)) },
+        _ => Some(colour(n)),
+    }
+}
+
+// One of the 256 colours, or any. The first 16 are the system's, which can be
+// read on light and on dark paper.
+fn colour(n: Int) -> ui.Ink {
+    if n >= 1 << 24 { return ui.Rgb((n >> 16) & 255, (n >> 8) & 255, n & 255) }
+    match n - 1 {
+        0 => ui.Sheer(ui.Plain, 0.65),
+        1 | 9 => ui.Red,
+        2 | 10 => ui.Green,
+        3 => ui.Orange,
+        11 => ui.Yellow,
+        4 | 12 => ui.Blue,
+        5 => ui.Purple,
+        13 => ui.Pink,
+        6 | 14 => ui.Teal,
+        7 => ui.Sheer(ui.Plain, 0.85),
+        8 => ui.Grey,
+        15 => ui.Plain,
+        k => if k >= 232 {
+            let g = 8 + (k - 232) * 10
+            ui.Rgb(g, g, g)
+        } else {
+            let part = |v: Int| if v == 0 { 0 } else { 55 + v * 40 }
+            ui.Rgb(part((k - 16) / 36), part((k - 16) / 6 % 6), part((k - 16) % 6))
+        },
+    }
+}
+
+// ---------- tests ----------
+
+test "what is read stays while more is written" {
+    let mut s = new(1, "/", 10, 3)
+    for i in 0..<10 { s.feed("{i}\r\n".to_bytes()) }
+    assert_eq((s.up, s.line_in(0)), (0, 8))
+    s.scroll(-4)
+    assert_eq(s.line_in(0), 4)
+    s.feed("x\r\ny\r\n".to_bytes())
+    assert_eq(s.line_in(0), 4)
+    s.scroll(-100)
+    assert_eq(s.line_in(0), 0)
+    s.from = (2, 0)
+    s.to = (3, 1)
+    assert_eq(s.selected(), "2\n3")
+    s.scroll(100)
+    assert_eq(s.up, 0)
+}
+
+test "a line is drawn in as few pieces as it can be" {
+    let mut s = new(1, "/", 20, 1)
+    s.feed("  ab \u{1b}[31mcd\u{1b}[m 漢x\u{1b}[7m \u{1b}[m".to_bytes())
+    s.prepare(10.0)
+    let mut out: List[ui.Shape] = []
+    s.draw(0.0, 0.0, true, mut out)
+    let line = "{out[0]}"
+    for w in ["ab", "cd", "x"] { assert(line.contains(w)) }
+    // the pen stands after it
+    assert_eq(s.pen(), (12, 0))
+    assert_eq(out.len(), 2)
+}
+
+test "colours by number" {
+    assert_eq(colour(17), ui.Rgb(0, 0, 0))
+    assert_eq(colour(197), ui.Rgb(255, 0, 0))
+    assert_eq(colour(256), ui.Rgb(238, 238, 238))
+}

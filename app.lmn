@@ -15,6 +15,7 @@ use json
 use paint
 use pulls
 use sheet
+use shell
 use time
 use torn
 use ui
@@ -144,6 +145,27 @@ pub struct App {
     // is there
     seeking: Bool,
     reveal: Bool,
+    // where the folder is
+    path: Str,
+    // the canvas's size without the bar, of which `area` is what the terminals
+    // leave; those, which one shows, how many there were, whether they are
+    // shown, how high, and whether they have the keys
+    room: (Float, Float),
+    shells: List[shell.Shell],
+    shell: Int,
+    shells_ever: Int,
+    low: Bool,
+    low_tall: Float,
+    typing: Bool,
+    // what the field that takes the terminal's keys holds, what it held before
+    // it was emptied, and a text in it that may be pasted
+    typed: Str,
+    typed_was: Str,
+    maybe: Str,
+    // the keys that came after it
+    later: Str,
+    // what a turn of the wheel left of a line
+    wheel: Float,
     // what the worker is to do, in order
     pub asks: List[Ask],
 }
@@ -236,6 +258,11 @@ enum Drag {
     Nothing,
     Selecting,
     Strip,
+    // the edge between the text and the terminals
+    Edge,
+    // in a terminal; or a program in it hears of the pointer
+    Marking,
+    Pointing,
 }
 
 // What a tab is of.
@@ -312,7 +339,18 @@ pub struct Commit {
     pub anyway: Bool,
 }
 
+// What a terminal is to do.
+pub enum ToShell {
+    // a shell in a folder, on so many columns and rows
+    Start(Str, Int, Int),
+    Hear(Str),
+    Fit(Int, Int),
+    End,
+}
+
 pub enum Ask {
+    // one that is not to wait for the others
+    Shell(Int, ToShell),
     AskFolder,
     // another folder of the repository; and this one again, with one that it needs
     Enter(Str),
@@ -384,6 +422,18 @@ pub enum Ask {
 
 pub enum Msg {
     In(ui.Input),
+    // where the folder is that was opened
+    At(Str),
+    // the terminals, or back from them; another one; to the next; and to be
+    // rid of one
+    ToTerminal,
+    NewTerminal,
+    TerminalBy(Int),
+    ShowTerminal(Int),
+    CloseTerminal(Int),
+    // what one wrote, and the status it ended with, or why there is none
+    Wrote(Int, Bytes),
+    Ended(Int, Result[Int, Str]),
     Go(Int),
     Show(Side),
     Query(Str),
@@ -633,6 +683,19 @@ pub fn first() -> App {
         sending: None,
         seeking: false,
         reveal: false,
+        path: "",
+        room: (900.0, 600.0),
+        shells: [],
+        shell: 0,
+        shells_ever: 0,
+        low: false,
+        low_tall: 260.0,
+        typing: false,
+        typed: "",
+        typed_was: "",
+        maybe: "",
+        later: "",
+        wheel: 0.0,
         asks: [],
     }
 }
@@ -1316,7 +1379,7 @@ fn start(a: App) -> List[ui.Shape] {
         line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
         ui.Box(x, y, wide, tall, ui.Accent),
         line(y + tall / 2.0, "Open Folder…", ui.Rgb(255, 255, 255)),
-        line(y + tall + 34.0, "It only writes the files you save. It runs no other program and has no network.", ui.Faint),
+        line(y + tall + 34.0, "It only writes what you save, commit or make. What you type in its terminal runs as you.", ui.Faint),
     ]
     if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
     out
@@ -1422,10 +1485,10 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Undo", "Z", undoable(a).is_some() || (a.drafts.get(path).map(|d| d.can_undo()) ?? false), Undo),
             c("Redo", "shift+Z", a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
             line,
-            c("Cut", "X", free, Cut),
+            c("Cut", "X", free && !a.typing, Cut),
             c("Copy", "C", chosen_text(a) != "", Copy),
-            c("Paste", "V", free, PasteHere),
-            c("Select All", "A", tab, Everything),
+            c("Paste", "V", free || a.typing, PasteHere),
+            c("Select All", "A", tab && !a.typing, Everything),
             line,
             c("Find", "F", tab, Find),
             c("Find Next", "G", a.matches.len() > 0, FindNext),
@@ -1448,6 +1511,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Source Control", "alt+G", a.side == Source && !a.hidden, Show(Source)),
             tick("Agents", "alt+A", a.side == Side.Agents && !a.hidden, Show(Side.Agents)),
             tick("Primary Side Bar", "B", !a.hidden, ToggleSide),
+            Command { title: "Terminal", keys: "J", on: a.helped && folder, ticked: Some(a.low), does: Some(ToTerminal) },
             line,
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
@@ -1500,6 +1564,13 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Next One That Waits", "alt+W", a.agents.any(|x| x.state == agents.State.Waiting), NextWaiting),
             line,
             Command { title: "Notify When One Waits", keys: "", on: a.helped, ticked: Some(a.helped && a.notifies), does: Some(Notifies) },
+        ]),
+        ("Terminal", [
+            c("New Terminal", "alt+J", a.helped && folder, NewTerminal),
+            c("Next Terminal", "", a.shells.len() > 1, TerminalBy(1)),
+            c("Previous Terminal", "", a.shells.len() > 1, TerminalBy(-1)),
+            line,
+            c("Close Terminal", "", a.low && a.shells.len() > 0, CloseTerminal(a.shell)),
         ]),
         ("Go", [
             c("Go to Line…", "=:", tab, Quick(":")),
@@ -1935,7 +2006,7 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
 fn branch_words(a: App) -> Str { branch_name(a) + (a.up.map(|u| "{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}") ?? "") }
 
 fn draw_bar(a: App, mut out: List[ui.Shape]) {
-    let (w, y) = a.area
+    let (w, y) = a.room
     let middle = y + bar() / 2.0
     out.push(ui.Box(0.0, y, w, bar(), ui.Paper))
     out.push(ui.Box(0.0, y, w, bar(), ui.Sheer(ui.Grey, 0.12)))
@@ -1960,6 +2031,7 @@ pub fn board(a: App) -> List[ui.Shape] {
         None => nothing_open(a),
     }
     if paged(a) != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
+    draw_shells(a, mut out)
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
     out
@@ -1969,7 +2041,7 @@ pub fn board(a: App) -> List[ui.Shape] {
 fn nothing_open(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
     let mut out = [ui.Box(0.0, 0.0, w, h, ui.Paper)]
-    let keys = [("Show All Commands", "⇧⌘P"), ("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Source Control", "⌥⌘G"), ("Toggle Side Bar", "⌘B")]
+    let keys = [("Show All Commands", "⇧⌘P"), ("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Source Control", "⌥⌘G"), ("Terminal", "⌘J"), ("Toggle Side Bar", "⌘B")]
     for (i, (text, k)) in keys.with_index() {
         let y = h * 0.35 + i.to_float() * 30.0
         out.push(ui.Words(w / 2.0 - 10.0, y, text, 13.0, ui.Before, ui.Faint))
@@ -2184,6 +2256,7 @@ fn in_sight(h: Float, o: Over) -> Int {
 }
 
 fn field(a: App) -> Option[ui.Edit] {
+    if types_in_shell(a) { return shell_field(a) }
     let o = a.over?
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
@@ -3506,6 +3579,7 @@ fn selection(a: App) -> Option[Str] {
 }
 
 fn chosen_text(a: App) -> Str {
+    if a.typing { return a.shells.get(a.shell).map(|s| s.selected()) ?? "" }
     if only_page(a) || a.tabs.get(a.at).flat_map(|t| t.selected).map(|s| s.from == s.to) ?? true { "" } else { selection(a) ?? "" }
 }
 
@@ -3654,7 +3728,8 @@ fn tab_by(mut a: App, by: Int) {
 
 fn hear(mut a: App, what: ui.Input) {
     if let ui.Sized(w, h) = what {
-        a.area = (w, h - bar())
+        a.room = (w, h - bar())
+        fit(mut a)
         return
     }
     if a.name == "" && a.tabs.is_empty() {
@@ -3664,6 +3739,7 @@ fn hear(mut a: App, what: ui.Input) {
         }
         return
     }
+    if shell_hears(mut a, what) { return }
     if let Some(o) = a.over {
         match what {
             ui.Edited(text, from, to) => {
@@ -3685,7 +3761,7 @@ fn hear(mut a: App, what: ui.Input) {
             _ => {},
         }
     }
-    if let ui.Down(x, y, _, _) = what && y >= a.area.1 {
+    if let ui.Down(x, y, _, _) = what && y >= a.room.1 {
         if x < 12.0 + branch_name(a).len().to_float() * 6.6 {
             return act_on(mut a, if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) })
         }
@@ -3734,7 +3810,7 @@ fn hear(mut a: App, what: ui.Input) {
                 }
             },
             Strip => along(mut a, y),
-            Nothing => {},
+            _ => {},
         },
         ui.Up(..) => { a.drag = Nothing },
         ui.Pressed(k, held) => key(mut a, k, held),
@@ -3877,6 +3953,7 @@ pub fn step(mut a: App, m: Msg) {
     }
     if !same || a.over.is_none() && a.matches.len() > 0 { match_again(mut a) }
     prepare(mut a)
+    prepare_shells(mut a)
 }
 
 // The agents are looked at while something of them is shown, or to notify.
@@ -3904,6 +3981,26 @@ fn watch(mut a: App) {
 fn act_on(mut a: App, m: Msg) {
     match m {
         In(what) => hear(mut a, what),
+        At(path) => { a.path = path },
+        ToTerminal => to_terminal(mut a),
+        NewTerminal => new_shell(mut a),
+        TerminalBy(by) => if a.shells.len() > 0 { show_shell(mut a, (a.shell + by + a.shells.len()) % a.shells.len()) },
+        ShowTerminal(i) => show_shell(mut a, i),
+        CloseTerminal(i) => if let Some(s) = a.shells.get(i) {
+            a.asks.push(Shell(s.id, End))
+            drop_shell(mut a, i)
+        },
+        Wrote(id, some) => if let Some(i) = shell_at(a, id) {
+            a.shells[i].feed(some)
+            if a.shells[i].term.replies != "" {
+                a.asks.push(Shell(id, Hear(a.shells[i].term.replies)))
+                a.shells[i].term.replies = ""
+            }
+        },
+        Ended(id, how) => if let Some(i) = shell_at(a, id) {
+            drop_shell(mut a, i)
+            if let Err(why) = how { a.trouble = why }
+        },
         Go(i) => if let Some(p) = a.list.get(i) { act(mut a, p.1) },
         Show(side) => {
             // a second press goes back to the files
@@ -4177,6 +4274,7 @@ fn act_on(mut a: App, m: Msg) {
         Larger => resize(mut a, a.size + 1.0),
         Smaller => resize(mut a, a.size - 1.0),
         Zoom => resize(mut a, 12.5),
+        Copy if a.typing => a.asks.push(ToClipboard(chosen_text(a))),
         Copy => if chosen_text(a) != "" { a.asks.push(ToClipboard(chosen_text(a))) },
         Cut => {
             let some = chosen_text(a)
@@ -4186,6 +4284,8 @@ fn act_on(mut a: App, m: Msg) {
             if some != "" { a.asks.push(ToClipboard(some)) }
         },
         PasteHere => a.asks.push(Paste),
+        Pasted(text) if a.typing || a.maybe != "" => paste_in_shell(mut a, text),
+        Pasted("") => {},
         Pasted(text) => changing(mut a, |mut d: edit.Draft| d.write(text)),
         // of a conflict that was settled
         Undo if a.tabs.get(a.at).map(|t| is_torn(t.of)) == Some(true) => if let Some((path, text)) = undoable(a) {
@@ -4280,7 +4380,7 @@ fn act_on(mut a: App, m: Msg) {
         Opened(name, is_repo) => {
             // the conversations stay, as they are of no folder
             let tabs = a.tabs.filter(|t| is_talk(t.of))
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, awaited: a.awaited, watched: a.watched, talked: a.talked, reveal: a.seeking }
+            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, awaited: a.awaited, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -4500,6 +4600,337 @@ fn resize(mut a: App, to: Float) {
         a.tabs[i].top = row * draw.frame(1.0, 1.0, size, true, false, 1, 0).tall
     }
     a.size = size
+}
+
+// ---------- the terminals ----------
+
+fn shell_at(a: App, id: Int) -> Option[Int] { a.shells.with_index().find(|p| p.1.id == id).map(|p| p.0) }
+
+// The strip over a terminal, with the names of all.
+fn lid() -> Float { 26.0 }
+
+// Where the letters begin, from the left.
+fn inset() -> Float { 10.0 }
+
+// How much of the window the terminals have.
+fn low(a: App) -> Float { if a.low { within(a.low_tall - 80.0, greater(a.room.1 - 180.0, 0.0)) + 80.0 } else { 0.0 } }
+
+fn shell_size(a: App) -> (Int, Int) {
+    (((a.room.0 - inset() * 1.5) / shell.letter(a.size)).to_int().max(2), ((low(a) - lid() - 4.0) / shell.tall(a.size)).to_int().max(1))
+}
+
+// Gives the text what the terminals leave, and tells those of their size.
+fn fit(mut a: App) {
+    a.area = (a.room.0, a.room.1 - low(a))
+    if !a.low { return }
+    let (columns, rows) = shell_size(a)
+    for i in 0..<a.shells.len() {
+        if a.shells[i].term.columns != columns || a.shells[i].term.rows != rows {
+            a.shells[i].term.resize(columns, rows)
+            a.shells[i].scroll(0)
+            a.asks.push(Shell(a.shells[i].id, Fit(columns, rows)))
+        }
+    }
+}
+
+fn prepare_shells(mut a: App) {
+    fit(mut a)
+    if a.low && a.shell < a.shells.len() { a.shells[a.shell].prepare(a.size) }
+}
+
+// Gives the terminal the keys, or the text.
+fn turn_to_shell(mut a: App, yes: Bool) {
+    if a.typing == yes { return }
+    a.typing = yes
+    a.maybe = ""
+    a.later = ""
+    if a.shell < a.shells.len() && a.shells[a.shell].term.focus { a.asks.push(Shell(a.shells[a.shell].id, Hear("\u{1b}[{if yes { "I" } else { "O" }}"))) }
+}
+
+// To the terminal, or away from it once the keys are there.
+fn to_terminal(mut a: App) {
+    if a.low && a.typing && a.shells.len() > 0 {
+        turn_to_shell(mut a, false)
+        a.low = false
+    } else if a.shells.is_empty() { new_shell(mut a) } else { show_shell(mut a, a.shell) }
+}
+
+fn show_shell(mut a: App, i: Int) {
+    if i < 0 || i >= a.shells.len() { return }
+    if i != a.shell { turn_to_shell(mut a, false) }
+    a.shell = i
+    a.low = true
+    a.over = None
+    turn_to_shell(mut a, true)
+}
+
+fn new_shell(mut a: App) {
+    if !a.helped || a.path == "" { return }
+    turn_to_shell(mut a, false)
+    a.low = true
+    a.shells_ever = a.shells_ever + 1
+    let (columns, rows) = shell_size(a)
+    a.shells.push(shell.new(a.shells_ever, a.path, columns, rows))
+    a.asks.push(Shell(a.shells_ever, Start(a.path, columns, rows)))
+    show_shell(mut a, a.shells.len() - 1)
+}
+
+fn drop_shell(mut a: App, i: Int) {
+    a.shells = a.shells.take(i) + a.shells.skip(i + 1)
+    if a.shell > i || a.shell >= a.shells.len() { a.shell = (a.shell - 1).max(0) }
+    if a.shells.is_empty() {
+        a.typing = false
+        a.maybe = ""
+        a.later = ""
+        a.low = false
+    }
+}
+
+// The names over a terminal, each with its left side, its width and its number.
+fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
+    let mut out: List[(Float, Float, Str, Int)] = []
+    let mut x = inset() - 6.0
+    // none is so wide that another one has no room
+    let most = (((a.room.0 - 90.0) / greater(a.shells.len().to_float(), 1.0)) / 6.6).to_int() - 5
+    for (i, s) in a.shells.with_index() {
+        let whole = if s.term.title == "" { base(s.at) } else { s.term.title }.chars()
+        let room = most.min(28).max(1)
+        let name = if whole.len() > room { "{whole.take(room - 1).join("")}…" } else { whole.join("") }
+        let wide = (name.chars().len() + 5).to_float() * 6.6
+        out.push((x, wide, name, i))
+        x = x + wide + 2.0
+    }
+    out
+}
+
+fn draw_shells(a: App, mut out: List[ui.Shape]) {
+    if !a.low { return }
+    let (w, y) = a.area
+    let middle = y + lid() / 2.0
+    out.push(ui.Box(0.0, y, w, low(a), ui.Paper))
+    out.push(ui.Box(0.0, y, w, lid(), ui.Sheer(ui.Grey, 0.08)))
+    out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
+    for (x, wide, name, i) in lid_parts(a) {
+        let on = i == a.shell
+        if on { out.push(ui.Box(x, y + lid() - 2.0, wide, 2.0, if a.typing { ui.Accent } else { ui.Grey })) }
+        out.push(ui.Coded(x + 6.6, middle, name, 11.0, false, false, ui.Beside, if on { ui.Plain } else { ui.Faint }))
+        out.push(ui.Words(x + wide - 10.0, middle, "×", 12.0, ui.Around, ui.Faint))
+    }
+    out.push(ui.Words(w - 48.0, middle, "+", 15.0, ui.Around, ui.Plain))
+    out.push(ui.Words(w - 20.0, middle, "⌄", 13.0, ui.Around, ui.Plain))
+    let Some(s) = a.shells.get(a.shell) else { return }
+    let mut inside: List[ui.Shape] = []
+    s.draw(inset(), y + lid() + 2.0, types_in_shell(a), mut inside)
+    out.push(ui.Within(0.0, y + lid(), w, low(a) - lid(), inside))
+    if s.up > 0 {
+        // how far up it is
+        let (room, all) = (low(a) - lid(), s.term.len().to_float())
+        let tall = greater(room * s.term.rows.to_float() / all, 20.0)
+        out.push(ui.Box(w - 7.0, y + lid() + (s.term.past.len() - s.up).to_float() / s.term.past.len().to_float() * (room - tall), 5.0, tall, ui.Sheer(ui.Grey, 0.5)))
+    }
+}
+
+fn types_in_shell(a: App) -> Bool { a.low && a.typing && a.shell < a.shells.len() && !(a.over.map(|o| o.typing || o.title != "") ?? false) }
+
+// The keys of a terminal go through a field, out of sight at its edge: only so
+// come those with Control, and the letters that an input method makes. It holds
+// what is selected, so that the system's own Copy takes it.
+fn shell_field(a: App) -> Option[ui.Edit] {
+    let s = a.shells.get(a.shell)?
+    let y = a.area.1 + lid() + 2.0 + s.pen().1.to_float() * shell.tall(a.size)
+    let text = held_text(a)
+    let named = ["Up", "Down", "Left", "Right", "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"] + (1..<13).map(|n| "F{n}")
+    let e = ui.edit(-4.0, lesser(y, a.room.1 - 16.0), 2.0, 16.0, text, if s.has_selected() { 0 } else { text.len() }, text.len())
+    Some({ e with takes: named + (1..<32).map(|c| c.to_char()) })
+}
+
+fn held_text(a: App) -> Str {
+    let s = a.shells[a.shell]
+    if s.has_selected() { s.selected() } else { a.typed }
+}
+
+// To what runs in the terminal, which is then seen where it writes.
+fn say_to_shell(mut a: App, text: Str) {
+    if text == "" || a.shell >= a.shells.len() { return }
+    a.shells[a.shell].up = 0
+    a.asks.push(Shell(a.shells[a.shell].id, Hear(text)))
+}
+
+// The field was changed: what came to it is what was typed. It goes on being
+// filled, as emptying it can cross with the next letter on its way.
+fn typed_in_shell(mut a: App, text: Str) {
+    let was = held_text(a)
+    if text == was { return }
+    let mut added = ""
+    if a.shells[a.shell].has_selected() {
+        a.typed = text
+        a.shells[a.shell].unselect()
+        added = text
+    } else if a.typed_was != "" && a.typed == "" && text.starts_with(a.typed_was) {
+        added = text.slice(a.typed_was.len(), text.len())
+        a.typed = text
+    } else if text.starts_with(was) {
+        added = text.slice(was.len(), text.len())
+        a.typed = text
+    } else {
+        // a letter that is held down is made another one, as e is é
+        let (old, new) = (was.chars(), text.chars())
+        if new.len() < old.len() || old.take(old.len() - 1) != new.take(old.len() - 1) { return }
+        added = new.skip(old.len() - 1).join("")
+        a.typed = text
+        return say_next(mut a, "\u{7f}{added}")
+    }
+    if a.typed.len() > 2000 {
+        a.typed_was = a.typed
+        a.typed = ""
+    }
+    if added.chars().len() > 1 && a.maybe == "" {
+        // more than a letter can be pasted, and the field may have made one
+        // line of it: the clipboard has it as it is
+        a.maybe = added
+        a.asks.push(Paste)
+    } else { say_next(mut a, added) }
+}
+
+// After what may be pasted, where that is still being found out.
+fn say_next(mut a: App, text: Str) {
+    if a.maybe != "" { a.later = a.later + text } else { say_to_shell(mut a, text) }
+}
+
+fn paste_in_shell(mut a: App, text: Str) {
+    let (some, later) = (a.maybe, a.later)
+    a.maybe = ""
+    a.later = ""
+    if !a.typing || a.shell >= a.shells.len() || some == "" && text == "" { return }
+    say_to_shell(mut a, came(a, some, text) + later)
+}
+
+// What came to the field at once, `some`, as the clipboard's `text` has it.
+fn came(a: App, some: Str, text: Str) -> Str {
+    let term = a.shells[a.shell].term
+    let bare = |s: Str| s.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "").replace("\u{2028}", "")
+    if some == "" || bare(some) == bare(text) { return term.pasted(text) }
+    // what was typed after it, before the clipboard was read
+    if bare(text) != "" && bare(some).starts_with(bare(text)) {
+        return term.pasted(text) + bare(some).slice(bare(text).len(), bare(some).len())
+    }
+    some
+}
+
+// The cell of the terminal under a point: its column and its row in sight.
+fn cell_at(a: App, x: Float, y: Float) -> (Int, Int) {
+    let row = (y - a.area.1 - lid() - 2.0) / shell.tall(a.size)
+    (((x - inset()) / shell.letter(a.size) + 0.5).to_int(), if row < 0.0 { -1 } else { row.to_int() })
+}
+
+// Takes what is for the terminals; false for anything else.
+fn shell_hears(mut a: App, what: ui.Input) -> Bool {
+    if !a.low { return false }
+    let top = a.area.1
+    match what {
+        ui.Down(x, y, times, held) => {
+            if y >= a.room.1 { return false }
+            if y < top + 3.0 && y >= top - 3.0 {
+                a.drag = Edge
+                return true
+            }
+            if y < top {
+                turn_to_shell(mut a, false)
+                return false
+            }
+            if a.over.is_some() { a.over = None }
+            if y < top + lid() {
+                if x >= a.room.0 - 34.0 {
+                    turn_to_shell(mut a, false)
+                    a.low = false
+                } else if x >= a.room.0 - 62.0 { new_shell(mut a) } else if let Some((left, wide, _, i)) = lid_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
+                    act_on(mut a, if x >= left + wide - 18.0 { CloseTerminal(i) } else { ShowTerminal(i) })
+                } else { turn_to_shell(mut a, true) }
+                return true
+            }
+            turn_to_shell(mut a, true)
+            if a.shell >= a.shells.len() { return true }
+            let (column, row) = cell_at(a, x, y)
+            let s = a.shells[a.shell]
+            // a program that wants the pointer has it, but for with ⇧ or ⌥
+            if !held.shift && !held.alt && let Some(t) = s.term.pointed(0, ((x - inset()) / shell.letter(a.size)).to_int(), row, true) {
+                a.shells[a.shell].unselect()
+                a.drag = Pointing
+                say_to_shell(mut a, t)
+                return true
+            }
+            let at = (s.line_in(row.max(0)), column.max(0))
+            if times >= 3 {
+                a.shells[a.shell].from = (at.0, 0)
+                a.shells[a.shell].to = (at.0, s.term.columns)
+            } else if times == 2 {
+                let (from, to) = s.term.word((at.0, ((x - inset()) / shell.letter(a.size)).to_int().max(0)))
+                a.shells[a.shell].from = from
+                a.shells[a.shell].to = to
+            } else {
+                if !held.shift { a.shells[a.shell].from = at }
+                a.shells[a.shell].to = at
+                a.drag = Marking
+            }
+            true
+        },
+        ui.Moved(x, y) => {
+            match a.drag {
+                Edge => { a.low_tall = greater(a.room.1 - y, 80.0) },
+                Marking => if a.shell < a.shells.len() {
+                    if y < top + lid() { a.shells[a.shell].scroll(-1) }
+                    if y > a.room.1 { a.shells[a.shell].scroll(1) }
+                    let (column, row) = cell_at(a, x, y)
+                    let s = a.shells[a.shell]
+                    a.shells[a.shell].to = (s.line_in(row.max(0).min(s.term.rows - 1)), column.max(0).min(s.term.columns))
+                },
+                Pointing => if a.shell < a.shells.len() && let Some(t) = a.shells[a.shell].term.pointed(32, ((x - inset()) / shell.letter(a.size)).to_int(), cell_at(a, x, y).1, true) { say_to_shell(mut a, t) },
+                _ => { return false },
+            }
+            true
+        },
+        ui.Up(x, y) => {
+            match a.drag {
+                Pointing => if a.shell < a.shells.len() && let Some(t) = a.shells[a.shell].term.pointed(0, ((x - inset()) / shell.letter(a.size)).to_int(), cell_at(a, x, y).1, false) { say_to_shell(mut a, t) },
+                Edge | Marking => {},
+                _ => { return false },
+            }
+            a.drag = Nothing
+            true
+        },
+        // the wheel does not say where it is: it goes with the keys
+        ui.Wheel(_, dy) if types_in_shell(a) => {
+            a.wheel = a.wheel + dy / shell.tall(a.size)
+            let lines = a.wheel.to_int()
+            a.wheel = a.wheel - lines.to_float()
+            if lines == 0 { return true }
+            let t = a.shells[a.shell].term
+            let (x, y) = t.at()
+            if let Some(one) = t.pointed(if lines < 0 { 64 } else { 65 }, x, y, true) {
+                say_to_shell(mut a, (0..<lines.abs().min(20)).map(|_| one).join(""))
+            } else if t.is_full() {
+                // to a program that knows no wheel it is the arrows
+                let one = t.key(if lines < 0 { "Up" } else { "Down" }, false, false, false) ?? ""
+                say_to_shell(mut a, (0..<lines.abs().min(20)).map(|_| one).join(""))
+            } else { a.shells[a.shell].scroll(lines) }
+            true
+        },
+        ui.Edited(text, _, _) if types_in_shell(a) => {
+            typed_in_shell(mut a, text)
+            true
+        },
+        ui.Pressed(k, held) if types_in_shell(a) => {
+            let page = a.shells[a.shell].term.rows - 1
+            if held.shift && (k == "PageUp" || k == "PageDown") && !a.shells[a.shell].term.is_full() {
+                a.shells[a.shell].scroll(if k == "PageUp" { -page } else { page })
+            } else if let Some(t) = a.shells[a.shell].term.key(k, held.shift, held.alt, held.command) {
+                a.shells[a.shell].unselect()
+                say_next(mut a, t)
+            }
+            true
+        },
+        _ => false,
+    }
 }
 
 // ---------- tests ----------
@@ -5478,4 +5909,134 @@ test "who changed each line" {
     assert(t.state.asks.any(|k| if let WhoWrote(_, "abd", _, _) = k { true } else { false }))
     t.tell(Names)
     assert(!"{board(t.state)}".contains("Ann"))
+}
+
+// What the terminals were asked for since the last look, all of it.
+fn told_shells(mut t: ui.Trial[App, Msg]) -> List[(Int, ToShell)] {
+    let some = t.state.asks.flat_map(|x| if let Shell(id, what) = x { [(id, what)] } else { [] })
+    t.state.asks = []
+    some
+}
+
+fn with_shell() -> ui.Trial[App, Msg] {
+    let mut t = opened()
+    t.tell(At("/src/demo"))
+    t.tell(Helped(true))
+    hears(mut t, ui.Sized(915.0, 624.0))
+    assert(t.menu("Terminal"))
+    t
+}
+
+test "a terminal opens under the text, takes the keys and goes" {
+    let mut t = with_shell()
+    assert_eq(told_shells(mut t), [(1, Start("/src/demo", 120, 14))])
+    assert_eq(t.state.area, (915.0, 340.0))
+    // what is typed comes to a field, and only what is new in it goes on
+    let types = |mut t: ui.Trial[App, Msg], s: Str| hears(mut t, ui.Edited(s, s.len(), s.len()))
+    types(mut t, "l")
+    types(mut t, "ls")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    hears(mut t, ui.Pressed("\u{3}", no_keys()))
+    types(mut t, "lsé")
+    types(mut t, "lsè")
+    types(mut t, "l")
+    assert_eq(told_shells(mut t).map(|x| x.1), [Hear("l"), Hear("s"), Hear("\r"), Hear("\u{3}"), Hear("é"), Hear("\u{7f}è")])
+    t.tell(Wrote(1, "hello there\r\n\u{1b}[6n".to_bytes()))
+    assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[2;1R"))])
+    // a press on the text gives it the keys, and ⌘J brings them back
+    hears(mut t, ui.Down(100.0, 100.0, 1, no_keys()))
+    assert(!t.state.typing && t.state.low)
+    assert(t.menu("Terminal"))
+    assert(t.state.typing)
+    assert(t.menu("Terminal"))
+    assert(!t.state.low)
+    assert_eq(t.state.area, (915.0, 600.0))
+    assert(t.menu("Terminal"))
+    // another folder leaves it as it is
+    t.tell(Opened("other", false))
+    t.tell(At("/src/other"))
+    assert(t.state.low && t.state.shells[0].at == "/src/demo")
+    assert(t.menu("New Terminal"))
+    assert_eq(told_shells(mut t).last(), Some((2, Start("/src/other", 120, 14))))
+    assert(t.menu("Previous Terminal"))
+    t.tell(Ended(1, Ok(0)))
+    assert_eq((t.state.shells.len(), t.state.shell, t.state.low), (1, 0, true))
+    assert(t.menu("Close Terminal"))
+    assert_eq(told_shells(mut t), [(2, End)])
+    assert(!t.state.low && !t.state.typing)
+    // one that is gone is not heard any more
+    t.tell(Wrote(2, "x".to_bytes()))
+    t.tell(Ended(2, Err("stopped")))
+    assert_eq(t.state.trouble, "")
+}
+
+test "a terminal's text is selected, copied, and pasted into" {
+    let mut t = with_shell()
+    t.tell(Wrote(1, "one two\r\nthree\u{1b}[?2004h".to_bytes()))
+    let top = 340.0 + 26.0 + 2.0
+    hears(mut t, ui.Down(10.0 + 4.0 * 7.5, top + 5.0, 1, no_keys()))
+    hears(mut t, ui.Moved(10.0 + 3.0 * 7.5, top + 20.0))
+    hears(mut t, ui.Up(10.0 + 3.0 * 7.5, top + 20.0))
+    assert_eq(chosen_text(t.state), "two\nthr")
+    // the field holds it for the system's own Copy
+    assert_eq(field(t.state).map(|e| (e.text, e.from, e.to)), Some(("two\nthr", 0, 7)))
+    assert(t.menu("Copy"))
+    assert(t.state.asks.contains(ToClipboard("two\nthr")))
+    hears(mut t, ui.Down(10.0 + 5.0 * 7.5, top + 5.0, 2, no_keys()))
+    assert_eq(chosen_text(t.state), "two")
+    // what is typed then is not a part of it
+    let _ = told_shells(mut t)
+    hears(mut t, ui.Edited("x", 1, 1))
+    assert_eq(chosen_text(t.state), "")
+    assert_eq(told_shells(mut t), [(1, Hear("x"))])
+    // the field makes one line of what is pasted, and the clipboard has it whole
+    hears(mut t, ui.Edited("xa b", 4, 4))
+    assert_eq(t.state.asks.filter(|x| x == Paste).len(), 1)
+    t.tell(Pasted("a\nb"))
+    assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[200~a\rb\u{1b}[201~"))])
+    // an input method makes more than a letter too
+    hears(mut t, ui.Edited("xa b漢字", 10, 10))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    t.tell(Pasted("a\nb"))
+    assert_eq(told_shells(mut t), [(1, Hear("漢字\r"))])
+    assert(t.menu("Paste"))
+    t.tell(Pasted("c"))
+    assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[200~c\u{1b}[201~"))])
+    // letters that come together are not lost where the clipboard has no text
+    hears(mut t, ui.Edited("xa b漢字ls", 12, 12))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    t.tell(Pasted(""))
+    assert_eq(told_shells(mut t), [(1, Hear("ls\r"))])
+    t.tell(Pasted(""))
+    assert_eq(told_shells(mut t), [])
+    // nor is Enter, pressed before the clipboard was read
+    hears(mut t, ui.Edited("xa b漢字lspwd", 15, 15))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    t.tell(Pasted("pwd"))
+    assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[200~pwd\u{1b}[201~\r"))])
+}
+
+test "a terminal scrolls, grows, and passes the pointer on" {
+    let mut t = with_shell()
+    let _ = told_shells(mut t)
+    for i in 0..<50 { t.tell(Wrote(1, "{i}\r\n".to_bytes())) }
+    hears(mut t, ui.Wheel(0.0, -80.0))
+    assert_eq(t.state.shells[0].up, 5)
+    // its upper edge can be drawn
+    hears(mut t, ui.Down(300.0, 340.0, 1, no_keys()))
+    hears(mut t, ui.Moved(300.0, 240.0))
+    hears(mut t, ui.Up(300.0, 240.0))
+    assert_eq(t.state.area, (915.0, 240.0))
+    assert_eq(told_shells(mut t), [(1, Fit(120, 20))])
+    hears(mut t, ui.Pressed("a", no_keys()))
+    assert_eq(t.state.shells[0].up, 0)
+    t.tell(Wrote(1, "\u{1b}[?1049h\u{1b}[?1000;1006h".to_bytes()))
+    let _ = told_shells(mut t)
+    hears(mut t, ui.Down(11.0, 269.0, 1, no_keys()))
+    hears(mut t, ui.Up(11.0, 269.0))
+    hears(mut t, ui.Wheel(0.0, 32.0))
+    assert_eq(told_shells(mut t).map(|x| x.1), [Hear("\u{1b}[<0;1;1M"), Hear("\u{1b}[<0;1;1m"), Hear("\u{1b}[<65;1;20M\u{1b}[<65;1;20M")])
+    // the palette has the keys while it is there
+    t.tell(Quick(">"))
+    assert(!types_in_shell(t.state) && field(t.state).is_some())
 }

@@ -4,20 +4,26 @@
 // system's sandbox: what holds it is that it may start only the programs it was
 // granted, and does only what is listed in `answer`.
 //
-//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant exec=./notify --grant exec=git --grant exec=gh -- SCRATCH
+//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant exec=./notify --grant exec=git --grant exec=gh --grant exec=./seat --grant foreign=c -- SCRATCH
 //
 // It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
 // program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
-// a notification. SCRATCH is a folder of its own, for texts that a program
+// a notification. `seat TERMINAL FOLDER` is the user's shell in a terminal
+// (seat.lmn), and `foreign` is for termwork.lmn alone, to make the terminal.
+// What is typed there can start anything, so what holds the rest to the list
+// does not hold that. SCRATCH is a folder of its own, for texts that a program
 // reads from a file.
 use errands
 use gitwork
 use hubwork
 use json
 use replies
+use termwork
 
 struct Hands {
     exec: Exec,
+    // C, to make terminals
+    c: Foreign,
     // the whole disk, only to read
     disk: Fs,
     // the scratch folder, by its path
@@ -25,7 +31,7 @@ struct Hands {
 }
 
 // What it does. Whatever is not here can't be asked for.
-fn answer(h: Hands, what: Str, ask: json.Value, say: fn(json.Value)) -> Result[json.Value, Str] {
+fn answer(h: Hands, what: Str, ask: json.Value, hear: Chan[json.Value], say: fn(json.Value)) -> Result[json.Value, Str] {
     match what {
         "notify" => {
             let r = h.exec.run("./notify", [text(ask, "title"), text(ask, "text")]).map_error(|e| e.message())?
@@ -33,6 +39,7 @@ fn answer(h: Hands, what: Str, ask: json.Value, say: fn(json.Value)) -> Result[j
         },
         "git" => gitwork.answer(h.exec, h.disk, h.scratch, ask, |s| say(json.Value.Str(s))),
         "hub" => hubwork.answer(h.exec, h.scratch, ask, |s| say(json.Value.Str(s))),
+        "terminal" => termwork.answer(h.exec, h.c, ask, hear, |s| say(json.Value.Str(s))),
         "agent" => replies.reply(h.exec, ask),
         _ => Err("it does not know how to {what}"),
     }
@@ -47,10 +54,10 @@ fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ??
 fn main(root: Root) -> Result[(), Str] {
     let scratch = root.args().get(0) ?? ""
     if !scratch.starts_with("/") { return Err("it is started by Limen Code") }
-    let h = Hands { exec: root.exec, disk: root.fs.read_only(), scratch: (scratch, root.fs.under(scratch.slice(1, scratch.len()))) }
+    let h = Hands { exec: root.exec, c: root.foreign, disk: root.fs.read_only(), scratch: (scratch, root.fs.under(scratch.slice(1, scratch.len()))) }
     let out = root.stdout
-    // what goes on, and how to stop it
-    let going: Shared[Map[Int, (Str, Chan[()])]] = shared(map())
+    // what goes on, how to stop it, and what is said to it
+    let going: Shared[Map[Int, (Str, Chan[()], Chan[json.Value])]] = shared(map())
     // nobody reads any more once the window is closed
     let heard = shared(true)
     let tell = |fields: List[(Str, json.Value)]| if heard.get() { out.print(errands.line(fields)) }
@@ -60,19 +67,30 @@ fn main(root: Root) -> Result[(), Str] {
             let Ok(v) = json.parse(s) else { continue }
             let Some(id) = v.get("id").flat_map(|x| x.as_int()) else { continue }
             if v.get("stop").is_some() {
-                if let Some((_, stop)) = take(going, id) { stop.close() }
+                if let Some(t) = take(going, id) { t.1.close() }
+                continue
+            }
+            if let Some(x) = v.get("hear") {
+                // one that does not listen holds up none of the others
+                if let Some(t) = going.get().get(id) {
+                    select {
+                        t.2.send(x) => {},
+                        _ => {},
+                    }
+                }
                 continue
             }
             let what = text(v, "do")
             let stop: Chan[()] = channel(0)
+            let hear: Chan[json.Value] = channel(4096)
             let _ = going.update(|m| {
                 let mut m = m
-                m[id] = (what, stop)
+                m[id] = (what, stop, hear)
                 m
             })
             g.go(|| {
                 let done = group r until stop.recv() {
-                    r.go(|| answer(h, what, v, |x| tell([("id", json.Value.Int(id)), ("out", x)])))
+                    r.go(|| answer(h, what, v, hear, |x| tell([("id", json.Value.Int(id)), ("out", x)])))
                 }
                 let _ = take(going, id)
                 match done.get(0) {
@@ -83,8 +101,8 @@ fn main(root: Root) -> Result[(), Str] {
             })
         }
         heard.set(false)
-        for (id, (what, _)) in going.get().entries() {
-            if !stays(what) && let Some((_, stop)) = take(going, id) { stop.close() }
+        for (id, (what, stop, _)) in going.get().entries() {
+            if !stays(what) && take(going, id).is_some() { stop.close() }
         }
     }
     Ok(())
@@ -92,7 +110,7 @@ fn main(root: Root) -> Result[(), Str] {
 
 // Takes one out. Only the loop that reads closes what it gets here, so none is
 // closed twice.
-fn take(going: Shared[Map[Int, (Str, Chan[()])]], id: Int) -> Option[(Str, Chan[()])] {
+fn take(going: Shared[Map[Int, (Str, Chan[()], Chan[json.Value])]], id: Int) -> Option[(Str, Chan[()], Chan[json.Value])] {
     let found = going.get().get(id)
     let _ = going.update(|m| {
         let mut m = m

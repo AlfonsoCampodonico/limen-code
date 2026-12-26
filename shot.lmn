@@ -6,6 +6,8 @@
 // A step is a command's title ("Side by Side"), a line of the sidebar by its
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
+// "Terminal" shows one with no program in it, and "wrote PATH" has a file of the
+// folder written there, as a program would.
 // With "helped" git itself does its part, given --grant exec=git too, and gh with exec=gh.
 // Folders of agents are given as to the app: --grant folder=codex=DIR:ro
 use agents
@@ -38,7 +40,7 @@ fn main(root: Root) -> Result[(), Str] {
     } else { None }
     let mut a = app.first()
     app.step(mut a, app.Msg.In(ui.Sized(w, h)))
-    if tell.is_some() { app.step(mut a, app.Msg.Helped(true)) }
+    if tell.is_some() || args.any(|s| s == "Terminal" || s == "New Terminal") { app.step(mut a, app.Msg.Helped(true)) }
     settle(mut a, mut d, mut e, now, tell, inbox)
     for s in args.skip(2).filter(|s| !s.starts_with("in ") && s != "alone" && s != "helped") {
         let start = root.clock.now_ns()
@@ -52,6 +54,9 @@ fn main(root: Root) -> Result[(), Str] {
         } else if s.starts_with("at ") {
             let at = s.slice(3, s.len()).split(",")
             app.Msg.In(ui.Down(number(at[0]).to_float(), number(at[1]).to_float(), 1, ui.held(false, false, false)))
+        } else if s.starts_with("wrote ") {
+            // in the terminal, which no program is in here
+            app.Msg.Wrote(1, (root.fs.read(s.slice(6, s.len())).map_error(|e| e.message())?).to_bytes())
         } else if s.starts_with("by ") {
             app.Msg.In(ui.Wheel(0.0, number(s.slice(3, s.len())).to_float()))
         } else {
@@ -74,6 +79,7 @@ fn settle(mut a: app.App, mut d: work.Desk, mut e: work.Ears, now: Int, tell: Op
     let mut more = true
     while more {
         for ask in a.asks {
+            if let Shell(..) = ask { continue }
             if work.hear(mut e, ask, now, inbox) { continue }
             if let Err(e) = work.answer(mut d, ask, inbox) { inbox.send(app.Msg.Trouble(e)) }
         }

@@ -69,11 +69,17 @@ Apple silicon comes first.
   each change as a diff, and *Open Changes* goes to all that is changed in the
   folder the agent works in. A notification says when one comes to wait, and
   *Reply…* (⌥⌘R) says something to it.
+- **Terminals** (⌘J) under the text: your own login shell in the folder that is
+  open, as many as you want (⌥⌘J), each with its name in the strip above. Colours,
+  full-screen programs, the pointer and 10,000 lines back are there. The strip's
+  upper edge is drawn to make them higher. The wheel goes to a terminal while it
+  has the keys. A folder that you go to leaves them as they are, and they end
+  with the app.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file you save elsewhere is compared again.
 
-It has no terminal and no extensions.
+It has no extensions.
 
 ## What it may do
 
@@ -93,8 +99,11 @@ What takes another program is started by a second one beside the window,
 [runner.lmn](runner.lmn). It is not held by the sandbox, as what it starts needs
 your files, your settings and the network. What holds it is a short list. It can
 start `git`, `gh`, `claude`, `codex`, `opencode` and what shows a notification, and
-nothing else, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
+nothing else of its own accord, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
 [hubwork.lmn](hubwork.lmn) and [replies.lmn](replies.lmn) know, not for a command.
+A terminal is the exception: the shell in it is started when you open one, runs
+as you, and can do all that you can. The window sends it what you type and paste
+and what programs in it ask of any terminal, without asking you first.
 GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
 is asked only while the list or a pull request shows, and then once a minute, and
 told only what you send: a new pull request, a reply, a review or a merge.
@@ -155,6 +164,8 @@ With `:ro` after the path it can write nothing.
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
 | ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
+| ⌘J, ⌥⌘J | the terminals, and back; another one |
+| ⇧PgUp, ⇧PgDn | read back in a terminal |
 | ⌘B | the sidebar |
 | F7, ⇧F7 | next and previous change |
 | ⌥⌘↓, ⌥⌘↑ | next and previous file |
@@ -189,8 +200,8 @@ previous change, `]` and `[` to files, and space scrolls.
 
 - Hooks, signing, settings outside the repository, and all that goes over the
   network: the second program has `git` do it. A password or passphrase has to come
-  from a helper with its own window or from an agent, as there is no terminal to
-  ask in. Without the second program, as in `limen run`, only the repository's own
+  from a helper with its own window or from an agent, or the command be run in a
+  terminal. Without the second program, as in `limen run`, only the repository's own
   settings count, and it asks before it commits past a hook or without a signature.
 - Switch branches where a hook is to run after it, where files go through a
   filter or a change of line ends, or where only some files are checked out: the
@@ -213,6 +224,9 @@ previous change, `]` and `[` to files, and space scrolls.
 | `turn.lmn` | takes the files from one commit to another; shared too |
 | `agents.lmn` | the sessions of agents, and what was said in them |
 | `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
+| `termwork.lmn`, `seat.lmn` | make a terminal, and put the shell in it |
+| `term.lmn` | what the bytes that programs write make of a screen |
+| `shell.lmn` | a terminal as it is shown |
 | `replies.lmn` | says something to an agent |
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |

@@ -2,6 +2,7 @@
 // comparing files. It runs in a task of its own.
 use agents
 use app
+use base64
 use diff
 use doc
 use errands
@@ -477,8 +478,12 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             },
             Paste => match ui.paste(desk) {
                 Ok(Some(s)) => inbox.send(app.Msg.Pasted(s)),
-                Ok(None) => {},
-                Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+                // a terminal holds its keys until it is answered
+                Ok(None) => inbox.send(app.Msg.Pasted("")),
+                Err(e) => {
+                    inbox.send(app.Msg.Pasted(""))
+                    inbox.send(app.Msg.Trouble(e.message()))
+                },
             },
             _ => {
                 if let Some(d) = on {
@@ -491,6 +496,27 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
         if ask == app.Ask.Look { listen(mut ears, clock.now_ms().value(), inbox) }
         // a large repository is not looked at all the time
         if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
+    }
+}
+
+// Has the runner keep the terminals, in a task of its own: a key is not to wait
+// for a repository that is read.
+pub fn keep(with: errands.Errands, asks: Chan[(Int, app.ToShell)], inbox: Chan[app.Msg]) {
+    let mut known: Map[Int, Int] = map()
+    while let Some((id, what)) = asks.recv() {
+        match what {
+            Start(at, columns, rows) => {
+                known[id] = (with.send)("terminal", [("at", json.Value.Str(at)), ("columns", json.Value.Int(columns)), ("rows", json.Value.Int(rows))], |x| {
+                    if let Ok(b) = base64.decode(x.as_str() ?? "") { inbox.send(app.Msg.Wrote(id, b)) }
+                }, |r| inbox.send(app.Msg.Ended(id, r.map(|v| v.as_int() ?? 0))))
+            },
+            Hear(keys) => if let Some(n) = known.get(id) { (with.tell)(n, json.Value.Obj([json.field("keys", json.Value.Str(base64.encode_str(keys)))])) },
+            Fit(columns, rows) => if let Some(n) = known.get(id) { (with.tell)(n, json.Value.Obj([json.field("columns", json.Value.Int(columns)), json.field("rows", json.Value.Int(rows))])) },
+            End => if let Some(n) = known.get(id) {
+                known.remove(id)
+                (with.stop)(n)
+            },
+        }
     }
 }
 
@@ -576,6 +602,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
     }
     let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
+    inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }

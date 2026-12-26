@@ -1,0 +1,35 @@
+// Sits the user's shell down at a terminal, and is that shell from then on.
+// termwork.lmn starts it in the runner, once for each terminal:
+//
+//   seat --no-sandbox --grant foreign=c --grant exec=/usr/bin/env --grant 'env=*' -- TERMINAL FOLDER
+//
+// It takes a program of its own, as only one that begins can be made the first
+// of a terminal, and what the runner starts begins with none.
+foreign "c" {
+    fn open_file(path: Str, flags: Int32, ..., mode: Int32) -> Int32 = "open"
+    fn login_tty(fd: Int32) -> Int32
+    fn chdir(path: Str) -> Int32
+}
+
+@os("macos")
+fn usual() -> (Str, Str) { ("/bin/zsh", "en_US.UTF-8") }
+
+@os("linux", "wasi", "bare", "ios")
+fn usual() -> (Str, Str) { ("/bin/sh", "C.UTF-8") }
+
+fn main(root: Root) -> Result[(), Str] {
+    let args = root.args()
+    let (Some(name), Some(at)) = (args.get(0), args.get(1)) else { return Err("it is started by Limen Code") }
+    if chdir(root.foreign, at) != 0 { return Err("The folder {at} cannot be entered") }
+    let fd = open_file(root.foreign, name, 2, 0)
+    if fd < 0 { return Err("The terminal {name} cannot be opened") }
+    if login_tty(root.foreign, fd) != 0 { return Err("The shell gets no terminal of its own") }
+    let set = |key: Str| (root.env.get(key) ?? "") != ""
+    let shell = if set("SHELL") { root.env.get("SHELL") ?? "" } else { usual().0 }
+    // the Finder gives an app no language, and without one letters with accents
+    // come out as question marks
+    let tongue = if set("LANG") || set("LC_ALL") || set("LC_CTYPE") { [] } else { ["LANG={usual().1}"] }
+    // what the runner has set for git is not for the user's own
+    let gone = ["GIT_TERMINAL_PROMPT", "SHLVL", "OLDPWD", "TERM_SESSION_ID"].flat_map(|k| ["-u", k])
+    root.exec.replace("/usr/bin/env", gone + ["TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Limen_Code"] + tongue + [shell, "-l"]).map_error(|e| e.message())
+}

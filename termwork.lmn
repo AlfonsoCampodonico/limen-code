@@ -1,0 +1,190 @@
+// A shell in a terminal of its own, for the panel under the editor. It is run
+// beside the window, in the program that may start others: that one holds the
+// terminal's one end, and seat.lmn puts the shell at the other. What is typed
+// and what is written cross as they are, in base64, and term.lmn makes sense
+// of it.
+use base64
+use json
+
+foreign "c" {
+    fn posix_openpt(flags: Int32) -> Int32
+    fn grantpt(fd: Int32) -> Int32
+    fn unlockpt(fd: Int32) -> Int32
+    fn ptsname(fd: Int32) -> Str
+    fn open_file(path: Str, flags: Int32, ..., mode: Int32) -> Int32 = "open"
+    fn close(fd: Int32) -> Int32
+    fn read(fd: Int32, mut into: Bytes, n: Int) -> Int
+    fn write(fd: Int32, from: Bytes, n: Int) -> Int
+    fn set_flags(fd: Int32, what: Int32, ..., flags: Int32) -> Int32 = "fcntl"
+    fn set_size(fd: Int32, what: Int, ..., size: Bytes) -> Int32 = "ioctl"
+    // these two wait, for so long at most
+    blocking fn to_read(n: Int32, mut fds: Bytes, out: Handle, bad: Handle, long: Bytes) -> Int32 = "select"
+    blocking fn to_write(n: Int32, into: Handle, mut fds: Bytes, bad: Handle, long: Bytes) -> Int32 = "select"
+}
+
+// The numbers that each system has for these.
+struct Codes {
+    no_ctty: Int,
+    no_wait: Int,
+    size: Int,
+}
+
+@os("macos")
+fn codes() -> Codes { Codes { no_ctty: 0x20000, no_wait: 4, size: 0x80087467 } }
+
+@os("linux", "wasi", "bare", "ios")
+fn codes() -> Codes { Codes { no_ctty: 0x100, no_wait: 0x800, size: 0x5414 } }
+
+// Both ends: ours, and the shell's, which is held too, as ours says that all is
+// over whenever nobody has the other one.
+struct Pair {
+    ours: Int32,
+    theirs: Int32,
+    name: Str,
+}
+
+fn pair(c: Foreign) -> Result[Pair, Str] {
+    let read_write = 2
+    let ours = posix_openpt(c, (read_write | codes().no_ctty).to_int32())
+    // `select` knows no more than 1024 of them
+    if ours < 0 || ours >= 1024 { return Err("There are no terminals left on this computer") }
+    let name = if grantpt(c, ours) == 0 && unlockpt(c, ours) == 0 { ptsname(c, ours) } else { "" }
+    let theirs = if name == "" { -1.to_int32() } else { open_file(c, name, (read_write | codes().no_ctty).to_int32(), 0) }
+    if theirs < 0 {
+        let _ = close(c, ours)
+        return Err("The system gives no terminal")
+    }
+    // no other program that is started gets them
+    let _ = set_flags(c, ours, 2, 1)
+    let _ = set_flags(c, theirs, 2, 1)
+    let _ = set_flags(c, ours, 4, (read_write | codes().no_wait).to_int32())
+    Ok(Pair { ours: ours, theirs: theirs, name: name })
+}
+
+// How many columns and rows it has: whoever runs in it is told.
+fn sized(c: Foreign, fd: Int32, columns: Int, rows: Int) {
+    let mut size = bytes_of(0, 8)
+    size.put_u16_le(0, rows.max(1).min(1000).to_uint16())
+    size.put_u16_le(2, columns.max(1).min(1000).to_uint16())
+    let _ = set_size(c, fd, codes().size, size)
+}
+
+fn one(fd: Int32) -> Bytes {
+    let n = fd.to_int()
+    let mut b = bytes_of(0, 128)
+    b[n / 8] = 1 << (n % 8)
+    b
+}
+
+fn long(ms: Int) -> Bytes {
+    let mut b = bytes_of(0, 16)
+    b.put_i64_le(0, ms / 1000)
+    b.put_i64_le(8, ms % 1000 * 1000)
+    b
+}
+
+fn nothing() -> Handle { Handle { addr: 0 } }
+
+fn number(v: json.Value, key: Str) -> Int { v.get(key).flat_map(|x| x.as_int()) ?? 0 }
+
+fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+// Runs a shell in the folder `at` until it ends, and gives the status it ended
+// with. `hear` brings what is typed, as {"keys": ...}, and the size when it is
+// another one, as {"columns": ..., "rows": ...}; `say` takes what is written.
+pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], say: fn(Str)) -> Result[json.Value, Str] {
+    let at = text(ask, "at")
+    if !at.starts_with("/") { return Err("`{at}` is no folder") }
+    let p = pair(c)?
+    // once ours is closed the shell is told that its terminal is gone
+    defer {
+        let _ = close(c, p.ours)
+    }
+    let held = shared(true)
+    let let_go = || if held.get() {
+        held.set(false)
+        let _ = close(c, p.theirs)
+    }
+    defer { let_go() }
+    sized(c, p.theirs, number(ask, "columns"), number(ask, "rows"))
+    let ended: Shared[Option[Result[Int, Str]]] = shared(None)
+    let read_all: Chan[()] = channel(0)
+    let _ = group g interleaved until read_all.recv() {
+        g.go(|| {
+            let r = exec.run("./seat", [p.name, at])
+            ended.set(Some(match r {
+                Ok(r) => if r.code != 0 && r.stderr.trim() != "" { Err(r.stderr.trim().replace("error: ", "")) } else { Ok(r.code) },
+                Err(e) => Err("The shell cannot be started: {e.message()}"),
+            }))
+            let_go()
+        })
+        g.go(|| {
+            while let Some(v) = hear.recv() {
+                if v.get("columns").is_some() { sized(c, p.ours, number(v, "columns"), number(v, "rows")) }
+                if let Ok(keys) = base64.decode(text(v, "keys")) { send(c, p.ours, keys) }
+            }
+        })
+        g.go(|| {
+            listen(c, p.ours, || ended.get().is_some(), say)
+            read_all.close()
+        })
+    }
+    match ended.get() {
+        Some(Ok(code)) => Ok(json.Value.Int(code)),
+        Some(Err(why)) => Err(why),
+        None => Err("The terminal is gone"),
+    }
+}
+
+fn send(c: Foreign, fd: Int32, keys: Bytes) {
+    let mut left = keys
+    let mut idle = 0
+    // a program that reads nothing for a minute gets no more of it
+    while !left.is_empty() && idle < 60 {
+        let mut fds = one(fd)
+        if to_write(c, fd + 1, nothing(), mut fds, nothing(), long(1000)) <= 0 {
+            idle = idle + 1
+            continue
+        }
+        let n = write(c, fd, left, left.len())
+        if n > 0 {
+            left = left.slice(n, left.len())
+            idle = 0
+        } else {
+            idle = idle + 1
+        }
+    }
+}
+
+// Passes on what is written, until the shell has ended and all of it is read.
+fn listen(c: Foreign, fd: Int32, over: fn() -> Bool, say: fn(Str)) {
+    let mut failed = 0
+    while failed < 40 {
+        let last = over()
+        let mut fds = one(fd)
+        if to_read(c, fd + 1, mut fds, nothing(), nothing(), long(if last { 50 } else { 300 })) <= 0 {
+            // what the shell left behind can hold the terminal, and is not waited for
+            if last { return }
+            continue
+        }
+        // what is there already goes together
+        let mut some = bytes_of(0, 0)
+        while some.len() < 65536 {
+            let mut b = bytes_of(0, 16384)
+            let n = read(c, fd, mut b, b.len())
+            if n <= 0 { break }
+            b.truncate(n)
+            some.push_all(b)
+        }
+        if some.is_empty() {
+            if last { return }
+            // macOS takes the terminal from a shell that ends before it is known
+            // that it ended, and that is waited for: `select` of nothing sleeps
+            failed = failed + 1
+            let _ = to_read(c, 0, mut fds, nothing(), nothing(), long(50))
+        } else {
+            failed = 0
+            say(base64.encode(some))
+        }
+    }
+}

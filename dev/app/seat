@@ -1,0 +1,3 @@
+#!/bin/sh
+# seat TERMINAL FOLDER: the user's own shell there (seat.lmn)
+exec ./limen-code-seat --no-sandbox --grant foreign=c --grant exec=/usr/bin/env --grant 'env=*' -- "$1" "$2"
