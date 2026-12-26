@@ -4807,7 +4807,8 @@ fn chat_over(mut a: App, n: Int, how: Result[(), Str]) {
     let Some(c) = chat_of(a, n) else { return }
     let mut c = c
     if how == Err("This folder is not trusted yet") {
-        c.runs = false
+        // nothing was started: what was said goes back in the field till then
+        c.take_back()
         keep_chat(mut a, c)
         go_to(mut a, Chat(n))
         let asked = told("Do you trust the files in {base(c.at)}?", [("Yes, start Claude Code there", Trust(n, true)), ("No", Trust(n, false))], "{c.at}\nClaude Code reads them, and what the folder has set for it can start programs")
@@ -4828,10 +4829,8 @@ fn trust(mut a: App, n: Int, yes: Bool) {
     a.over = None
     if yes {
         a.trusted[c.at] = true
-        c.runs = true
-        begin_chat(mut a, c)
-    } else { c.take_back() }
-    keep_chat(mut a, c)
+        say_in_chat(mut a, c, c.typed())
+    }
 }
 
 // Gives the answer by its number to what it asks first.
@@ -6505,6 +6504,7 @@ test "a session of Claude Code is held here" {
     // the folder is asked about, and what was said is not lost
     t.tell(ChatOver(1, Err("This folder is not trusted yet")))
     assert(t.state.over.map(|o| o.title.starts_with("Do you trust the files in demo?")) ?? false)
+    assert_eq((t.state.chats[0].busy, t.state.chats[0].typed()), (false, "Fix it"))
     let n = t.state.asks.len()
     t.tell(Trust(1, true))
     assert(match sent(t, n).first() {

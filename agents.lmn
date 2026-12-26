@@ -267,13 +267,16 @@ pub fn spoken(turns: List[Turn], at: Str) -> List[Str] {
         listed = tool
         match t {
             Asked(s) => {
-                for l in s.trim().lines() { out.push("> {l}") }
+                // each line stays one: two spaces at its end say so
+                let all = s.trim().lines()
+                for (i, l) in all.with_index() { out.push("> {l}{if i + 1 < all.len() && l.trim() != "" && all[i + 1].trim() != "" { "  " } else { "" }}") }
             },
             Said(s) => out.push(s.trim()),
             Noted(s) => out.push("*{s.trim().replace("*", "").replace("\n", " ")}*"),
             Did(name, what) => out.push("- **{name}**{if what == "" { "" } else { " {code(near(what))}" }}"),
             Changed(path, change) => {
-                out.push("**Changed** {code(near(path))}")
+                // it may still be asked for, or was not allowed
+                out.push("**Change to** {code(near(path))}")
                 out.push("")
                 let all = change.lines()
                 let mut fence = "```"
@@ -742,7 +745,7 @@ test "a conversation is a page" (fs: virtual Fs) {
     let mut h = none()
     assert(h.hold(Claude, fs.under("c")))
     let Some(a) = h.look(stamped(fs, "c/projects/-w-app/s1.jsonl")).first() else { panic("none") }
-    assert_eq(h.talk(a), Ok("# Fix the `port`\n\n*Claude Code in* `/w/app` *on* `main`\n\n> Fix the `port`\n> please\n\nI look.\n\n- **Read** `x.yaml`\n\n**Changed** `x.yaml`\n\n```diff\n a\n-port: 1\n+port: 2\n```\n"))
+    assert_eq(h.talk(a), Ok("# Fix the `port`\n\n*Claude Code in* `/w/app` *on* `main`\n\n> Fix the `port`  \n> please\n\nI look.\n\n- **Read** `x.yaml`\n\n**Change to** `x.yaml`\n\n```diff\n a\n-port: 1\n+port: 2\n```\n"))
 }
 
 test "Codex" (fs: virtual Fs) {
@@ -765,7 +768,7 @@ test "Codex" (fs: virtual Fs) {
     let now = stamped(fs, path) + 1000
     assert_eq(h.look(now).map(|a| (a.id, a.title, a.at, a.branch, a.state, a.doing)), [("u1", "Add a test", "/w/app", "topic", Working, "exec_command: go test")])
     let Ok(page) = h.talk(h.look(now)[0]) else { panic("no page") }
-    assert(page.contains("> Add a test\n\n**Changed** `a.go`\n\n```diff\n+one\n```\n\n**Changed** `b.go`\n\n```diff\n@@\n-x\n+y\n```\n\n- **exec_command** `go test`\n"))
+    assert(page.contains("> Add a test\n\n**Change to** `a.go`\n\n```diff\n+one\n```\n\n**Change to** `b.go`\n\n```diff\n@@\n-x\n+y\n```\n\n- **exec_command** `go test`\n"))
     // quiet for so long, it was broken off
     assert_eq(h.look(now + minutes(30)).map(|a| (a.state, a.doing)), [(Waiting, "")])
     assert_eq(h.look(now + minutes(90)).map(|a| a.state), [Over])
@@ -781,5 +784,5 @@ test "OpenCode" (fs: virtual Fs) {
     let now = 1700000100000
     assert_eq(h.look(now).map(|a| (a.id, a.title, a.at, a.state, a.doing)), [("ses_2", "Working one", "/w/two", Working, "bash: make"), ("ses_1", "Done one", "/w/one", Waiting, "")])
     let Ok(page) = h.talk(h.look(now)[1]) else { panic("no page") }
-    assert(page.contains("> Make it\n\n**Changed** `a.txt`\n\n```diff\n+one\n```\n\n**Changed** `b.txt`\n\n```diff\n@@ -1 +1 @@\n-x\n+y\n```\n\nThere it is.\n"))
+    assert(page.contains("> Make it\n\n**Change to** `a.txt`\n\n```diff\n+one\n```\n\n**Change to** `b.txt`\n\n```diff\n@@ -1 +1 @@\n-x\n+y\n```\n\nThere it is.\n"))
 }

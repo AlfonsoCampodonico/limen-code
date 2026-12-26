@@ -445,7 +445,7 @@ test "a turn, as it comes" {
         `{"type":"assistant","message":{"content":[{"type":"text","text":"On it."},{"type":"tool_use","name":"Edit","input":{"file_path":"/w/app/a.go","old_string":"1","new_string":"2"}}]}}`,
         `{"type":"result","subtype":"success","is_error":false,"result":"On it.","session_id":"s1"}`,
     ]), Ended)
-    assert_eq(c.page(), "# Fix \"it\"\n\n*Claude Code in* `/w/app`\n\n> Fix \"it\"\n> please\n\nOn it.\n\n**Changed** `a.go`\n\n```diff\n-1\n+2\n```\n")
+    assert_eq(c.page(), "# Fix \"it\"\n\n*Claude Code in* `/w/app`\n\n> Fix \"it\"  \n> please\n\nOn it.\n\n**Change to** `a.go`\n\n```diff\n-1\n+2\n```\n")
     assert_eq((c.session, c.busy, c.way), ("s1", false, "default"))
 }
 

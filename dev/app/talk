@@ -11,12 +11,13 @@ rm -f "$dir/in" "$dir/out"
 # a shell tells of what it kills, which is of no use to anyone
 exec 5>&2 2> /dev/null
 sh -c 'echo $$ > "$0/cat"; exec cat' "$dir" <&3 3<&- 4>&- 5>&- | {
-  "$program" "$@" >&4 2>&5 3<&- 4>&- 5>&-
-  code=$?
-  # the cat would wait for the next word, and the shell for the cat
-  while [ ! -s "$dir/cat" ]; do sleep 0.1; done
+  # which cat it is, before the app can end and take DIR with it
+  while [ ! -s "$dir/cat" ] && [ -d "$dir" ]; do sleep 0.1; done
   read -r cat < "$dir/cat"
   rm -f "$dir/cat"
-  kill "$cat"
+  "$program" "$@" >&4 2>&5 3<&- 4>&- 5>&-
+  code=$?
+  # it would wait for the next word, and the shell for it
+  [ -z "$cat" ] || kill "$cat"
   exit $code
 } 3<&-
