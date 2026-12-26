@@ -112,8 +112,8 @@ With `:ro` after the path it can write nothing.
 | ⌘K | keep a tab: the next file opens beside it |
 | ⌘D | side by side or one column |
 | ⌘E | whole files or only what is near a change |
-| ⌥⌘↩, ⌥⇧⌘↩ | stage a file, and unstage it |
-| ⌘↩ | commit |
+| ⌥⌘K, ⌥⇧⌘K | stage a file, and unstage it |
+| ⇧⌘C | commit |
 | ⌘S, ⌥⌘S | save, and save all |
 | ⌘Z, ⇧⌘Z | undo and redo |
 | ⌘/, ⇧⌘K | comment lines, and delete them |

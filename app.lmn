@@ -1120,14 +1120,14 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Reset Zoom", "0", true, Zoom),
         ]),
         ("Git", [
-            c("Stage File", "alt+Enter", a.changed.any(|x| x.path == path), StageThese(a.changed.filter(|x| x.path == path))),
-            c("Unstage File", "alt+shift+Enter", a.staged.any(|x| x.path == path), UnstageThese(a.staged.filter(|x| x.path == path))),
+            c("Stage File", "alt+K", a.changed.any(|x| x.path == path), StageThese(a.changed.filter(|x| x.path == path))),
+            c("Unstage File", "alt+shift+K", a.staged.any(|x| x.path == path), UnstageThese(a.staged.filter(|x| x.path == path))),
             c("Discard Changes…", "", a.changed.any(|x| x.path == path), DiscardThese(a.changed.filter(|x| x.path == path))),
             line,
             c("Stage All", "", a.changed.len() > 0, StageThese(a.changed)),
             c("Unstage All", "", a.staged.len() > 0, UnstageThese(a.staged)),
             line,
-            c("Commit…", "Enter", dirt(a) > 0, Write(false)),
+            c("Commit…", "shift+C", dirt(a) > 0, Write(false)),
             c("Amend Last Commit…", "", a.head.commit != "", Write(true)),
             line,
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
@@ -1767,7 +1767,6 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     }
     out.push(ui.Box(x + 7.0, y + 7.0, if o.picks { wide - 14.0 } else { wide - 184.0 }, 26.0, if o.typing { ui.Accent } else { ui.Grey }))
     out.push(ui.Box(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, ui.Paper))
-    if o.picks && o.text == "" { out.push(ui.Within(x + 10.0, y, wide - 20.0, 38.0, [ui.Words(x + 13.0, y + 20.0, hint(a, o.what), 13.0, ui.Beside, ui.Faint)])) }
     if !o.picks {
         if !o.typing { out.push(ui.Within(x + 10.0, y, wide - 190.0, tall, [ui.Words(x + 12.0, y + 20.0, o.text, 13.0, ui.Beside, ui.Plain)])) }
         let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
@@ -1787,7 +1786,7 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         let Some(c) = o.list.get(o.top + r) else { break }
         let top = y + 38.0 + r.to_float() * pick_tall()
         let middle = top + pick_tall() / 2.0
-        if o.top + r == o.at { out.push(ui.Box(x + 4.0, top, wide - 8.0, pick_tall(), ui.Sheer(ui.Accent, 0.25))) }
+        if o.top + r == o.at && c.does.is_some() { out.push(ui.Box(x + 4.0, top, wide - 8.0, pick_tall(), ui.Sheer(ui.Accent, 0.25))) }
         let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
         let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
         // a path's folder is fainter than its name
@@ -1801,17 +1800,6 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         }
         out.push(ui.Within(x, top, greater(room, 0.0), pick_tall(), words))
         if c.note != "" { out.push(ui.Coded(x + wide - 12.0, middle, c.note, 11.0, false, false, ui.Before, ui.Faint)) }
-    }
-}
-
-// What an empty field is for.
-fn hint(a: App, what: What) -> Str {
-    match what {
-        Any => "",
-        Title(_, amend) => if amend { "Another message for the last commit" } else { "Message, for a commit on {branch_name(a)}" },
-        Rest(..) => "The next line of the description, or nothing to commit",
-        Who(_) => "Your name and mail for commits, as Ada Lovelace <ada@example.com>",
-        Branch => "The branch for the new worktree, there already or new",
     }
 }
 
@@ -1851,7 +1839,9 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
     match what {
         Any => choices(a, text),
         Title(rest, amend) => {
-            if line == "" { return [said("Type what the commit does, then Enter")] }
+            if line == "" {
+                return [said(if amend { "Type another message for the last commit" } else { "Type a message for a commit on {branch_name(a)}" })]
+            }
             let (words, does) = commit_of_all(a, if rest == "" { line } else { "{line}\n\n{rest}" }, amend)
             [one(words, does), one("Write a description too…", Field(Rest(line, rest, amend)))]
         },
@@ -1861,19 +1851,20 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             let first = if line == "" { one(words, does) } else {
                 one("Add this line", Field(Rest(title, if rest == "" { line } else { "{rest}\n{line}" }, amend)))
             }
-            [first] + (if line == "" && rest != "" { [one("Leave a line empty", Field(Rest(title, "{rest}\n", amend)))] } else { [] }) + so_far
+            let how = if line == "" { [said("Or type the next line of the description")] } else { [] }
+            [first] + how + (if line == "" && rest != "" { [one("Leave a line empty", Field(Rest(title, "{rest}\n", amend)))] } else { [] }) + so_far
         },
         Who(c) => {
             let (from, to) = (line.index_of(" <") ?? -1, line.last_index_of(">") ?? -1)
             if from > 0 && to == line.len() - 1 && line.slice(from + 2, to).contains("@") {
                 [one("Commit as {line}", MakeIt({ c with who: line }))]
             } else {
-                [said("The repository does not say who you are")]
+                [said("Your name and mail for commits, as Ada Lovelace <ada@example.com>")]
             }
         },
         Branch => {
             let path = tree_path(a, line)
-            if line == "" { return [said("Type a branch's name, then Enter")] }
+            if line == "" { return [said("Type the branch for the new worktree, there already or new")] }
             if !is_branch(line) || path == "" { return [said("No branch can be called so")] }
             [Choice { text: short(path, 40), marked: [], note: "new worktree", does: Some(NewTree(line, path)) }]
         },
@@ -3223,7 +3214,7 @@ fn act_on(mut a: App, m: Msg) {
         },
         Hooked(c, what) => {
             a.said = ""
-            a.over = Some(question("This app runs no programs, and {what}", [("Commit anyway", MakeIt({ c with anyway: true })), ("Cancel", All([]))]))
+            a.over = Some(question("This app runs no programs, and {what}", [("Cancel", All([])), ("Commit anyway", MakeIt({ c with anyway: true }))]))
         },
         Dirty(path, n) => {
             a.over = Some(question("{base(path)} has {many(n, "change")} that no commit has", [("Cancel", All([])), ("Remove it, and lose them", DropIt(path, true))]))
@@ -3920,6 +3911,7 @@ test "what changed is staged, and a commit is made of it" {
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Make({ c with who: "Ada <ada@example.com>" })))
     t.tell(Hooked(c, "it has a hook"))
+    hears(mut t, ui.Pressed("Down", no_keys()))
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Make({ c with anyway: true })))
 }
