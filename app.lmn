@@ -13,6 +13,7 @@ use graph
 use page/fonts
 use page/layout
 use json
+use native
 use paint
 use pulls
 use sheet
@@ -1442,10 +1443,9 @@ fn start(a: App) -> List[ui.Shape] {
         ui.Box(0.0, 0.0, w, h, ui.Paper),
         ui.Words(middle, top - 34.0, "Limen Code", 26.0, ui.Around, ui.Plain),
         line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
-        ui.Box(x, y, wide, tall, ui.Accent),
-        line(y + tall / 2.0, "Open Folder…", ui.Rgb(255, 255, 255)),
         line(y + tall + 34.0, "It only writes what you save, commit or make. What you type in its terminal runs as you.", ui.Faint),
     ]
+    native.button(x, y, wide, tall, "Open Folder…", true, mut out)
     if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
     out
 }
@@ -1789,7 +1789,7 @@ fn draw_sheet(a: App, t: Tab, mut out: List[ui.Shape]) {
     let end = sheet_most(a)
     if end > 0.0 && paged(a) == Page {
         let tall = greater(h * h / (end + h), 24.0)
-        out.push(ui.Box(a.area.0 - 7.0, (top + above()) / end * (h - tall), 5.0, tall, ui.Sheer(ui.Grey, 0.35)))
+        out.push(native.round(a.area.0 - 8.0, (top + above()) / end * (h - tall), 6.0, tall, 3.0, ui.Sheer(ui.Grey, 0.4)))
     }
 }
 
@@ -2070,18 +2070,48 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
         let more = if n > 0 { " ({n:,} selected)" } else { "" }
         words = [("Ln {line + 1}, Col {doc.column(text, s.to.1) + 1}{more}", Quick(":"))] + words
     }
-    let mut x = a.area.0
+    // clear of the window's round corner
+    let mut x = a.area.0 - 8.0
     let mut out: List[(Float, Float, Str, Msg)] = []
     for (text, does) in words.reverse() {
-        let wide = (text.chars().len() + 3).to_float() * 6.6
+        let wide = across(a, text, 11.0) + 14.0
         x = x - wide
         out.push((x, wide, text, does))
+        x = x - 4.0
     }
     out
 }
 
-// The branch, and how far it is from the one it goes with.
-fn branch_words(a: App) -> Str { branch_name(a) + (a.up.map(|u| "{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}") ?? "") }
+// How wide a text is in the system's letters.
+fn across(a: App, text: Str, size: Float) -> Float {
+    match a.fonts {
+        Some(f) => native.across(f, text, size),
+        None => text.chars().len().to_float() * size * 0.55,
+    }
+}
+
+// As much of a text as there is room for.
+fn shortened(a: App, text: Str, size: Float, room: Float) -> Str {
+    if across(a, text, size) <= room { return text }
+    let all = text.chars()
+    let mut n = all.len()
+    while n > 1 && across(a, "{all.take(n).join("")}…", size) > room { n = n - 1 }
+    "{all.take(n).join("")}…"
+}
+
+// What is at its left end: the branch, and how far it is from its other one.
+fn bar_begins(a: App) -> List[(Float, Float, Str, Option[Msg])] {
+    let name = branch_name(a)
+    if name == "" { return [] }
+    let wide = across(a, name, 11.0) + 14.0
+    let mut out = [(8.0, wide, name, Some(if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) }))]
+    let far = a.up.map(|u| [if u.behind > 0 { "↓{u.behind}" } else { "" }, if u.ahead > 0 { "↑{u.ahead}" } else { "" }].filter(|w| w != "").join(" ")) ?? ""
+    let can = a.helped && a.doing == "" && a.up.map(|u| !u.gone) == Some(true)
+    if far != "" {
+        out.push((12.0 + wide, across(a, far, 11.0) + 14.0, far, if can { Some(ToSync) } else { None }))
+    }
+    out
+}
 
 fn draw_bar(a: App, mut out: List[ui.Shape]) {
     let (w, y) = a.room
@@ -2090,14 +2120,21 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
     out.push(ui.Box(0.0, y, w, bar(), ui.Sheer(ui.Grey, 0.12)))
     out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.3)))
     let mut end = w
+    let part = |x: Float, wide: Float, text: Str, mut out: List[ui.Shape]| {
+        out.push(native.round(x, y + 3.5, wide, bar() - 6.0, 5.0, ui.Sheer(ui.Grey, 0.18)))
+        out.push(ui.Words(x + wide / 2.0, middle + 0.5, text, 11.0, ui.Around, ui.Plain))
+    }
     for (x, wide, text, _) in bar_parts(a) {
-        out.push(ui.Coded(x + wide / 2.0, middle, text, 11.0, false, false, ui.Around, ui.Plain))
+        part(x, wide, text, mut out)
         end = x
     }
-    let ink = if a.trouble != "" { ui.Red } else { ui.Plain }
-    let name = branch_words(a)
-    let words = if name == "" { status(a) } else { "{name}   {status(a)}" }
-    out.push(ui.Within(0.0, y, greater(end - 6.0, 0.0), bar(), [ui.Coded(12.0, middle, words, 11.0, false, false, ui.Beside, ink)]))
+    let mut from = 12.0
+    for (x, wide, text, does) in bar_begins(a) {
+        if does.is_some() { part(x, wide, text, mut out) } else { out.push(ui.Words(x + 7.0, middle + 0.5, text, 11.0, ui.Beside, ui.Faint)) }
+        from = x + wide + 8.0
+    }
+    let ink = if a.trouble != "" { ui.Red } else { ui.Faint }
+    out.push(ui.Within(from, y, greater(end - 6.0 - from, 0.0), bar(), [ui.Words(from, middle + 0.5, status(a), 11.0, ui.Beside, ink)]))
 }
 
 // Everything on the canvas while a folder is open.
@@ -2283,7 +2320,7 @@ fn tree_row(a: App, r: graph.Row, y: Float, more: Float, picked: Bool, mut out: 
     let tall = tree_tall()
     let middle = y + tall / 2.0
     let c = r.commit
-    if picked { out.push(ui.Box(0.0, y, w, tall, ui.Sheer(ui.Accent, 0.18))) }
+    if picked { out.push(native.round(4.0, y, w - 8.0, tall, 6.0, ui.Sheer(ui.Accent, 0.2))) }
     graph.draw(r, y, tall, more, c.id == "" || c.id == a.head.commit, mut out)
     let mut x = graph.across(r.wide) + 4.0
     // who, when and which, where there is room for it
@@ -2292,14 +2329,14 @@ fn tree_row(a: App, r: graph.Row, y: Float, more: Float, picked: Bool, mut out: 
     for n in a.refs.get(c.id) ?? [] {
         if c.id == "" { break }
         let here = n.kind == git.Named.Local && n.name == a.head.branch
-        let wide = doc.column(n.name, n.name.len()).to_float() * 6.6 + 12.0
+        let wide = across(a, n.name, 11.0) * (if here { 1.08 } else { 1.0 }) + 16.0
         let ink = match n.kind {
             Local => graph.colour(r.ink),
             Remote => ui.Grey,
             Label => ui.Yellow,
         }
-        words.push(ui.Box(x, y + 4.0, wide, tall - 8.0, ui.Sheer(ink, if here { 0.45 } else { 0.22 })))
-        words.push(ui.Coded(x + 6.0, middle, n.name, 11.0, here, false, ui.Beside, ui.Plain))
+        words.push(native.round(x, y + 4.0, wide, tall - 8.0, 8.0, ui.Sheer(ink, if here { 0.45 } else { 0.22 })))
+        words.push(ui.Lettered(x + wide / 2.0, middle, n.name, 11.0, here, false, ui.Around, ui.Plain))
         x = x + wide + 5.0
     }
     words.push(ui.Lettered(x + 2.0, middle, c.title, 13.0, false, c.id == "", ui.Beside, ui.Plain))
@@ -2325,7 +2362,7 @@ fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
         ((w - wide) / 2.0, 6.0, wide, 42.0 + in_sight(h, o).to_float() * pick_tall())
     } else {
         let wide = lesser(w - draw.strip() - 12.0, 420.0)
-        (w - draw.strip() - 6.0 - wide, 0.0, wide, 38.0)
+        (w - draw.strip() - 6.0 - wide, 6.0, wide, 40.0)
     }
 }
 
@@ -2347,22 +2384,22 @@ fn field(a: App) -> Option[ui.Edit] {
 fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     let (x, y, wide, tall) = over_box(a, o)
     // a line around it, and a ground a little off the text's
-    out.push(ui.Box(x - 1.0, y - 1.0, wide + 2.0, tall + 2.0, ui.Grey))
-    out.push(ui.Box(x, y, wide, tall, ui.Paper))
-    out.push(ui.Box(x, y, wide, tall, ui.Sheer(ui.Grey, 0.12)))
+    for by in [6.0, 4.0, 2.0] { out.push(native.round(x - by, y - by + 3.0, wide + by * 2.0, tall + by * 2.0, 10.0 + by, ui.Sheer(ui.Rgb(0, 0, 0), 0.06))) }
+    out.push(native.round(x, y, wide, tall, 10.0, ui.Paper))
+    out.push(native.round(x, y, wide, tall, 10.0, ui.Sheer(ui.Grey, 0.12)))
+    out.push(native.edge(x, y, wide, tall, 10.0, 1.0, ui.Sheer(ui.Grey, 0.45)))
     if o.title != "" {
         out.push(ui.Within(x, y, wide, 38.0, [ui.Lettered(x + 12.0, y + 20.0, o.title, 13.0, true, false, ui.Beside, ui.Plain)]))
         draw_picks(a, o, mut out)
         return
     }
-    out.push(ui.Box(x + 7.0, y + 7.0, if o.picks { wide - 14.0 } else { wide - 184.0 }, 26.0, if o.typing { ui.Accent } else { ui.Grey }))
-    out.push(ui.Box(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, ui.Paper))
+    native.field(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, o.typing, mut out)
     if !o.picks {
         if !o.typing { out.push(ui.Within(x + 10.0, y, wide - 190.0, tall, [ui.Words(x + 12.0, y + 20.0, o.text, 13.0, ui.Beside, ui.Plain)])) }
         let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
         out.push(ui.Words(x + wide - 166.0, y + 20.0, words, 12.0, ui.Beside, if words == "No results" { ui.Red } else { ui.Plain }))
-        for (i, sign) in ["↑", "↓", "✕"].with_index() {
-            out.push(ui.Words(x + wide - 66.0 + i.to_float() * 24.0, y + 20.0, sign, 14.0, ui.Around, ui.Plain))
+        for (i, sign) in [native.Sign.Up, native.Sign.Down, native.Sign.Cross].with_index() {
+            native.sign_button(sign, x + wide - 66.0 + i.to_float() * 24.0, y + 20.0, mut out)
         }
         return
     }
@@ -2376,7 +2413,13 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         let Some(c) = o.list.get(o.top + r) else { break }
         let top = y + 38.0 + r.to_float() * pick_tall()
         let middle = top + pick_tall() / 2.0
-        if o.top + r == o.at && c.does.is_some() { out.push(ui.Box(x + 4.0, top, wide - 8.0, pick_tall(), ui.Sheer(ui.Accent, 0.25))) }
+        let here = o.top + r == o.at && c.does.is_some()
+        if o.title != "" && c.does.is_some() {
+            // an answer is a button
+            native.button(x + 12.0, top + 1.0, wide - 24.0, pick_tall() - 3.0, c.text, here, mut out)
+            continue
+        }
+        if here { out.push(native.round(x + 6.0, top, wide - 12.0, pick_tall(), 6.0, ui.Sheer(ui.Accent, 0.28))) }
         let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
         let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
         // a path's folder is fainter than its name
@@ -3849,13 +3892,12 @@ fn hear(mut a: App, what: ui.Input) {
         }
     }
     if let ui.Down(x, y, _, _) = what && y >= a.room.1 {
-        if x < 12.0 + branch_name(a).len().to_float() * 6.6 {
-            return act_on(mut a, if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) })
+        if let Some(p) = bar_begins(a).find(|p| x >= p.0 && x < p.0 + p.1) {
+            if let Some(does) = p.3 { act_on(mut a, does) }
+            return
         }
         if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
             act_on(mut a, p.3)
-        } else if a.helped && a.doing == "" && a.up.map(|u| !u.gone) == Some(true) && x < (branch_words(a).chars().len() + 3).to_float() * 6.6 {
-            act_on(mut a, ToSync)
         }
         return
     }
@@ -4883,10 +4925,15 @@ fn box_parts(a: App, c: chat.Chat) -> (List[Str], List[Str], List[Str]) {
 
 fn box_row() -> Float { 22.0 }
 
+// An answer is a button, with some room under it.
+fn answer_row() -> Float { 28.0 }
+
+fn answer_wide(a: App, i: Int, text: Str) -> Float { lesser(greater(across(a, "{i + 1}.  {text}", 13.0) + 28.0, 120.0), a.room.0 - 32.0) }
+
 fn box_tall(a: App) -> Float {
     let Some(c) = shown_chat(a) else { return 0.0 }
     let (asked, answers, over) = box_parts(a, c)
-    (asked.len() + answers.len() + over.len()).to_float() * box_row() + 44.0 + if asked.is_empty() { 0.0 } else { 6.0 }
+    (asked.len() + over.len()).to_float() * box_row() + answers.len().to_float() * answer_row() + 44.0 + if asked.is_empty() { 0.0 } else { 6.0 }
 }
 
 fn draw_box(a: App, mut out: List[ui.Shape]) {
@@ -4899,21 +4946,20 @@ fn draw_box(a: App, mut out: List[ui.Shape]) {
     let mut y = top + if asked.is_empty() { 0.0 } else { 6.0 }
     let row = |y: Float| y + box_row() / 2.0
     for l in asked {
-        out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Coded(16.0, row(y), l, 12.0, true, false, ui.Beside, ui.Plain)]))
+        out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Lettered(16.0, row(y), l, 13.0, true, false, ui.Beside, ui.Plain)]))
         y = y + box_row()
     }
     for (i, l) in answers.with_index() {
-        if i == c.pick { out.push(ui.Box(8.0, y, w - 16.0, box_row(), ui.Sheer(ui.Accent, 0.25))) }
-        out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Words(28.0, row(y), "{i + 1}.  {l}", 13.0, ui.Beside, ui.Accent)]))
-        y = y + box_row()
+        native.button(16.0, y + 2.0, answer_wide(a, i, l), answer_row() - 4.0, "{i + 1}.  {l}", i == c.pick, mut out)
+        y = y + answer_row()
     }
     for l in over {
         out.push(ui.Within(0.0, y + 6.0, w - 10.0, box_row(), [ui.Words(18.0, row(y + 6.0), l, 13.0, ui.Beside, ui.Plain)]))
         y = y + box_row()
     }
     let has_keys = box_field(a).is_some() && !types_in_shell(a) && a.over.is_none()
-    out.push(ui.Box(10.0, y + 8.0, w - 20.0, 28.0, if has_keys { ui.Accent } else { ui.Grey }))
-    out.push(ui.Box(11.0, y + 9.0, w - 22.0, 26.0, ui.Paper))
+    native.field(11.0, y + 8.0, w - 22.0, 28.0, has_keys, mut out)
+    if c.typed() == "" { out.push(ui.Words(18.0, y + 22.0, "Message Claude Code", 13.0, ui.Beside, ui.Sheer(ui.Grey, 0.8))) }
     if !has_keys { out.push(ui.Within(11.0, y + 9.0, w - 22.0, 26.0, [ui.Words(18.0, y + 22.0, c.text, 13.0, ui.Beside, ui.Plain)])) }
 }
 
@@ -4957,8 +5003,9 @@ fn box_hears(mut a: App, what: ui.Input) -> Bool {
             // the second of two quick ones could be on the next question
             if times > 1 { return true }
             let (asked, answers, _) = box_parts(a, c)
-            let i = ((y - a.area.1 - 6.0) / box_row()).to_int() - asked.len()
-            if asked.len() > 0 && y >= a.area.1 + 6.0 + asked.len().to_float() * box_row() && i < answers.len() && x < a.room.0 { allow(mut a, c.id, i) }
+            let top = a.area.1 + 6.0 + asked.len().to_float() * box_row()
+            let i = ((y - top) / answer_row()).to_int()
+            if asked.len() > 0 && y >= top && i < answers.len() && x >= 16.0 && x < 16.0 + answer_wide(a, i, answers[i]) { allow(mut a, c.id, i) }
             true
         },
         _ => false,
@@ -5022,7 +5069,7 @@ fn drop_in(mut a: App, text: Str) {
 fn shell_at(a: App, id: Int) -> Option[Int] { a.shells.with_index().find(|p| p.1.id == id).map(|p| p.0) }
 
 // The strip over a terminal, with the names of all.
-fn lid() -> Float { 26.0 }
+fn lid() -> Float { 32.0 }
 
 // Where the letters begin, from the left.
 fn inset() -> Float { 10.0 }
@@ -5041,6 +5088,7 @@ fn shell_size(a: App) -> (Int, Int) {
 
 // Gives the text what the terminals leave, and tells those of their size.
 fn fit(mut a: App) {
+    if a.fonts.is_none() { a.fonts = Some(fonts.load()) }
     a.area = (a.room.0, floor(a) - box_tall(a))
     if !a.low { return }
     let (columns, rows) = shell_size(a)
@@ -5109,16 +5157,13 @@ fn drop_shell(mut a: App, i: Int) {
 // The names over a terminal, each with its left side, its width and its number.
 fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
     let mut out: List[(Float, Float, Str, Int)] = []
-    let mut x = inset() - 6.0
-    // none is so wide that another one has no room
-    let most = (((a.room.0 - 90.0) / greater(a.shells.len().to_float(), 1.0)) / 6.6).to_int() - 5
+    let mut x = 8.0
+    // as wide as the tabs over the text, while there is room for all
+    let wide = lesser((a.room.0 - 84.0) / greater(a.shells.len().to_float(), 1.0) - 4.0, 220.0)
     for (i, s) in a.shells.with_index() {
-        let whole = if s.term.title == "" { base(s.at) } else { s.term.title }.chars()
-        let room = most.min(28).max(1)
-        let name = if whole.len() > room { "{whole.take(room - 1).join("")}…" } else { whole.join("") }
-        let wide = (name.chars().len() + 5).to_float() * 6.6
-        out.push((x, wide, name, i))
-        x = x + wide + 2.0
+        let whole = if s.term.title == "" { base(s.at) } else { s.term.title }
+        out.push((x, wide, shortened(a, whole, 12.0, wide - 48.0), i))
+        x = x + wide + 4.0
     }
     out
 }
@@ -5126,20 +5171,20 @@ fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
 fn draw_shells(a: App, mut out: List[ui.Shape]) {
     if !a.low { return }
     let (w, y) = (a.room.0, floor(a))
-    let middle = y + lid() / 2.0
+    let middle = y + lid() / 2.0 + 0.5
     out.push(ui.Box(0.0, y, w, low(a), ui.Paper))
     out.push(ui.Box(0.0, y, w, lid(), ui.Sheer(ui.Grey, 0.08)))
     out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
     for (x, wide, name, i) in lid_parts(a) {
         let on = i == a.shell
         if on {
-            out.push(ui.Box(x, y + lid() - 2.0, wide, 2.0, if a.typing { ui.Accent } else { ui.Grey }))
+            out.push(native.round(x, y + 4.0, wide, lid() - 7.0, 7.0, ui.Sheer(ui.Grey, if a.typing { 0.32 } else { 0.2 })))
         }
-        out.push(ui.Coded(x + 6.6, middle, name, 11.0, false, false, ui.Beside, if on { ui.Plain } else { ui.Faint }))
-        out.push(ui.Words(x + wide - 10.0, middle, "×", 12.0, ui.Around, ui.Faint))
+        out.push(ui.Within(x, y, wide, lid(), [ui.Words(x + wide / 2.0, middle, name, 12.0, ui.Around, if on { ui.Plain } else { ui.Faint })]))
+        native.sign(native.Sign.Cross, x + 13.0, middle, 3.0, ui.Faint, mut out)
     }
-    out.push(ui.Words(w - 48.0, middle, "+", 15.0, ui.Around, ui.Plain))
-    out.push(ui.Words(w - 20.0, middle, "⌄", 13.0, ui.Around, ui.Plain))
+    native.sign_button(native.Sign.Plus, w - 46.0, middle, mut out)
+    native.sign_button(native.Sign.Down, w - 20.0, middle, mut out)
     let Some(s) = a.shells.get(a.shell) else { return }
     let mut inside: List[ui.Shape] = []
     s.draw(inset(), y + lid() + 2.0, types_in_shell(a), mut inside)
@@ -5148,7 +5193,7 @@ fn draw_shells(a: App, mut out: List[ui.Shape]) {
         // how far up it is
         let (room, all) = (low(a) - lid(), s.term.len().to_float())
         let tall = greater(room * s.term.rows.to_float() / all, 20.0)
-        out.push(ui.Box(w - 7.0, y + lid() + (s.term.past.len() - s.up).to_float() / s.term.past.len().to_float() * (room - tall), 5.0, tall, ui.Sheer(ui.Grey, 0.5)))
+        out.push(native.round(w - 8.0, y + lid() + (s.term.past.len() - s.up).to_float() / s.term.past.len().to_float() * (room - tall), 6.0, tall, 3.0, ui.Sheer(ui.Grey, 0.5)))
     }
 }
 
@@ -5262,11 +5307,11 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
             }
             if a.over.is_some() { a.over = None }
             if y < top + lid() {
-                if x >= a.room.0 - 34.0 {
+                if x >= a.room.0 - 33.0 {
                     turn_to_shell(mut a, false)
                     a.low = false
-                } else if x >= a.room.0 - 62.0 { new_shell(mut a) } else if let Some((left, wide, _, i)) = lid_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
-                    act_on(mut a, if x >= left + wide - 18.0 { CloseTerminal(i) } else { ShowTerminal(i) })
+                } else if x >= a.room.0 - 60.0 { new_shell(mut a) } else if let Some((left, _, _, i)) = lid_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
+                    act_on(mut a, if x < left + 24.0 { CloseTerminal(i) } else { ShowTerminal(i) })
                 } else { turn_to_shell(mut a, true) }
                 return true
             }
@@ -5923,7 +5968,7 @@ test "what git does with other computers" {
     t.tell(Worked("push"))
     assert_eq(status(t.state), "Pushed main to origin/main")
     t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
-    assert_eq(branch_words(t.state), "main ↓1 ↑2")
+    assert_eq(bar_begins(t.state).map(|p| p.2), ["main", "↓1 ↑2"])
     assert(t.menu("Pull"))
     t.tell(Halted("pull", "hint: a\n\nfatal: b"))
     assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Close", "Merge origin/main into main", "Rebase main on origin/main", "fatal: b"]))
@@ -6395,7 +6440,7 @@ test "a terminal opens under the text, takes the keys and goes" {
 test "a terminal's text is selected, copied, and pasted into" {
     let mut t = with_shell()
     t.tell(Wrote(1, "one two\r\nthree\u{1b}[?2004h".to_bytes()))
-    let top = 340.0 + 26.0 + 2.0
+    let top = 340.0 + 32.0 + 2.0
     hears(mut t, ui.Down(10.0 + 4.0 * 7.5, top + 5.0, 1, no_keys()))
     hears(mut t, ui.Moved(10.0 + 3.0 * 7.5, top + 20.0))
     hears(mut t, ui.Up(10.0 + 3.0 * 7.5, top + 20.0))
@@ -6454,8 +6499,8 @@ test "a terminal scrolls, grows, and passes the pointer on" {
     assert_eq(t.state.shells[0].up, 0)
     t.tell(Wrote(1, "\u{1b}[?1049h\u{1b}[?1000;1006h".to_bytes()))
     let _ = told_shells(mut t)
-    hears(mut t, ui.Down(11.0, 269.0, 1, no_keys()))
-    hears(mut t, ui.Up(11.0, 269.0))
+    hears(mut t, ui.Down(11.0, 275.0, 1, no_keys()))
+    hears(mut t, ui.Up(11.0, 275.0))
     hears(mut t, ui.Wheel(0.0, 32.0))
     assert_eq(told_shells(mut t).map(|x| x.1), [Hear("\u{1b}[<0;1;1M"), Hear("\u{1b}[<0;1;1m"), Hear("\u{1b}[<65;1;20M\u{1b}[<65;1;20M")])
     // the palette has the keys while it is there

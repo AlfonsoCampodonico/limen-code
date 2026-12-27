@@ -1,0 +1,72 @@
+// The controls that are drawn on the canvas, with the round corners, the
+// letters and the greys that macOS gives its own.
+use page/fonts
+use page/marks
+use ui
+
+// A box with round corners: its left, top, width and height.
+pub fn round(x: Float, y: Float, wide: Float, tall: Float, by: Float, ink: ui.Ink) -> ui.Shape { ui.Fill(around(x, y, wide, tall, by), ink) }
+
+// The line around one, inside of it.
+pub fn edge(x: Float, y: Float, wide: Float, tall: Float, by: Float, thick: Float, ink: ui.Ink) -> ui.Shape {
+    let points = around(x + thick / 2.0, y + thick / 2.0, wide - thick, tall - thick, by - thick / 2.0)
+    // on past where it began, so that no notch is left there
+    ui.Stroke(points + points.skip(1).take(1), thick, ink)
+}
+
+fn around(x: Float, y: Float, wide: Float, tall: Float, by: Float) -> List[(Float, Float)] { marks.rounded_box(x, y, wide, tall, marks.smaller(by, marks.smaller(wide, tall) / 2.0)) }
+
+// How wide a text is in the system's letters.
+pub fn across(f: fonts.Fonts, text: Str, size: Float) -> Float { f.width(text, size, marks.plain()) }
+
+// A field's ground, with the ring of the one that has the keys.
+pub fn field(x: Float, y: Float, wide: Float, tall: Float, has_keys: Bool, mut out: List[ui.Shape]) {
+    if has_keys { out.push(round(x - 2.5, y - 2.5, wide + 5.0, tall + 5.0, 8.5, ui.Sheer(ui.Accent, 0.45))) }
+    out.push(round(x, y, wide, tall, 6.0, ui.Paper))
+    out.push(edge(x, y, wide, tall, 6.0, 1.0, if has_keys { ui.Sheer(ui.Accent, 0.6) } else { ui.Sheer(ui.Grey, 0.45) }))
+}
+
+// A button's ground and its words; the main one is what Enter takes.
+pub fn button(x: Float, y: Float, wide: Float, tall: Float, text: Str, main: Bool, mut out: List[ui.Shape]) {
+    out.push(round(x, y, wide, tall, 6.0, if main { ui.Accent } else { ui.Sheer(ui.Grey, 0.25) }))
+    out.push(ui.Within(x, y, wide, tall, [ui.Words(x + wide / 2.0, y + tall / 2.0, text, 13.0, ui.Around, if main { white() } else { ui.Plain })]))
+}
+
+pub fn white() -> ui.Ink { ui.Rgb(255, 255, 255) }
+
+pub enum Sign {
+    Cross,
+    Plus,
+    Up,
+    Down,
+}
+
+// A sign as the system's own are drawn, around a point and so far to each side.
+pub fn sign(what: Sign, x: Float, y: Float, by: Float, ink: ui.Ink, mut out: List[ui.Shape]) {
+    let line = |a: (Float, Float), b: (Float, Float)| ui.Stroke([(x + a.0 * by, y + a.1 * by), (x + b.0 * by, y + b.1 * by)], 1.4, ink)
+    let hook = |y1: Float| ui.Stroke([(x - by, y - y1 * by), (x, y + y1 * by), (x + by, y - y1 * by)], 1.4, ink)
+    match what {
+        Cross => {
+            out.push(line((-1.0, -1.0), (1.0, 1.0)))
+            out.push(line((-1.0, 1.0), (1.0, -1.0)))
+        },
+        Plus => {
+            out.push(line((-1.0, 0.0), (1.0, 0.0)))
+            out.push(line((0.0, -1.0), (0.0, 1.0)))
+        },
+        Up => out.push(hook(-0.5)),
+        Down => out.push(hook(0.5)),
+    }
+}
+
+// The same as a button, with its middle there.
+pub fn sign_button(what: Sign, x: Float, y: Float, mut out: List[ui.Shape]) {
+    out.push(round(x - 11.0, y - 11.0, 22.0, 22.0, 6.0, ui.Sheer(ui.Grey, 0.2)))
+    sign(what, x, y, 4.0, ui.Plain, mut out)
+}
+
+test "corners are no rounder than there is room for" {
+    let points = around(10.0, 20.0, 30.0, 8.0, 99.0)
+    assert(points.all(|p| p.0 >= 9.999 && p.0 <= 40.001 && p.1 >= 19.999 && p.1 <= 28.001))
+    assert(points.any(|p| p.0 < 10.001) && points.any(|p| p.0 > 39.999))
+}

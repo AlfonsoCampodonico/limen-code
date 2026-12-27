@@ -706,8 +706,8 @@ pub fn switch(mut r: git.Repo, p: Place, name: Str, from: Str) -> Result[Move, S
             why_not: |_, _| "",
             clean: |path, b, id| {
                 let mut m = own
-                let was = if id.is_empty() { bytes([]) } else { (read([id])?).get(0) ?? bytes([]) }
-                m.cleaned(path, b, was)
+                let had = if id.is_empty() { bytes([]) } else { (read([id])?).get(0) ?? bytes([]) }
+                m.cleaned(path, b, had)
             },
             smudge: |_, b| Ok(b),
         }

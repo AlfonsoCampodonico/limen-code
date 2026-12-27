@@ -7,7 +7,7 @@
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
 // that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
 // "Terminal" shows one with no program in it, and "wrote PATH" has a file of the
-// folder written there, as a program would.
+// folder written there, as a program would; "said PATH" has it said by Claude Code.
 // With "helped" git itself does its part, given --grant exec=git too, and gh with exec=gh.
 // Folders of agents are given as to the app: --grant folder=codex=DIR:ro
 use agents
@@ -57,6 +57,9 @@ fn main(root: Root) -> Result[(), Str] {
         } else if s.starts_with("wrote ") {
             // in the terminal, which no program is in here
             app.Msg.Wrote(1, (root.fs.read(s.slice(6, s.len())).map_error(|e| e.message())?).to_bytes())
+        } else if s.starts_with("said ") {
+            // in the session of Claude Code, which is not running here
+            app.Msg.Heard(1, root.fs.read(s.slice(5, s.len())).map_error(|e| e.message())?)
         } else if s.starts_with("by ") {
             app.Msg.In(ui.Wheel(0.0, number(s.slice(3, s.len())).to_float()))
         } else {
