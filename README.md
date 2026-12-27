@@ -37,9 +37,14 @@ Apple silicon comes first.
   and a right click removes one, not without asking when that would lose
   something. A worktree's history is in another folder, which the app asks
   you for once, as it can only read what you pick.
-- **Stage, discard and commit**, from Source Control, the status bar and the
-  Git menu: a file, a folder or all of it, also to amend the last commit or
-  end a merge. What git has no copy of is only thrown away after a yes.
+- **Stage, discard and commit**: Source Control has a field for the message and a
+  Commit button over the changes, and each file, folder or list has its buttons to
+  stage, unstage and discard it while the pointer is there. The button's menu also
+  pushes or syncs after the commit, or amends the last one. With nothing to commit
+  it syncs or publishes the branch. What git has no copy of is only thrown away
+  after a yes.
+- **Merge and stash**: Merge Branch… takes another branch into yours, and changes
+  can be stashed and brought back, from the ⋯ beside that button or the Git menu.
 - **Ahead and behind**: the status bar says how many commits the branch has that
   its remote one had not when it was last fetched, and the other way round.
 - **Branches**: a press on the branch in the status bar (⌥⌘B) goes to another one,
@@ -157,7 +162,7 @@ session open: such a window does not show the reply.
 On a Mac with Apple's command line tools (`xcode-select --install`):
 
 ```sh
-brew install AlfonsoCampodonico/limen/limen   # 0.9.23 or later; `brew upgrade limen`
+brew install AlfonsoCampodonico/limen/limen   # 0.9.27 or later; `brew upgrade limen`
 sh dev/mac_app.sh        # makes build/Limen Code.app
 open "build/Limen Code.app"
 ```
@@ -194,7 +199,8 @@ With `:ro` after the path it can write nothing.
 | ⌘D | side by side or one column |
 | ⌘E | whole files or only what is near a change |
 | ⌥⌘K, ⌥⇧⌘K | stage a file, and unstage it |
-| ⇧⌘C | commit |
+| ⇧⌘C | write the message for a commit |
+| ⌘⏎ | commit, with what is typed over the changes |
 | ⌥⌘B | go to another branch, or make one |
 | ⌘S, ⌥⌘S | save, and save all |
 | ⌘Z, ⇧⌘Z | undo and redo |

@@ -63,7 +63,8 @@ enum Task {
     // the user's own settings
     Learn,
     Commit(app.Commit),
-    // "fetch", "pull", "push", "continue" or "abort", and how or where
+    // "fetch", "pull", "push", "join", "stash", "unstash", "continue" or
+    // "abort", and how, where or what
     Other(Str, Str),
     // to a branch, and what it is made from if it is new
     Turn(Str, Str),
@@ -1041,8 +1042,8 @@ test "the repository a folder is in" (fs: virtual Fs) {
 
 test "all that is asked of the runner gets there whole" {
     let w = pulls.Whole { pull: pulls.made_up(7, "Faster", "ana", "topic"), me: "ana", repo: "a/b", remote: "origin", body: "", commits: 1, came: 1, gone: 1, state: "clean", tip: "", ways: [], talk: [], reviews: [], threads: [], runs: [] }
-    let c = app.Commit { message: "One", all: false, amend: true, who: "Ann <ann@example.com>", anyway: false }
-    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
+    let c = app.Commit { message: "One", all: false, amend: true, who: "Ann <ann@example.com>", anyway: false, then: "" }
+    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Other("join", "topic"), Other("stash", ""), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
     for what in asks {
         let j = Job { at: "/r", what: what }
         let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }

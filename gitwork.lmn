@@ -58,6 +58,16 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
             if to == "" || to.starts_with("-") || from.starts_with("-") { return Err("`{to}` is no branch") }
             done(run(exec, at, if from == "" { ["switch", "--quiet", to] } else { ["switch", "--quiet", "--create", to, from] })?)
         },
+        // another branch into the one that is open
+        "join" => {
+            let from = text(ask, "of")
+            if from == "" || from.starts_with("-") { return Err("`{from}` is no branch") }
+            say("Merging…")
+            done(run(exec, at, ["merge", "--no-edit", from])?)
+        },
+        // what changed goes aside, new files too, and comes back
+        "stash" => done(run(exec, at, ["stash", "push", "--include-untracked"])?),
+        "unstash" => done(run(exec, at, ["stash", "pop"])?),
         "continue" | "abort" => {
             let of = text(ask, "of")
             if !["merge", "rebase", "cherry-pick", "revert"].contains(of) { return Err("`{of}` is not known here") }
