@@ -290,7 +290,7 @@ fn swapped(w: Where, puts: List[Put]) -> Option[Bytes] {
     if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return None }
     let version = b.u32_be(4).to_int()
     if version != 2 && version != 3 { return None }
-    let written = info.modified_ms.value()
+    let written = info.modified_ms.value() / 1000
     // where each entry starts
     let mut at: List[Int] = []
     let mut i = 12
@@ -299,7 +299,7 @@ fn swapped(w: Where, puts: List[Put]) -> Option[Bytes] {
         let flags = b.u16_be(i + 40 + wide).to_int()
         if flags & 0x3000 != 0 || b.u32_be(i + 24).to_int() == 16384 { return None }
         // see `read_index`
-        if b.u32_be(i + 8).to_int() * 1000 + b.u32_be(i + 12).to_int() / 1000000 >= written { b.put_u32_be(i + 36, 0.to_uint32()) }
+        if b.u32_be(i + 8).to_int() >= written { b.put_u32_be(i + 36, 0.to_uint32()) }
         at.push(i)
         let from = i + 42 + wide + (flags >> 14 & 1) * 2
         let to = if flags & 0xfff < 0xfff { from + (flags & 0xfff) } else { zero(b, from) }
@@ -404,7 +404,7 @@ fn read_index(w: Where) -> Result[Stage, Str] {
     if sum != bytes_of(0, wide) && sum != name_of(w, b.slice(0, end)) { return Err(bad) }
     s.version = b.u32_be(4).to_int()
     if s.version < 2 || s.version > 4 { return Err("the index has version {s.version}, which cannot be written") }
-    let written = info.modified_ms.value()
+    let written = info.modified_ms.value() / 1000
     let mut i = 12
     let mut last = ""
     for _ in 0..<b.u32_be(8).to_int() {
@@ -415,8 +415,9 @@ fn read_index(w: Where) -> Result[Stage, Str] {
         if flags & 0x4000 != 0 { i = i + 2 }
         let mut head = b.slice(from, i)
         // One that changed when the index was written may have changed right
-        // after that too. This index will be newer, so say it is not known.
-        if head.u32_be(8).to_int() * 1000 + head.u32_be(12).to_int() / 1000000 >= written { head.put_u32_be(36, 0.to_uint32()) }
+        // after that too, and git tells times apart by the second only. This
+        // index will be newer, so say it is not known: git then reads the file.
+        if head.u32_be(8).to_int() >= written { head.put_u32_be(36, 0.to_uint32()) }
         if head.u32_be(24).to_int() == 16384 { return Err("this repository uses a sparse index, which cannot be written yet") }
         let mut path = ""
         if s.version == 4 {
