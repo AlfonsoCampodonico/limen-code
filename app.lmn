@@ -33,6 +33,15 @@ pub struct App {
     // what was begun and not finished, as git.lmn has it
     busy: Str,
     message: Str,
+    // the message for the next commit, as it is typed over the changes, how
+    // often the keys were to go there, and the commit that is being made
+    wrote: Str,
+    jots: Int,
+    making: Option[Commit],
+    // what comes after a pull that does well: "push" or nothing
+    next: Str,
+    // how, or with what, what `doing` says is done
+    doing_with: Str,
     up: Option[git.Up],
     remotes: List[Str],
     // the remote that was last fetched or tried, and why it was not reached
@@ -226,10 +235,10 @@ struct Over {
 enum What {
     // a file, a command, a line: its first letter says
     Any,
-    // a commit's message: its first line, with the rest of it
-    Title(Str, Bool),
+    // another message for the last commit: its first line, with the rest of it
+    Title(Str),
     // the rest, a line at a time
-    Rest(Str, Str, Bool),
+    Rest(Str, Str),
     // who makes the commit
     Who(Commit),
     // the branch of a new worktree
@@ -238,6 +247,8 @@ enum What {
     Which(Bool),
     // the name of a new branch, and what it is made from
     Fresh(Str),
+    // a branch to merge into this one
+    Merging,
     // another name for the branch
     Called,
     // what to say to an agent
@@ -356,6 +367,8 @@ pub struct Commit {
     pub who: Str,
     // without the programs the repository has for it
     pub anyway: Bool,
+    // what comes once it is made: "push", "sync" or nothing
+    pub then: Str,
 }
 
 // What a terminal is to do.
@@ -430,7 +443,8 @@ pub enum Ask {
     // a file with a conflict as our side has it, or theirs
     KeepSide(Str, Bool),
     Make(Commit),
-    // git's "fetch", "pull", "push", "continue" or "abort", and how or where
+    // git's "fetch", "pull", "push", "join", which merges, "stash", "unstash",
+    // "continue" or "abort", and how, where or what
     Sync(Str, Str),
     // a branch, and where its files go
     AddTree(Str, Str),
@@ -536,10 +550,20 @@ pub enum Msg {
     DiscardThese(List[git.Change]),
     RestoreThese(List[git.Change]),
     // the field for a message, for the last commit too
-    Write(Bool),
+    Write,
+    Amend,
     Field(What),
     Question(Str, List[(Str, Msg)]),
     MakeIt(Commit),
+    // what is typed over the changes, and a commit with it: in place of the
+    // last one, and what comes then. The second has asked about unsaved files
+    Worded(Str),
+    CommitIt(Bool, Str),
+    CommitNow(Bool, Str),
+    // pulls, and pushes then
+    SyncAll,
+    JoinIt(Str),
+    StashIt(Bool),
     Do(Str, Str),
     // asks where to first, if that is not known
     ToPush,
@@ -675,6 +699,11 @@ pub fn first() -> App {
         away: "",
         busy: "",
         message: "",
+        wrote: "",
+        jots: 0,
+        making: None,
+        next: "",
+        doing_with: "",
         up: None,
         remotes: [],
         checked: None,
@@ -792,7 +821,6 @@ enum Act {
     Line(Str, find.Hit),
     Near(git.Near),
     Needs(Str),
-    ToCommit,
     Does(Msg),
     // asks for an agent's folder
     Meeting(agents.Kind),
@@ -844,12 +872,20 @@ fn by_folder(a: App, some: List[git.Change], steps: Int, key: Str, of: fn(git.Ch
     let mut last = ""
     for (dir, _, c) in all {
         let fold = "{key}:{dir}"
-        if dir != last { out.push((ui.WithMenu(ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2))))), Turn(fold))) }
+        if dir != last {
+            let line = ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2))))
+            let many = all.count(|x| x.0 == dir) > 1
+            out.push((if key == "Staged Changes" || key == "Changes" { ui.Doing(deeds(key != "Changes", many), line) } else { ui.WithMenu(line) }, Turn(fold)))
+        }
         last = dir
         if dir != "" && a.shut.contains(fold) { continue }
         let mark = letter(c.how)
         let line = ui.Place(ui.Letters(mark), base(c.path))
-        out.push((ui.WithMenu(ui.Under(if dir == "" { steps } else { steps + 1 }, ui.Inked(draw.mark_ink(mark), line))), To(of(c))))
+        let line = ui.Under(if dir == "" { steps } else { steps + 1 }, ui.Inked(draw.mark_ink(mark), line))
+        out.push((match of(c) {
+            Work(_, staged) => ui.Doing(deeds(staged, false), line),
+            _ => ui.WithMenu(line),
+        }, To(of(c))))
     }
 }
 
@@ -892,19 +928,36 @@ fn has(text: Str, query: Str) -> Bool {
     text.to_lower().contains(query)
 }
 
+// The buttons of a line of changes, as VSCode has them: the first lines of
+// its menu.
+fn deeds(staged: Bool, all: Bool) -> List[(ui.Icon, Str)] {
+    let what = if all { " All" } else { "" }
+    if staged { [(ui.Minus, "Unstage{what}")] } else { [(ui.Undo, "Discard{what} Changes"), (ui.Plus, "Stage{what}")] }
+}
+
+fn named(busy: Str) -> Str {
+    match busy {
+        "merge" => "Merge",
+        "rebase" => "Rebase",
+        "revert" => "Revert",
+        _ => "Cherry-Pick",
+    }
+}
+
+fn to_abort(a: App) -> Msg { Question("Abort the {a.busy}? What you settled in it is lost", [("Cancel", All([])), ("Abort the {a.busy}", Do("abort", a.busy))]) }
+
 fn changes(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
     if a.busy != "" && q == "" {
         out.push((ui.Section("A {a.busy} is not finished"), Stay))
-        if a.helped && a.busy != "merge" { out.push((ui.Place(ui.Letters("▸"), "Continue"), Does(Do("continue", a.busy)))) }
+        if a.helped { out.push((ui.Place(ui.Cross, "Abort {named(a.busy)}…"), Does(to_abort(a)))) }
     }
-    if a.is_repo && (dirt(a) > 0 && a.busy != "rebase" || a.busy == "merge") && q == "" { out.push((ui.Place(ui.Letters("✓"), "Commit…"), ToCommit)) }
     for (title, all, staged) in [("Staged Changes", a.staged, true), ("Changes", a.changed, false)] {
         let some = all.filter(|c| has(c.path, q))
         if some.is_empty() { continue }
         let open = !a.shut.contains(title)
-        out.push((ui.WithMenu(ui.Fold(open, ui.Section("{title} ({some.len()})"))), Turn(title)))
+        out.push((ui.Doing(deeds(staged, some.len() > 1), ui.Fold(open, ui.Section("{title} ({some.len()})"))), Turn(title)))
         if !open { continue }
         if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
         by_folder(a, some, 0, title, |c| if c.how == Conflicted { Torn(c.path) } else { Work(c.path, staged) }, mut out)
@@ -1286,7 +1339,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
             Search => "Search",
             Source => "Filter changes",
             Agents => "Filter agents",
-        }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), page))))
+        }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page)))))
     }
     let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
@@ -1306,6 +1359,63 @@ pub fn view(a: App) -> ui.Node[Msg] {
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split), ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole)]
     }, titled))
+}
+
+// Over the changes, the message for a commit, and what is done with it.
+fn to_write(a: App, page: ui.Node[Msg]) -> ui.Node[Msg] {
+    if a.side != Source || !a.is_repo || a.away != "" { return page }
+    let hint = if a.busy == "rebase" { "The rebase has its messages" } else { "Message (⌘⏎ to commit on {branch_name(a)})" }
+    let ways = [
+        usable(committable(a), ui.Item("Commit", "", CommitIt(false, ""))),
+        usable(committable(a) && a.helped && a.remotes.len() > 0, ui.Item("Commit & Push", "", CommitIt(false, "push"))),
+        usable(committable(a) && a.helped && linked(a), ui.Item("Commit & Sync", "", CommitIt(false, "sync"))),
+        ui.Line,
+        usable(a.head.commit != "" && a.busy == "", ui.Item("Amend Last Commit", "", CommitIt(true, ""))),
+    ]
+    ui.Writing(a.wrote, hint, a.jots, |s| Worded(s), [main_deed(a), ui.More(ui.Icon.Down, "Other Ways to Commit", ways), ui.More(ui.Dots, "More Actions", more_deeds(a))], page)
+}
+
+fn committable(a: App) -> Bool { dirt(a) > 0 && a.busy != "rebase" || a.busy == "merge" }
+
+// Whether the branch has one on another computer.
+fn linked(a: App) -> Bool { a.up.map(|u| !u.gone) == Some(true) }
+
+// What the large button does: with nothing to commit, what comes next.
+fn main_deed(a: App) -> ui.Tool[Msg] {
+    let idle = a.doing == ""
+    if ["", "merge"].contains(a.busy) == false && a.helped {
+        return if idle { ui.Action(ui.Forward, "Continue {named(a.busy)}", Do("continue", a.busy)) } else { ui.NoAction(ui.Forward, "Continue {named(a.busy)}") }
+    }
+    if committable(a) {
+        let all = a.staged.is_empty() && a.changed.len() > 0
+        return ui.Action(ui.Done, if a.busy == "merge" { "Commit Merge" } else if all { "Commit All" } else { "Commit" }, CommitIt(false, ""))
+    }
+    if a.helped && a.remotes.len() > 0 && a.head.branch != "" && a.head.commit != "" {
+        if let Some(u) = a.up && !u.gone {
+            if u.ahead + u.behind > 0 {
+                let words = "Sync Changes{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}"
+                return if idle { ui.Action(ui.Reload, words, SyncAll) } else { ui.NoAction(ui.Reload, words) }
+            }
+        } else {
+            return if idle { ui.Action(ui.Export, "Publish Branch", ToPush) } else { ui.NoAction(ui.Export, "Publish Branch") }
+        }
+    }
+    ui.NoAction(ui.Done, "Commit")
+}
+
+// The rest that git is asked for from here, in the words of the menus.
+fn more_deeds(a: App) -> List[ui.Entry[Msg]] {
+    let all = commands(a).find(|p| p.0 == "Git").map(|p| p.1) ?? []
+    let some = |titles: List[Str]| all.filter(|c| titles.contains(c.title)).map(|c| match c.does {
+        Some(m) => usable(c.on, ui.Item(c.title, "", m)),
+        None => ui.Line,
+    })
+    [some(["Pull", "Push", "Publish Branch", "Fetch", "Sync"]), some(["Switch Branch…", "New Branch…", "Merge Branch…"]), some(["Stage All", "Unstage All", "Discard All Changes…"]), some(["Stash All Changes", "Pop Latest Stash"]), some(["Create Pull Request…", "Git Graph"])].with_index().flat_map(|p| (if p.0 == 0 { [] } else { [ui.Line] }) + p.1)
+}
+
+// The commit to make with a message: of what is staged, or of all.
+fn commit_with(a: App, message: Str, amend: Bool, then: Str) -> Commit {
+    Commit { message: message, all: a.staged.is_empty() && a.changed.len() > 0 && !amend, amend: amend, who: "", anyway: false, then: then }
 }
 
 // Between a file and what changed in it, as VSCode has beside its tabs.
@@ -1448,7 +1558,7 @@ fn within_key(some: List[git.Change], key: Str) -> List[git.Change] {
 fn index_menu(some: List[git.Change], staged: Bool) -> List[ui.Entry[Msg]] {
     let what = if some.len() == 1 { "" } else { " All {some.len()}" }
     if staged { return [ui.Item("Unstage{what}", "", UnstageThese(some))] }
-    [ui.Item("Stage{what}", "", StageThese(some)), ui.Item("Discard{what} Changes…", "", DiscardThese(some))]
+    [ui.Item("Discard{what} Changes…", "", DiscardThese(some)), ui.Item("Stage{what}", "", StageThese(some))]
 }
 
 fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)}? Its branch stays, and what git ignores in it goes too", [("Cancel", All([])), ("Remove its folder", DropIt(n.path, false))]) }
@@ -1548,13 +1658,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let torn = conflict_here(a).is_some()
     // another computer can be asked
     let away = a.helped && a.remotes.len() > 0 && a.doing == ""
-    let over = match a.busy {
-        "" => "",
-        "merge" => " Merge",
-        "rebase" => " Rebase",
-        "revert" => " Revert",
-        _ => " Cherry-Pick",
-    }
+    let over = if a.busy == "" { "" } else { " {named(a.busy)}" }
     [
         ("File", [
             c("New File…", "N", folder, Quick("+")),
@@ -1630,20 +1734,24 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             c("Stage All", "", a.changed.len() > 0, StageThese(a.changed)),
             c("Unstage All", "", a.staged.len() > 0, UnstageThese(a.staged)),
+            c("Discard All Changes…", "", a.changed.any(|x| x.how != Conflicted), DiscardThese(a.changed.filter(|x| x.how != Conflicted))),
+            c("Stash All Changes", "", a.helped && a.doing == "" && dirt(a) > 0 && a.busy == "" && a.head.commit != "", StashIt(false)),
+            c("Pop Latest Stash", "", a.helped && a.doing == "" && a.busy == "" && a.head.commit != "", StashIt(true)),
             line,
             c("Take Ours", "", torn, Take(Ours)),
             c("Take Theirs", "", torn, Take(Theirs)),
             c("Take Both", "", torn, Take(Together)),
             line,
-            c("Commit…", "shift+C", dirt(a) > 0 && a.busy != "rebase" || a.busy == "merge", Write(false)),
-            c("Amend Last Commit…", "", a.head.commit != "", Write(true)),
+            c("Commit…", "shift+C", committable(a), Write),
+            c("Amend Last Commit…", "", a.head.commit != "", Amend),
             line,
             c("Fetch", "", away, Do("fetch", "")),
             c("Pull", "", away && a.up.is_some() && a.busy == "", Do("pull", "")),
             c(if a.up.is_none() || a.up.map(|u| u.gone) == Some(true) { "Publish Branch" } else { "Push" }, "", away && a.head.branch != "", ToPush),
+            c("Sync", "", away && linked(a) && a.busy == "", SyncAll),
             line,
             c("Continue{over}", "", a.helped && a.busy != "" && a.busy != "merge", Do("continue", a.busy)),
-            c("Abort{over}…", "", a.helped && a.busy != "", Question("Abort the {a.busy}? What you settled in it is lost", [("Cancel", All([])), ("Abort the {a.busy}", Do("abort", a.busy))])),
+            c("Abort{over}…", "", a.helped && a.busy != "", to_abort(a)),
             line,
             c("Create Pull Request…", "", away && a.head.branch != "" && a.head.commit != "" && a.busy == "", ToPropose),
             line,
@@ -1651,6 +1759,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Git Graph", "alt+shift+G", a.is_repo, Reveal(Tree)),
             c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
             c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
+            c("Merge Branch…", "", a.helped && a.doing == "" && a.busy == "" && a.head.commit != "", Field(Merging)),
             c("Rename Branch…", "", a.head.branch != "", Field(Called)),
             c("Delete Branch…", "", a.is_repo && a.head.commit != "", Field(Which(true))),
             line,
@@ -2700,20 +2809,8 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
     }
 }
 
-fn commit_of_all(a: App, message: Str, amend: Bool) -> (Str, Msg) {
-    // a merge can leave everything as it was
-    let merges = a.busy == "merge" && !amend
-    let c = Commit { message: message, all: a.staged.is_empty() && a.changed.len() > 0 && !amend, amend: amend, who: "", anyway: false }
-    let words = if amend {
-        "Amend the last commit{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}"
-    } else if c.all {
-        "Commit all {many(a.changed.len(), "changed file")} to {branch_name(a)}"
-    } else if merges {
-        "Commit the merge to {branch_name(a)}{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}"
-    } else {
-        "Commit {many(a.staged.len(), "staged file")} to {branch_name(a)}"
-    }
-    (words, MakeIt(c))
+fn amended(a: App, message: Str) -> (Str, Msg) {
+    ("Amend the last commit{if a.staged.is_empty() { "" } else { ", with {many(a.staged.len(), "staged file")}" }}", MakeIt(commit_with(a, message, true, "")))
 }
 
 // Where the files of a new worktree go: beside this folder.
@@ -2739,21 +2836,21 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
     let line = text.trim()
     match what {
         Any => choices(a, text),
-        Title(rest, amend) => {
+        Title(rest) => {
             if line == "" {
-                return [said(if amend { "Type another message for the last commit" } else { "Type a message for a commit on {branch_name(a)}" })]
+                return [said("Type another message for the last commit")]
             }
-            let (words, does) = commit_of_all(a, if rest == "" { line } else { "{line}\n\n{rest}" }, amend)
-            [one(words, does), one("Write a description too…", Field(Rest(line, rest, amend)))]
+            let (words, does) = amended(a, if rest == "" { line } else { "{line}\n\n{rest}" })
+            [one(words, does), one("Write a description too…", Field(Rest(line, rest)))]
         },
-        Rest(title, rest, amend) => {
+        Rest(title, rest) => {
             let so_far = [said(title)] + (if rest == "" { [] } else { rest.split("\n").map(|l| said("  {l}")) })
-            let (words, does) = commit_of_all(a, if rest == "" { title } else { "{title}\n\n{rest}" }, amend)
+            let (words, does) = amended(a, if rest == "" { title } else { "{title}\n\n{rest}" })
             let first = if line == "" { one(words, does) } else {
-                one("Add this line", Field(Rest(title, if rest == "" { line } else { "{rest}\n{line}" }, amend)))
+                one("Add this line", Field(Rest(title, if rest == "" { line } else { "{rest}\n{line}" })))
             }
             let how = if line == "" { [said("Or type the next line of the description")] } else { [] }
-            [first] + how + (if line == "" && rest != "" { [one("Leave a line empty", Field(Rest(title, "{rest}\n", amend)))] } else { [] }) + so_far
+            [first] + how + (if line == "" && rest != "" { [one("Leave a line empty", Field(Rest(title, "{rest}\n")))] } else { [] }) + so_far
         },
         Who(c) => {
             let (from, to) = (line.index_of(" <") ?? -1, line.last_index_of(">") ?? -1)
@@ -2798,6 +2895,12 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             }
         },
         Which(gone) => branch_picks(a, line, gone),
+        Merging => {
+            let some = a.branches.filter(|n| n.kind != git.Named.Label && n.name != a.head.branch && !n.name.ends_with("/HEAD") && has(n.name, line.to_lower()))
+            if some.is_empty() {
+                [said(if line == "" { "There is no other branch" } else { "No such branch" })]
+            } else { some.map(|n| Choice { text: n.name, marked: [], note: "into {branch_name(a)}", does: Some(JoinIt(n.name)) }) }
+        },
         Fresh(from) => {
             if line == "" { return [said("Type a name for the new branch, from {if from == "HEAD" { branch_name(a) } else { short_ref(from) }}")] }
             if !is_branch(line) { return [said("No branch can be called so")] }
@@ -3694,7 +3797,6 @@ fn act(mut a: App, what: Act) {
         Fold(path) => turn(mut a, path),
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
         Needs(path) => act_on(mut a, Permit(path)),
-        ToCommit => act_on(mut a, Write(false)),
         Does(m) => act_on(mut a, m),
         Meeting(kind) => act_on(mut a, Introduce(kind)),
         Request(n) => {
@@ -4264,6 +4366,9 @@ fn found(mut a: App, s: git.Status) {
     a.changed = s.changed
     a.files = s.files
     a.near = s.near
+    // a merge has its message, until it is over
+    if s.busy == "merge" && a.busy != "merge" && a.wrote.trim() == "" { a.wrote = s.message.trim() }
+    if s.busy == "" && a.busy == "merge" && a.wrote.trim() == a.message.trim() { a.wrote = "" }
     a.busy = s.busy
     a.message = s.message
     a.up = s.up
@@ -4526,15 +4631,22 @@ fn act_on(mut a: App, m: Msg) {
         },
         Field(what) => {
             a.trouble = ""
-            if let Which(_) = what { a.asks.push(Branches) }
+            if let Which(_) | Merging = what { a.asks.push(Branches) }
             ask_for(mut a, what, if what == Called { a.head.branch } else { "" })
         },
-        Write(amend) => {
-            let last = if amend { commit_of(a, a.head.commit).map(|c| c.message) ?? "" } else { a.message }
+        // the message is typed over the changes
+        Write => {
+            if a.side != Source { a.query = "" }
+            a.side = Source
+            a.hidden = false
+            a.jots = a.jots + 1
+        },
+        Amend => {
+            let last = commit_of(a, a.head.commit).map(|c| c.message) ?? ""
             let end = last.index_of("\n") ?? last.len()
-            let does = Title(last.slice(end, last.len()).trim(), amend)
+            let does = Title(last.slice(end, last.len()).trim())
             if dirty_files(a).len() > 0 {
-                ask_to_save(mut a, dirty_files(a), "Commit", Write(amend))
+                ask_to_save(mut a, dirty_files(a), "Commit", Amend)
                 // what is not saved can also stay out of it
                 a.over = a.over.map(|o| { o with list: [o.list[0], Choice { text: "Commit without what is not saved", marked: [], note: "", does: Some(All([Field(does)])) }, o.list[2]] })
             } else {
@@ -4563,10 +4675,15 @@ fn act_on(mut a: App, m: Msg) {
             if a.doing != "" { return }
             a.trouble = ""
             a.doing = what
+            a.doing_with = how
+            a.next = ""
             a.said = "{match what {
                 "fetch" => "Fetching",
                 "pull" => "Pulling",
                 "push" => "Pushing",
+                "join" => "Merging {how}",
+                "stash" => "Stashing what changed",
+                "unstash" => "Bringing back what was stashed",
                 "continue" => "Going on with the {how}",
                 _ => "Aborting the {how}",
             }}…"
@@ -4601,12 +4718,17 @@ fn act_on(mut a: App, m: Msg) {
                 "pull" => "Pulled from {to}",
                 "switch" => "Switched to {branch_name(a)}",
                 "push" => "Pushed {a.head.branch} to {to}",
+                "join" => "{branch_name(a)} has all of {a.doing_with} now",
+                "stash" => "Stashed what changed. Pop Latest Stash brings it back",
+                "unstash" => "Brought back what was stashed last",
                 "continue" => "Done",
                 _ => "Aborted",
             }
+            if what == "pull" && a.next == "push" { act_on(mut a, ToPush) }
         },
         Halted(what, why) => {
             a.doing = ""
+            a.next = ""
             a.said = ""
             let both = a.up.map(|u| u.ahead > 0 && u.behind > 0) == Some(true) && a.busy == ""
             let name = a.up.map(|u| u.name) ?? ""
@@ -4618,11 +4740,49 @@ fn act_on(mut a: App, m: Msg) {
             // what was written is not lost with it
             if let Some((x, text)) = a.sending { compose(mut a, x, "", text) }
             a.sending = None
-            let title = if ["start", "create", "review", "reply", "merge"].contains(what) { "GitHub did not take it" } else if what == "pull" && both { "{a.head.branch} and {name} both have commits of their own" } else if a.busy != "" { "The {a.busy} stopped: settle what is left, and go on" } else { "Git did not {what}" }
+            let title = if ["start", "create", "review", "reply", "merge"].contains(what) { "GitHub did not take it" } else if what == "pull" && both { "{a.head.branch} and {name} both have commits of their own" } else if a.busy != "" { "The {a.busy} stopped: settle what is left, and go on" } else {
+                "Git did not {match what {
+                "join" => "merge {a.doing_with}",
+                "unstash" => "bring back what was stashed",
+                _ => what,
+            }}"
+            }
             a.over = Some(told(title, [("Close", All([]))] + ways, why))
+        },
+        Worded(s) => { a.wrote = s },
+        CommitIt(amend, then) => {
+            if !amend && a.wrote.trim() == "" {
+                a.jots = a.jots + 1
+                a.said = "Type a message for the commit first"
+            } else if dirty_files(a).len() > 0 {
+                ask_to_save(mut a, dirty_files(a), "Commit", CommitNow(amend, then))
+                // what is not saved can also stay out of it
+                a.over = a.over.map(|o| { o with list: [o.list[0], Choice { text: "Commit without what is not saved", marked: [], note: "", does: Some(CommitNow(amend, then)) }, o.list[2]] })
+            } else { act_on(mut a, CommitNow(amend, then)) }
+        },
+        // one that is amended keeps its message where none was typed
+        CommitNow(amend, then) => {
+            let typed = a.wrote.trim()
+            let words = if amend && typed == "" { commit_of(a, a.head.commit).map(|c| c.message.trim()) ?? "" } else { typed }
+            if words == "" {
+                a.jots = a.jots + 1
+                a.said = "Type a message for the commit first"
+            } else { act_on(mut a, MakeIt(commit_with(a, words, amend, then))) }
+        },
+        SyncAll => if a.doing == "" {
+            if !linked(a) { return act_on(mut a, ToPush) }
+            act_on(mut a, Do("pull", ""))
+            a.next = "push"
+        },
+        JoinIt(name) => if dirty_files(a).len() > 0 { ask_to_save(mut a, dirty_files(a), "Merge", JoinIt(name)) } else { act_on(mut a, Do("join", name)) },
+        StashIt(back) => if dirty_files(a).len() > 0 {
+            ask_to_save(mut a, dirty_files(a), if back { "Pop" } else { "Stash" }, StashIt(back))
+        } else {
+            act_on(mut a, Do(if back { "unstash" } else { "stash" }, ""))
         },
         MakeIt(c) => {
             a.said = "Committing…"
+            a.making = Some(c)
             a.asks.push(Make(c))
         },
         GoTo(name, from) => if from != "HEAD" && dirty_files(a).len() > 0 { ask_to_save(mut a, dirty_files(a), "Switch", GoTo(name, from)) } else {
@@ -4633,7 +4793,10 @@ fn act_on(mut a: App, m: Msg) {
         LoseIt(name, anyway) => a.asks.push(Lose(name, anyway)),
         Branched(refs) => {
             a.branches = refs
-            if let Some(o) = a.over && let Which(_) = o.what && o.title == "" { a.over = Some({ o with list: answers(a, o.what, o.text) }) }
+            if let Some(o) = a.over && o.title == "" && (match o.what {
+                Which(_) | Merging => true,
+                _ => false,
+            }) { a.over = Some({ o with list: answers(a, o.what, o.text) }) }
         },
         InTheWay(name, files, known) => {
             a.said = ""
@@ -4646,6 +4809,16 @@ fn act_on(mut a: App, m: Msg) {
         DropIt(path, all) => a.asks.push(DropTree(path, all)),
         Committed(id, title) => {
             a.said = "Committed {id}: {title}"
+            let made = a.making
+            a.making = None
+            if let Some(c) = made {
+                if c.message == a.wrote.trim() { a.wrote = "" }
+                match c.then {
+                    "push" => act_on(mut a, ToPush),
+                    "sync" => act_on(mut a, SyncAll),
+                    _ => {},
+                }
+            }
         },
         Nameless(c) => {
             a.said = ""
@@ -4824,7 +4997,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -6276,22 +6449,32 @@ test "what changed is staged, and a commit is made of it" {
     assert(t.menu("Stage File"))
     assert_eq(t.state.asks.last(), Some(Stage([a])))
     let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files }
+    // the message is over the changes, and there is no commit without it
+    let hint = "Message (⌘⏎ to commit on main)"
+    assert(t.menu("Commit…"))
+    assert_eq((t.state.side, t.state.jots), (Source, 1))
     // with nothing staged, a commit has all of it, and says so
-    assert(t.menu("Commit…"))
-    assert(t.state.over.map(|o| o.list[0].does.is_none()) == Some(true))
-    hears(mut t, ui.Edited("One", 3, 3))
-    assert_eq(t.state.over.map(|o| o.list[0].text), Some("Commit all 2 changed files to main"))
-    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert(t.click("Commit All"))
+    assert_eq((t.state.jots, status(t.state)), (2, "Type a message for the commit first"))
+    assert(t.enter(hint, "One\n\nWhy.\n") && t.click("Commit All"))
+    let c = Commit { message: "One\n\nWhy.", all: false, amend: false, who: "", anyway: false, then: "" }
+    assert_eq(t.state.asks.last(), Some(Make({ c with all: true })))
+    // the buttons of a line and of what is over it
+    assert(t.do_at("b.yaml", "Stage"))
+    assert_eq(t.state.asks.last(), Some(Stage(t.state.changed.filter(|x| x.path == "b.yaml"))))
+    assert(t.do_at("Changes (2)", "Stage All"))
+    assert_eq(t.state.asks.last(), Some(Stage(t.state.changed)))
+    assert(t.do_at("b.yaml", "Discard Changes"))
+    assert_eq(t.state.over.map(|o| o.title), Some("Delete b.yaml? Git has no copy"))
+    t.tell(All([]))
+    t.state.over = None
     t.tell(Found({ s with staged: [a], changed: s.changed.skip(1) }))
-    assert(t.menu("Commit…"))
-    hears(mut t, ui.Edited("One", 3, 3))
-    hears(mut t, ui.Pressed("Down", no_keys()))
-    hears(mut t, ui.Pressed("Enter", no_keys()))
-    hears(mut t, ui.Edited("Why.", 4, 4))
-    hears(mut t, ui.Pressed("Enter", no_keys()))
-    let c = Commit { message: "One\n\nWhy.", all: false, amend: false, who: "", anyway: false }
-    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert(t.do_at("a.go", "Unstage"))
+    assert_eq(t.state.asks.last(), Some(Unstage([a])))
+    assert(t.click("Commit"))
     assert_eq(t.state.asks.last(), Some(Make(c)))
+    // what is typed stays until it is made
+    assert_eq(t.state.wrote, "One\n\nWhy.\n")
     // it asks for a name where there is none
     t.tell(Nameless(c))
     hears(mut t, ui.Edited("Ada <ada@example.com>", 21, 21))
@@ -6306,6 +6489,60 @@ test "what changed is staged, and a commit is made of it" {
     assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "Commit without its hooks", "one", "two    x"]))
     t.tell(Refused({ c with anyway: true }, "no key"))
     assert_eq(t.state.over.map(|o| o.list.map(|l| l.text)), Some(["Close", "no key"]))
+    t.tell(Committed("abc1234", "One"))
+    assert_eq(t.state.wrote, "")
+}
+
+test "a commit is pushed, and what git does with branches and the stash" {
+    let mut t = began()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files, remotes: ["origin"], up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }
+    t.tell(Found(s))
+    t.tell(Helped(true))
+    t.tell(Worded("One"))
+    assert(t.menu("Commit & Sync"))
+    assert_eq(t.state.asks.last(), Some(Make(Commit { message: "One", all: true, amend: false, who: "", anyway: false, then: "sync" })))
+    t.tell(Committed("abc1234", "One"))
+    assert_eq((t.state.asks.last(), t.state.wrote), (Some(Sync("pull", "")), ""))
+    t.tell(Worked("pull"))
+    assert_eq(t.state.asks.last(), Some(Sync("push", "")))
+    t.tell(Worked("push"))
+    // what did not pull is not pushed, then or later
+    t.tell(SyncAll)
+    t.tell(Halted("pull", "no"))
+    assert_eq((t.state.next, t.state.asks.last()), ("", Some(Sync("pull", ""))))
+    t.state.over = None
+    // with nothing to commit, the button does what comes next
+    t.tell(Found({ s with changed: [], up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
+    assert(!t.click("Commit") && t.click("Sync Changes ↓1 ↑2"))
+    t.tell(Worked("pull"))
+    t.tell(Worked("push"))
+    t.tell(Found({ s with changed: [], up: None }))
+    assert(t.click("Publish Branch"))
+    t.tell(Worked("push"))
+    t.tell(Found(s))
+    assert(t.menu("Merge Branch…"))
+    let one = |name: Str, kind: git.Named| git.Ref { name: name, kind: kind, commit: "abc" }
+    t.tell(Branched([one("main", Local), one("origin/fix", Remote), one("topic", Local), one("v1", git.Named.Label)]))
+    assert_eq(t.state.over.map(|o| o.list.map(|c| "{c.text} {c.note}")), Some(["origin/fix into main", "topic into main"]))
+    hears(mut t, ui.Edited("top", 3, 3))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((t.state.asks.last(), status(t.state)), (Some(Sync("join", "topic")), "Merging topic…"))
+    t.tell(Worked("join"))
+    assert_eq(status(t.state), "main has all of topic now")
+    assert(t.menu("Stash All Changes"))
+    assert_eq(t.state.asks.last(), Some(Sync("stash", "")))
+    t.tell(Worked("stash"))
+    assert(t.menu("Pop Latest Stash"))
+    assert_eq(t.state.asks.last(), Some(Sync("unstash", "")))
+    t.tell(Worked("unstash"))
+    // a merge that stops has its message there, and goes with it
+    t.tell(Found({ s with busy: "merge", message: "Merge topic" }))
+    assert_eq(t.state.wrote, "Merge topic")
+    assert(t.choose("Abort Merge…"))
+    t.state.over = None
+    t.tell(Found(s))
+    assert_eq(t.state.wrote, "")
 }
 
 test "conflicts are settled side by side" {
@@ -6334,7 +6571,8 @@ test "conflicts are settled side by side" {
     assert_eq(t.state.asks.last(), Some(Save("a.yaml", one, None, 0)))
     // the message for the merge is there already
     assert(t.menu("Commit…"))
-    assert_eq(t.state.over.map(|o| o.text), Some("Merge side"))
+    assert_eq(t.state.wrote, "Merge side")
+    assert(t.click("Commit Merge"))
 }
 
 test "what git does with other computers" {
