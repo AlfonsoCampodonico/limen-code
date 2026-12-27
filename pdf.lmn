@@ -1,0 +1,778 @@
+// Finds the pages of a PDF, and makes of each a PDF of its own, as large as it
+// is to be drawn. The platform draws the first page of a file, at one pixel for
+// a point: so what it is given is the file with another page tree at its end, of
+// that page alone, enlarged. Nothing in the page itself is read here.
+// ISO 32000-1, sections 7.3 to 7.7 and 12.5.5.
+//
+// A value is kept as the bytes it is written in, and read when it is needed.
+// Nothing here fails or goes on for ever on a file that is broken.
+use compress
+
+pub struct Book {
+    data: Bytes,
+    places: Map[Int, Place],
+    // what the end of the file says: where the tree begins, and how it is locked
+    trailer: Map[Str, Bytes],
+    pub leaves: List[Leaf],
+    // the object the tree begins with
+    tree: Int,
+    // object streams that were read, and where each object in them is
+    opened: Map[Int, (Bytes, List[(Int, Int)])],
+}
+
+// Where an object is: at a byte, with its generation, or in an object stream
+// as so manieth.
+enum Place {
+    At(Int, Int),
+    In(Int, Int),
+    Gone,
+}
+
+// A page: its object, how large it is as it is shown, and what is seen of it.
+pub struct Leaf {
+    id: Int,
+    pub width: Float,
+    pub height: Float,
+    left: Float,
+    low: Float,
+    right: Float,
+    high: Float,
+    // how often it is turned to the right
+    turned: Int,
+    // what it has and what it takes from the tree over it
+    has: Map[Str, Bytes],
+}
+
+pub fn is_pdf(path: Str) -> Bool { path.to_lower().ends_with(".pdf") }
+
+// ---------- values ----------
+
+fn is_white(c: Int) -> Bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
+
+// ( ) < > [ ] { } / %
+fn is_sign(c: Int) -> Bool { c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37 }
+
+fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
+
+// Past white space and remarks.
+fn skip(b: Bytes, from: Int) -> Int {
+    let mut i = from
+    while i < b.len() {
+        if b[i] == 37 {
+            while i < b.len() && b[i] != 10 && b[i] != 13 { i = i + 1 }
+        } else if is_white(b[i]) { i = i + 1 } else { break }
+    }
+    i
+}
+
+// Where the word that begins at `i` ends: a number, a name, a text, or a sign
+// that begins or ends a list.
+fn word_end(b: Bytes, from: Int) -> Int {
+    let n = b.len()
+    if from >= n { return n }
+    let c = b[from]
+    let mut i = from + 1
+    if c == 40 {
+        let mut deep = 1
+        while i < n && deep > 0 {
+            if b[i] == 92 { i = i + 1 } else if b[i] == 40 { deep = deep + 1 } else if b[i] == 41 { deep = deep - 1 }
+            i = i + 1
+        }
+        return i.min(n)
+    }
+    if (c == 60 || c == 62) && i < n && b[i] == c { return i + 1 }
+    if c == 60 {
+        while i < n && b[i] != 62 { i = i + 1 }
+        return (i + 1).min(n)
+    }
+    if is_sign(c) && c != 47 { return i }
+    while i < n && !is_white(b[i]) && !is_sign(b[i]) { i = i + 1 }
+    i
+}
+
+// Where the number that begins at `i` ends, or `i` when there is none.
+fn digits(b: Bytes, from: Int) -> Int {
+    let mut i = from
+    while i < b.len() && is_digit(b[i]) { i = i + 1 }
+    i
+}
+
+// Where the value that begins at `i` ends: a list as a whole, and "3 0 R".
+fn value_end(b: Bytes, from: Int) -> Int {
+    let mut i = from
+    let mut deep = 0
+    while i < b.len() {
+        let end = word_end(b, i)
+        let c = b[i]
+        if c == 91 || c == 60 && end == i + 2 && b[i + 1] == 60 { deep = deep + 1 }
+        if c == 93 || c == 62 && end == i + 2 { deep = deep - 1 }
+        if deep <= 0 {
+            if is_digit(c) && let Some((_, past)) = link_at(b, i) { return past }
+            return end
+        }
+        i = skip(b, end)
+    }
+    b.len()
+}
+
+// The object that "3 0 R" at `i` names, and where that ends.
+fn link_at(b: Bytes, i: Int) -> Option[(Int, Int)] {
+    let a = digits(b, i)
+    if a == i || a - i > 9 { return None }
+    let g = skip(b, a)
+    let h = digits(b, g)
+    let r = skip(b, h)
+    if g == a || h == g || r == h || r >= b.len() || b[r] != 82 { return None }
+    if r + 1 < b.len() && !is_white(b[r + 1]) && !is_sign(b[r + 1]) { return None }
+    Some((b.slice(i, a).to_str().parse_int()?, r + 1))
+}
+
+fn link(raw: Bytes) -> Option[Int] { link_at(raw, 0).map(|l| l.0) }
+
+// What is in a list, one after another.
+fn items(raw: Bytes) -> List[Bytes] {
+    let mut out: List[Bytes] = []
+    if raw.is_empty() || raw[0] != 91 { return out }
+    let mut i = skip(raw, 1)
+    while i < raw.len() && raw[i] != 93 {
+        let end = value_end(raw, i)
+        out.push(raw.slice(i, end))
+        i = skip(raw, end)
+    }
+    out
+}
+
+// What is in a dictionary, by name.
+fn dict(raw: Bytes) -> Map[Str, Bytes] {
+    let mut out: Map[Str, Bytes] = map()
+    if raw.len() < 4 || raw[0] != 60 || raw[1] != 60 { return out }
+    let mut i = skip(raw, 2)
+    while i < raw.len() && raw[i] == 47 {
+        let name = word_end(raw, i)
+        let from = skip(raw, name)
+        if from >= raw.len() || raw[from] == 62 && word_end(raw, from) == from + 2 { break }
+        let end = value_end(raw, from)
+        out[raw.slice(i + 1, name).to_str()] = raw.slice(from, end)
+        i = skip(raw, end)
+    }
+    out
+}
+
+fn written(d: Map[Str, Bytes]) -> Str { "<<" + d.entries().map(|e| "/{e.0} {e.1.to_str()}").join("\n") + ">>" }
+
+fn whole(raw: Bytes) -> Option[Int] { raw.to_str().parse_int() }
+
+fn real(raw: Bytes) -> Option[Float] {
+    let s = raw.to_str()
+    // ".5" and "5." are numbers here
+    let s = if s.ends_with(".") { "{s}0" } else { s }
+    let s = if s.starts_with(".") { "0{s}" } else if s.starts_with("-.") { "-0{s.slice(1, s.len())}" } else { s }
+    s.parse_float()
+}
+
+// ---------- objects ----------
+
+// The object with this number, "" when there is none.
+fn object(mut self: Book, id: Int) -> Bytes {
+    match self.places.get(id) {
+        Some(At(at, _)) => {
+            match head(self.data, at) {
+                Some((n, from)) if n == id => self.data.slice(from, value_end(self.data, from)),
+                _ => bytes([]),
+            }
+        },
+        Some(In(stream, _)) => {
+            self.unpack(stream)
+            let (b, all) = self.opened[stream]
+            // by its number: how manieth it is said to be can be wrong
+            match all.find(|p| p.0 == id) {
+                Some(p) => {
+                    let from = skip(b, p.1)
+                    b.slice(from, value_end(b, from))
+                },
+                None => bytes([]),
+            }
+        },
+        _ => bytes([]),
+    }
+}
+
+// A value, or the object that it names.
+fn follow(mut self: Book, raw: Bytes) -> Bytes {
+    let mut raw = raw
+    for _ in 0..<16 {
+        let Some(id) = link(raw) else { return raw }
+        raw = self.object(id)
+    }
+    bytes([])
+}
+
+// The number of the object that begins at a byte, "3 0 obj", and where what it
+// holds does.
+fn head(b: Bytes, at: Int) -> Option[(Int, Int)] {
+    let i = skip(b, at)
+    let a = digits(b, i)
+    let g = skip(b, a)
+    let h = digits(b, g)
+    let o = skip(b, h)
+    if a == i || h == g || b.slice(o, o + 3).to_str() != "obj" { return None }
+    Some((b.slice(i, a).to_str().parse_int()?, skip(b, o + 3)))
+}
+
+// What a stream holds, whose dictionary begins at `from`.
+fn stream(mut self: Book, from: Int) -> Result[(Map[Str, Bytes], Bytes), Str] {
+    let end = value_end(self.data, from)
+    let d = dict(self.data.slice(from, end))
+    let word = skip(self.data, end)
+    if self.data.slice(word, word + 6).to_str() != "stream" { return Err("no stream") }
+    let mut at = word + 6
+    if self.data.get(at) == Some(13) { at = at + 1 }
+    if self.data.get(at) == Some(10) { at = at + 1 }
+    let size = whole(self.follow(d.get("Length") ?? bytes([]))) ?? 0
+    let raw = self.data.slice(at, at + size)
+    let first = |b: Bytes| if b.len() > 0 && b[0] == 91 { items(b).first() ?? bytes([]) } else { b }
+    let filter = self.follow(d.get("Filter") ?? bytes([]))
+    if filter.is_empty() { return Ok((d, raw)) }
+    if first(filter).to_str() != "/FlateDecode" || items(filter).len() > 1 { return Err("a stream in {filter.to_str()}") }
+    let with = first(self.follow(d.get("DecodeParms") ?? bytes([])))
+    let with = dict(self.follow(with))
+    let out = opened(raw)?
+    let n = |name: Str, or: Int| with.get(name).flat_map(|v| whole(v)) ?? or
+    if n("Predictor", 1) < 10 { return Ok((d, out)) }
+    Ok((d, unlike(out, (n("Columns", 1) * n("Colors", 1) * n("BitsPerComponent", 8) + 7) / 8)))
+}
+
+// Some count the end of the line after it as its own.
+fn opened(raw: Bytes) -> Result[Bytes, Str] {
+    let most = 256 * 1024 * 1024
+    let mut n = raw.len()
+    let first = compress.unzlib(raw, most)
+    for _ in 0..<2 {
+        if first.is_ok() || n == 0 || raw[n - 1] != 10 && raw[n - 1] != 13 { break }
+        n = n - 1
+        if let Ok(b) = compress.unzlib(raw.slice(0, n), most) { return Ok(b) }
+    }
+    first
+}
+
+// Rows that say how they differ from the one before, as a PNG's do.
+fn unlike(b: Bytes, wide: Int) -> Bytes {
+    if wide < 1 { return b }
+    let mut out = bytes([])
+    out.reserve(b.len())
+    let mut i = 0
+    while i + wide < b.len() {
+        let kind = b[i]
+        let row = out.len()
+        for k in 0..<wide {
+            let left = if k > 0 { out[row + k - 1] } else { 0 }
+            let up = if row > 0 { out[row + k - wide] } else { 0 }
+            let more = match kind {
+                1 => left,
+                2 => up,
+                3 => (left + up) / 2,
+                4 => {
+                    let far = if k > 0 && row > 0 { out[row + k - wide - 1] } else { 0 }
+                    let p = left + up - far
+                    let (a, c, e) = ((p - left).abs(), (p - up).abs(), (p - far).abs())
+                    if a <= c && a <= e { left } else if c <= e { up } else { far }
+                },
+                _ => 0,
+            }
+            out.push((b[i + 1 + k] + more) % 256)
+        }
+        i = i + wide + 1
+    }
+    out
+}
+
+// Reads an object stream, once.
+fn unpack(mut self: Book, id: Int) {
+    if self.opened.contains(id) { return }
+    self.opened[id] = (bytes([]), [])
+    // one in another would be broken
+    let Some(At(at, _)) = self.places.get(id) else { return }
+    let Some((n, from)) = head(self.data, at) else { return }
+    if n != id { return }
+    let Ok((d, b)) = self.stream(from) else { return }
+    let first = whole(d.get("First") ?? bytes([])) ?? 0
+    let mut all: List[(Int, Int)] = []
+    let mut i = skip(b, 0)
+    while i < first && i < b.len() {
+        let a = digits(b, i)
+        let o = skip(b, a)
+        let e = digits(b, o)
+        if a == i || e == o { break }
+        all.push((b.slice(i, a).to_str().parse_int() ?? 0, first + (b.slice(o, e).to_str().parse_int() ?? 0)))
+        i = skip(b, e)
+    }
+    self.opened[id] = (b, all)
+}
+
+// ---------- where the objects are ----------
+
+pub fn read(data: Bytes) -> Result[Book, Str] {
+    // what is before the beginning is not counted
+    let Some(from) = data.slice(0, 4096).to_str().index_of("%PDF-") else { return Err("This is not a PDF") }
+    let data = if from > 0 { data.slice(from, data.len()) } else { data }
+    let mut b = Book { data: data, places: map(), trailer: map(), leaves: [], tree: 0, opened: map() }
+    b.tables()
+    b.find_leaves()
+    if b.leaves.is_empty() {
+        // the tables are broken, or some program has moved what they are of
+        b.places = map()
+        b.trailer = map()
+        b.opened = map()
+        b.look_through()
+        b.find_leaves()
+    }
+    if b.leaves.len() > 0 { return Ok(b) }
+    Err(if b.is_locked() { "This PDF is encrypted, and can't be shown here yet" } else { "No page was found in this PDF" })
+}
+
+pub fn is_locked(self: Book) -> Bool { self.trailer.contains("Encrypt") }
+
+// Follows the tables from the last to the first; what a later one says holds.
+fn tables(mut self: Book) {
+    let tail = self.data.slice(self.data.len() - 4096, self.data.len()).to_str()
+    let Some(word) = tail.last_index_of("startxref") else { return }
+    let from = skip(tail.to_bytes(), word + 9)
+    let mut next = [tail.slice(from, digits(tail.to_bytes(), from)).parse_int() ?? -1]
+    let mut seen: Map[Int, Bool] = map()
+    while let Some(at) = next.pop() {
+        if at < 0 || at >= self.data.len() || seen.contains(at) { continue }
+        seen[at] = true
+        let i = skip(self.data, at)
+        let d = if self.data.slice(i, i + 4).to_str() == "xref" { self.plain_table(i + 4) } else { self.packed_table(i) }
+        for (k, v) in d.entries() {
+            if !self.trailer.contains(k) { self.trailer[k] = v }
+        }
+        // what is hidden from old programs comes before what is older
+        for k in ["Prev", "XRefStm"] {
+            if let Some(v) = d.get(k) { next.push(whole(v) ?? -1) }
+        }
+    }
+}
+
+fn put(mut self: Book, id: Int, p: Place) {
+    if !self.places.contains(id) { self.places[id] = p }
+}
+
+fn plain_table(mut self: Book, from: Int) -> Map[Str, Bytes] {
+    let b = self.data
+    let number = |i: Int| (b.slice(i, digits(b, i)).to_str().parse_int() ?? 0, skip(b, digits(b, i)))
+    let mut i = skip(b, from)
+    while i < b.len() && is_digit(b[i]) {
+        let (first, n) = number(i)
+        let (count, at) = number(n)
+        i = at
+        for k in 0..<count {
+            if i >= b.len() || !is_digit(b[i]) { break }
+            let (place, g) = number(i)
+            let (age, kind) = number(g)
+            if kind >= b.len() { break }
+            // n, or f for one that is free
+            self.put(first + k, if b[kind] == 110 { At(place, age) } else { Gone })
+            i = skip(b, kind + 1)
+        }
+    }
+    if b.slice(i, i + 7).to_str() != "trailer" { return map() }
+    let at = skip(b, i + 7)
+    dict(b.slice(at, value_end(b, at)))
+}
+
+fn packed_table(mut self: Book, at: Int) -> Map[Str, Bytes] {
+    let Some((_, from)) = head(self.data, at) else { return map() }
+    let Ok((d, b)) = self.stream(from) else { return map() }
+    let numbers = |name: Str| items(d.get(name) ?? bytes([])).map(|v| whole(v) ?? 0)
+    let wide = numbers("W")
+    if wide.len() < 3 || wide.any(|w| w < 0 || w > 8) || wide.sum() == 0 { return map() }
+    let part = |i: Int, n: Int| (i..<i + n).fold(0, |sum, k| sum * 256 + b[k])
+    let mut parts = numbers("Index")
+    if parts.is_empty() { parts = [0, whole(d.get("Size") ?? bytes([])) ?? 0] }
+    let mut i = 0
+    for some in parts.chunks(2) {
+        if some.len() < 2 { break }
+        for id in some[0]..<some[0] + some[1] {
+            if i + wide.sum() > b.len() { break }
+            let kind = if wide[0] == 0 { 1 } else { part(i, wide[0]) }
+            let (x, y) = (part(i + wide[0], wide[1]), part(i + wide[0] + wide[1], wide[2]))
+            self.put(id, match kind {
+                1 => At(x, y),
+                2 => In(x, y),
+                _ => Gone,
+            })
+            i = i + wide.sum()
+        }
+    }
+    d
+}
+
+// Goes through the whole file for "3 0 obj", as its tables are of no use.
+fn look_through(mut self: Book) {
+    let b = self.data
+    let text = b.to_str()
+    let mut streams: List[Int] = []
+    let mut i = 0
+    while i + 3 <= b.len() {
+        // obj, after a space, a number, a space and a number
+        if b[i] == 111 && b[i + 1] == 98 && b[i + 2] == 106 && i > 3 && is_white(b[i - 1]) {
+            let mut g = i - 1
+            while g > 0 && is_white(b[g]) { g = g - 1 }
+            while g > 0 && is_digit(b[g]) { g = g - 1 }
+            let mut n = g
+            while n > 0 && is_white(b[n]) { n = n - 1 }
+            while n >= 0 && is_digit(b[n]) { n = n - 1 }
+            if let Some((id, from)) = head(b, n + 1) && n + 1 < g {
+                // the last one of a number is the one that holds
+                let age = b.slice(g + 1, digits(b, g + 1)).to_str().parse_int() ?? 0
+                self.places[id] = At(n + 1, age)
+                let d = dict(b.slice(from, value_end(b, from)))
+                match (d.get("Type") ?? bytes([])).to_str() {
+                    "/ObjStm" => streams.push(id),
+                    "/XRef" => self.ends_with(d),
+                    "/Catalog" => { self.trailer["Root"] = "{id} 0 R".to_bytes() },
+                    _ => {},
+                }
+            }
+            i = i + 3
+        } else if b[i] == 116 && text.slice(i, i + 7) == "trailer" {
+            let at = skip(b, i + 7)
+            self.ends_with(dict(b.slice(at, value_end(b, at))))
+            i = i + 7
+        } else { i = i + 1 }
+    }
+    for id in streams {
+        self.unpack(id)
+        for (k, p) in self.opened[id].1.with_index() {
+            self.put(p.0, In(id, k))
+            if dict(self.object(p.0)).get("Type") == Some("/Catalog".to_bytes()) { self.trailer["Root"] = "{p.0} 0 R".to_bytes() }
+        }
+    }
+}
+
+fn ends_with(mut self: Book, d: Map[Str, Bytes]) {
+    for (k, v) in d.entries() { self.trailer[k] = v }
+}
+
+// ---------- the pages ----------
+
+// What a page takes from the tree over it, when it has none itself.
+fn handed() -> List[Str] { ["Resources", "MediaBox", "CropBox", "Rotate"] }
+
+fn find_leaves(mut self: Book) {
+    let root = dict(self.follow(self.trailer.get("Root") ?? bytes([])))
+    let Some(tree) = root.get("Pages").flat_map(|r| link(r)) else { return }
+    self.tree = tree
+    let none: Map[Str, Bytes] = map()
+    let mut next = [(tree, none)]
+    let mut seen: Map[Int, Bool] = map()
+    while let Some((id, over)) = next.pop() {
+        if seen.contains(id) { continue }
+        seen[id] = true
+        let mut d = dict(self.object(id))
+        if d.is_empty() { continue }
+        for k in handed() {
+            if !d.contains(k) && let Some(v) = over.get(k) { d[k] = v }
+        }
+        if let Some(kids) = d.get("Kids") {
+            let has = d.filter(|k, _| handed().contains(k))
+            for kid in items(self.follow(kids)).reverse() {
+                if let Some(k) = link(kid) { next.push((k, has)) }
+            }
+        } else {
+            let leaf = self.leaf(id, d)
+            self.leaves.push(leaf)
+        }
+    }
+}
+
+// Its left, low, right and high side.
+fn box(mut self: Book, raw: Bytes) -> Option[(Float, Float, Float, Float)] {
+    let mut all: List[Float] = []
+    for v in items(self.follow(raw)) {
+        if let Some(x) = real(self.follow(v)) { all.push(x) }
+    }
+    if all.len() != 4 || all.any(|x| x.abs() > 1.0e6) { return None }
+    Some((least(all[0], all[2]), least(all[1], all[3]), most(all[0], all[2]), most(all[1], all[3])))
+}
+
+fn least(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
+
+fn most(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+fn leaf(mut self: Book, id: Int, d: Map[Str, Bytes]) -> Leaf {
+    let whole_ = self.box(d.get("MediaBox") ?? bytes([])) ?? (0.0, 0.0, 612.0, 792.0)
+    let c = self.box(d.get("CropBox") ?? bytes([])) ?? whole_
+    let cut = (most(whole_.0, c.0), most(whole_.1, c.1), least(whole_.2, c.2), least(whole_.3, c.3))
+    let is_seen = |r: (Float, Float, Float, Float)| r.2 - r.0 >= 1.0 && r.3 - r.1 >= 1.0
+    let r = if is_seen(cut) { cut } else if is_seen(whole_) { whole_ } else { (0.0, 0.0, 612.0, 792.0) }
+    let turned = ((whole(self.follow(d.get("Rotate") ?? bytes([]))) ?? 0) / 90 % 4 + 4) % 4
+    let (w, h) = (r.2 - r.0, r.3 - r.1)
+    let lies = turned % 2 == 1
+    Leaf { id: id, width: if lies { h } else { w }, height: if lies { w } else { h }, left: r.0, low: r.1, right: r.2, high: r.3, turned: turned, has: d }
+}
+
+// ---------- a page by itself ----------
+
+fn n(x: Float) -> Str { x.to_fixed(5) }
+
+// The file with page `i` alone in it, its longer side of so many points. What
+// is written on the page by others, such as what a form was filled in with,
+// becomes part of it, as the platform leaves that out.
+pub fn only(mut self: Book, i: Int, long: Float) -> Bytes {
+    let p = self.leaves[i]
+    // what is added to a locked file would have to be locked too
+    let by = if self.is_locked() { 1.0 } else { long / most(p.width, p.height) }
+    let mut d = p.has.filter(|k, _| !["Contents", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "Annots", "Parent", "UserUnit", "Resources"].contains(k))
+    let free = self.places.keys().max() ?? 0 + 1
+    let mut out = self.data.slice(0, self.data.len())
+    out.push(10)
+    let mut anew: List[(Int, Int, Int)] = []
+    let add = |id: Int, age: Int, text: Str, mut out: Bytes, mut anew: List[(Int, Int, Int)]| {
+        anew.push((id, out.len(), age))
+        out.push_all("{id} {age} obj\n{text}\nendobj\n".to_bytes())
+    }
+    let stream = |text: Str| "<</Length {text.len()}>>\nstream\n{text}\nendstream"
+    let has = p.has.get("Contents") ?? bytes([])
+    let list = self.follow(has)
+    let parts = if list.len() > 0 && list[0] == 91 { items(list) } else if has.is_empty() { [] } else { [has] }
+    let of_page = p.has.get("Resources") ?? "<<>>".to_bytes()
+    if self.is_locked() {
+        d["MediaBox"] = "[{n(p.left)} {n(p.low)} {n(p.right)} {n(p.high)}]".to_bytes()
+        d["Rotate"] = "{p.turned * 90}".to_bytes()
+        d["Contents"] = "[{parts.map(|b| b.to_str()).join(" ")}]".to_bytes()
+        d["Resources"] = of_page
+    } else {
+        let (notes, marks) = self.notes(p)
+        let turn = match p.turned {
+            0 => (by, 0.0, 0.0, by, -p.left * by, -p.low * by),
+            1 => (0.0, -by, by, 0.0, -p.low * by, p.right * by),
+            2 => (-by, 0.0, 0.0, -by, p.right * by, p.high * by),
+            _ => (0.0, by, -by, 0.0, p.high * by, -p.left * by),
+        }
+        add(free, 0, stream("q {n(turn.0)} {n(turn.1)} {n(turn.2)} {n(turn.3)} {n(turn.4)} {n(turn.5)} cm q\n"), mut out, mut anew)
+        add(free + 1, 0, stream("\nQ\n{marks}Q"), mut out, mut anew)
+        d["MediaBox"] = "[0 0 {n(p.width * by)} {n(p.height * by)}]".to_bytes()
+        d["Contents"] = "[{free} 0 R {parts.map(|b| b.to_str()).join(" ")} {free + 1} 0 R]".to_bytes()
+        d["Resources"] = if notes.is_empty() { of_page } else {
+            let mut r = dict(self.follow(of_page))
+            let mut all = dict(self.follow(r.get("XObject") ?? bytes([])))
+            for (name, v) in notes { all[name] = v }
+            r["XObject"] = written(all).to_bytes()
+            written(r).to_bytes()
+        }
+    }
+    d["Parent"] = "{self.tree} 0 R".to_bytes()
+    let age = |id: Int| match self.places.get(id) {
+        Some(At(_, age)) => age,
+        _ => 0,
+    }
+    add(p.id, age(p.id), written(d), mut out, mut anew)
+    add(self.tree, age(self.tree), "<</Type /Pages /Count 1 /Kids [{p.id} {age(p.id)} R]>>", mut out, mut anew)
+    self.table(free + 2, anew, mut out)
+    out
+}
+
+// Where all objects are, as one table that needs none of those before it.
+fn table(self: Book, id: Int, anew: List[(Int, Int, Int)], mut out: Bytes) {
+    let mut places = self.places
+    for (id, at, age) in anew { places[id] = At(at, age) }
+    let at = out.len()
+    places[id] = At(at, 0)
+    let mut rows = bytes([])
+    let mut index: List[Str] = []
+    let mut from = 0
+    let mut next = 0
+    for id in places.keys().sort() {
+        let (kind, x, y) = match places[id] {
+            At(at, age) => (1, at, age),
+            In(stream, k) => (2, stream, k),
+            Gone => { continue },
+        }
+        if id != next {
+            if next > from { index.push("{from} {next - from}") }
+            from = id
+        }
+        next = id + 1
+        rows.push(kind)
+        for k in [32, 24, 16, 8, 0] { rows.push(x >> k & 255) }
+        rows.push(y >> 8 & 255)
+        rows.push(y & 255)
+    }
+    index.push("{from} {next - from}")
+    let kept = ["Root", "ID", "Encrypt", "Info"].flat_map(|k| match self.trailer.get(k) {
+        Some(v) => ["/{k} {v.to_str()}"],
+        None => [],
+    })
+    out.push_all("{id} 0 obj\n<</Type /XRef /Size {next} /W [1 5 2] /Index [{index.join(" ")}] /Length {rows.len()} {kept.join(" ")}>>\nstream\n".to_bytes())
+    out.push_all(rows)
+    out.push_all("\nendstream\nendobj\nstartxref\n{at}\n%%EOF\n".to_bytes())
+}
+
+// What others have put on a page, each by a name for it, and what draws them.
+fn notes(mut self: Book, p: Leaf) -> (List[(Str, Bytes)], Str) {
+    let mut out: List[(Str, Bytes)] = []
+    let mut marks = ""
+    for raw in items(self.follow(p.has.get("Annots") ?? bytes([]))) {
+        let d = dict(self.follow(raw))
+        let how = whole(self.follow(d.get("F") ?? bytes([]))) ?? 0
+        // hidden, not to be seen on a screen, or only there once it is pressed
+        if how & 2 != 0 || how & 32 != 0 || d.get("Subtype") == Some("/Popup".to_bytes()) { continue }
+        let mut look = dict(self.follow(d.get("AP") ?? bytes([]))).get("N") ?? bytes([])
+        let mut has = dict(self.follow(look))
+        if !has.contains("BBox") {
+            // one for each state it can be in
+            let state = (d.get("AS") ?? bytes([])).to_str()
+            look = has.get(state.slice(1, state.len())) ?? bytes([])
+            has = dict(self.follow(look))
+        }
+        if link(look).is_none() { continue }
+        let Some(from) = self.box(has.get("BBox") ?? bytes([])) else { continue }
+        let Some(to) = self.box(d.get("Rect") ?? bytes([])) else { continue }
+        let m = items(self.follow(has.get("Matrix") ?? bytes([]))).map(|v| real(v) ?? 0.0)
+        let m = if m.len() == 6 { m } else { [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] }
+        // where its corners come to be, and that made to fill the place it has
+        let xs = [(from.0, from.1), (from.2, from.1), (from.0, from.3), (from.2, from.3)].map(|c| (c.0 * m[0] + c.1 * m[2] + m[4], c.0 * m[1] + c.1 * m[3] + m[5]))
+        let (x0, x1) = (xs.fold(1.0e9, |a, c| least(a, c.0)), xs.fold(-1.0e9, |a, c| most(a, c.0)))
+        let (y0, y1) = (xs.fold(1.0e9, |a, c| least(a, c.1)), xs.fold(-1.0e9, |a, c| most(a, c.1)))
+        if x1 - x0 <= 0.0 || y1 - y0 <= 0.0 { continue }
+        let (sx, sy) = ((to.2 - to.0) / (x1 - x0), (to.3 - to.1) / (y1 - y0))
+        let name = "LimenNote{out.len()}"
+        out.push((name, look))
+        marks = marks + "q {n(sx)} 0 0 {n(sy)} {n(to.0 - x0 * sx)} {n(to.1 - y0 * sy)} cm /{name} Do Q\n"
+    }
+    (out, marks)
+}
+
+// ---------- tests ----------
+
+// A file of these objects, the first being number 1, with a table.
+fn made(objects: List[Str], more: Str) -> Bytes {
+    let mut out = "%PDF-1.4\n"
+    let mut at: List[Int] = []
+    for (i, o) in objects.with_index() {
+        at.push(out.len())
+        out = out + "{i + 1} 0 obj\n{o}\nendobj\n"
+    }
+    let table = out.len()
+    out = out + "xref\n0 {at.len() + 1}\n0000000000 65535 f \n"
+    for a in at { out = out + "{10000000000 + a}".slice(1, 11) + " 00000 n \n" }
+    (out + "trailer\n<</Size {at.len() + 1} /Root 1 0 R {more}>>\nstartxref\n{table}\n%%EOF").to_bytes()
+}
+
+fn sure(data: Bytes) -> Book {
+    match read(data) {
+        Ok(b) => b,
+        Err(e) => panic(e),
+    }
+}
+
+fn some_objects() -> List[Str] {
+    [
+        "<</Type/Catalog/Pages 2 0 R>>",
+        "<</Type/Pages /Count 3 /MediaBox [0 0 200 100] /Resources <</Font<<>>>> /Kids [3 0 R 4 0 R]>>",
+        "<</Type/Page /Parent 2 0 R /Contents 6 0 R /Annots [7 0 R] /T (a \\) >> ( ) b)>>",
+        "<</Type/Pages /Parent 2 0 R /Rotate 90 /Kids [5 0 R 4 0 R]>>",
+        "<</Type/Page /Parent 4 0 R /MediaBox [0 0 300 500] /CropBox [10. .5 210 400.5] /Contents [6 0 R 6 0 R]>>",
+        "<</Length 3>>\nstream\nq Q\nendstream",
+        "<</Subtype/Widget /Rect [10 10 30 20] /AS /On /AP <</N <</On 8 0 R /Off 6 0 R>>>>>>",
+        "<</Subtype/Form /BBox [0 0 10 10] /Length 0>>\nstream\n\nendstream",
+    ]
+}
+
+test "values, where each ends" {
+    let b = "<</A[1 2 0 R(x\\)]>>)]/B<41>/C -.5/D/E%no\n/F<</G 1>>>>".to_bytes()
+    let d = dict(b)
+    assert_eq(d.map_values(|v| v.to_str()), map([("A", "[1 2 0 R(x\\)]>>)]"), ("B", "<41>"), ("C", "-.5"), ("D", "/E"), ("F", "<</G 1>>")]))
+    assert_eq(items(d["A"]).map(|v| v.to_str()), ["1", "2 0 R", "(x\\)]>>)"])
+    assert_eq((link("12 0 R".to_bytes()), link("12 0 Rx".to_bytes()), link("12".to_bytes())), (Some(12), None, None))
+    assert_eq((real("-.5".to_bytes()), real("4.".to_bytes()), real("+3".to_bytes()), real("x".to_bytes())), (Some(-0.5), Some(4.0), Some(3.0), None))
+    // what is cut off ends with the text
+    for i in 0..<b.len() {
+        let _ = dict(b.slice(0, i))
+        assert(value_end(b.slice(0, i), 0) <= i)
+    }
+}
+
+test "the pages, with what they take from the tree" {
+    let b = sure(made(some_objects(), ""))
+    assert_eq(b.leaves.map(|l| (l.width, l.height, l.turned)), [(200.0, 100.0, 0), (400.0, 200.0, 1)])
+}
+
+test "one page alone, enlarged" {
+    let mut b = sure(made(some_objects(), "/ID [<00><00>]"))
+    let one = b.only(0, 400.0)
+    let mut c = sure(one)
+    assert_eq(c.leaves.map(|l| (l.width, l.height)), [(400.0, 200.0)])
+    let s = one.to_str()
+    assert(s.contains("2.00000 0.00000 0.00000 2.00000") && s.contains("/ID [<00><00>]"))
+    // the box that was ticked is drawn where it was
+    assert(s.contains("q 2.00000 0 0 1.00000 10.00000 10.00000 cm /LimenNote0 Do Q"))
+    let has = c.leaves[0].has
+    assert_eq(dict(dict(has["Resources"])["XObject"])["LimenNote0"].to_str(), "8 0 R")
+    assert(!has.contains("Annots"))
+    // one that is turned is drawn turned
+    let mut c = sure(b.only(1, 400.0))
+    assert_eq(c.leaves.map(|l| (l.width, l.height, l.turned)), [(400.0, 200.0, 0)])
+    assert_eq(items(c.leaves[0].has["Contents"]).len(), 4)
+}
+
+test "tables that are wrong or not there" {
+    let good = made(some_objects(), "")
+    let bad = good.to_str().replace("startxref", "startxrfe").to_bytes()
+    assert_eq(sure(bad).leaves.len(), 2)
+    // moved by what stands before it
+    assert_eq(sure("junk\n".to_bytes() + good).leaves.len(), 2)
+    assert_eq(read("hello".to_bytes()).map(|b| b.leaves.len()), Err("This is not a PDF"))
+    assert_eq(read("%PDF-1.4\n".to_bytes()).map(|b| b.leaves.len()), Err("No page was found in this PDF"))
+    // nothing fails on what is cut off or has another byte
+    for i in 0..<good.len() {
+        if let Ok(b) = read(good.slice(0, i)) {
+            let mut b = b
+            let _ = b.only(0, 100.0)
+        }
+        let mut other = good
+        other[i] = (other[i] + 13) % 256
+        if let Ok(b) = read(other) {
+            let mut b = b
+            let _ = b.only(b.leaves.len() - 1, 100.0)
+        }
+    }
+}
+
+test "objects packed in a stream, and a table with rows that differ" {
+    let inner = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages /Kids [3 0 R]>>", "<</Type/Page /MediaBox [0 0 50 60]>>"]
+    let heads = "1 0 2 {inner[0].len() + 1} 3 {inner[0].len() + inner[1].len() + 2} "
+    let packed = compress.zlib((heads + inner.join(" ")).to_bytes(), 6)
+    let mut out = "%PDF-1.5\n".to_bytes()
+    let four = out.len()
+    // the end of the line is counted with it
+    out.push_all("4 0 obj <</Type/ObjStm /N 3 /First {heads.len()} /Filter/FlateDecode /Length {packed.len() + 1}>> stream\r\n".to_bytes())
+    out.push_all(packed)
+    out.push_all("\nendstream endobj\n".to_bytes())
+    let five = out.len()
+    let rows = [[0, 0, 0], [2, 4, 0], [2, 4, 1], [2, 4, 2], [1, four, 0], [1, five, 0]]
+    let mut table = bytes([])
+    let mut was = [0, 0, 0, 0]
+    for r in rows {
+        let now = [r[0], r[1] / 256, r[1] % 256, r[2]]
+        table.push(2)
+        for k in 0..<4 { table.push((now[k] - was[k] + 256) % 256) }
+        was = now
+    }
+    let small = compress.zlib(table, 6)
+    out.push_all("5 0 obj <</Type/XRef /Size 6 /W [1 2 1] /Root 1 0 R /Filter[/FlateDecode] /DecodeParms[<</Predictor 12 /Columns 4>>] /Length {small.len()}>> stream\n".to_bytes())
+    out.push_all(small)
+    out.push_all("\nendstream endobj\nstartxref\n{five}\n%%EOF".to_bytes())
+    let mut b = sure(out)
+    assert_eq(b.leaves.map(|l| (l.width, l.height)), [(50.0, 60.0)])
+    assert_eq(sure(b.only(0, 120.0)).leaves.map(|l| (l.width, l.height)), [(100.0, 120.0)])
+    // and without the table
+    let lost = out.slice(0, five) + "trailer <<>>".to_bytes()
+    assert_eq(sure(lost).leaves.len(), 1)
+}

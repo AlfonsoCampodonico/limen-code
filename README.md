@@ -31,6 +31,10 @@ Apple silicon comes first.
   nothing of TeX installed: sections, theorems, formulas and their numbers,
   tables, pictures, footnotes, references, `\input` files, your own commands
   and BibTeX. Slides have their theme's colours, blocks and columns.
+- **PDFs** show their pages, drawn by macOS, with the form fields filled in. ← and →
+  or a press on the page's number in the status bar go to another page,
+  and ⌘+ makes them larger. A PDF that is written again, as LaTeX does, shows again
+  at the same place.
 - **Worktrees and submodules**, also of a bare repository, are listed in Source
   Control with their branches. A press, or *Switch Worktree…*, goes to one, at
   the same file. *New Worktree…* makes one for a branch, beside the main folder,
@@ -214,6 +218,9 @@ previous change, `]` and `[` to files, and space scrolls.
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
   has no network.
+- A PDF can't be searched, its text can't be selected, and its links do nothing.
+  One that is encrypted, also without a password, is coarse or does not open.
+  On Linux nothing draws the pages.
 - LaTeX is read by the app itself, not by TeX: it looks like the document, but
   lines and pages end elsewhere, and the letters are the system's. TikZ and
   other drawings show as their name, what packages define is unknown unless it
@@ -265,6 +272,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `diff.lmn` | lines and words compared |
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
+| `pdf.lmn` | finds a PDF's pages, and makes of one a file that the platform draws |
+| `shelf.lmn` | the pages of a PDF under each other, and which to draw |
 | `sheet.lmn` | which line of a Markdown or LaTeX file is where on its page |
 | `tex/` | reads LaTeX documents, Beamer's slides and BibTeX |
 | `md/`, `page/` | read Markdown and formulas, and lay out pages; from Limark, with colours for code and pictures of HTML added |
@@ -273,6 +282,7 @@ previous change, `]` and `[` to files, and space scrolls.
 for f in *.lmn md/*.lmn page/*.lmn tex/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
 python3 dev/compare_writes.py   # the same for what it writes, in repositories it makes up
+limen build leaves.lmn -o build/leaves && python3 dev/compare_pdf.py FILE.pdf   # its pages against poppler's
 python3 dev/agents.py   # makes the databases in test/ again
 sh dev/places.sh /tmp/places   # makes worktrees, submodules and the like to try that on
 ```

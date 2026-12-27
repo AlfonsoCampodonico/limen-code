@@ -1,0 +1,20 @@
+// Makes the files of single pages that pdf.lmn gives the platform to draw, for
+// dev/compare_pdf.py to hold against the PDF they are of.
+//   build/leaves --grant fs=DIR -- FILE.pdf NAME LONG
+// writes NAME-1.pdf and so on, their longer side of LONG points, up to the 40th.
+use pdf
+
+fn main(root: Root) -> Result[(), Str] {
+    let args = root.args()
+    let data = root.fs.read(args[0]).map_error(|e| e.message())?
+    let start = root.clock.now_ns()
+    let mut b = pdf.read(data.to_bytes())?
+    let read = root.clock.now_ns()
+    let long = args[2].parse_float() ?? 2560.0
+    let some = b.leaves.len().min(40)
+    for i in 0..<some { root.fs.write("{args[1]}-{i + 1}.pdf", b.only(i, long).to_str()).map_error(|e| e.message())? }
+    let ms = |t: Int[ns]| "{t.to_float() / 1000000.0:.1}"
+    root.stdout.print("{b.leaves.len()} pages, read in {ms(read - start)} ms, {some} made in {ms(root.clock.now_ns() - read)} ms")
+    for l in b.leaves.take(some) { root.stdout.print("{l.width} {l.height}") }
+    Ok(())
+}

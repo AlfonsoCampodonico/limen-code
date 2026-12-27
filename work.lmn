@@ -11,9 +11,11 @@ use git
 use gitwork
 use ground
 use json
+use pdf
 use pulls
 use record
 use sheet
+use shelf
 use ui
 use whose
 
@@ -41,6 +43,15 @@ pub struct Desk {
     hub: Hub,
     // the file whose lines are asked after, and when that was last told
     whose: Option[(whose.Work, Int)],
+    // the PDF that was read last
+    book: Option[Held],
+}
+
+// A PDF, and when it was written and how large it was.
+struct Held {
+    path: Str,
+    stamp: Str,
+    book: Result[pdf.Book, Str],
 }
 
 // What is followed on GitHub: the list of pull requests, and one of them, or 0.
@@ -473,6 +484,12 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             Photos(path, names) => if let Some(d) = on {
                 for name in names { inbox.send(app.Msg.Shown(path, name, picture(desk, d.fs, path, name))) }
             },
+            Leaves(path, stamp, which) => if let Some(d) = on {
+                let mut d = d
+                on = None
+                for i in which { inbox.send(app.Msg.Drawn(path, stamp, i, leaf(mut d, desk, path, stamp, i, inbox))) }
+                on = Some(d)
+            },
             Forget(photos) => {
                 for p in photos { ui.forget_photo(p) }
             },
@@ -571,10 +588,48 @@ fn picture(desk: Ui, fs: Fs, path: Str, name: Str) -> Option[ui.Photo] {
     let ends = if path.ends_with(".md") { [""] } else { ["", ".png", ".jpg", ".jpeg", ".pdf", ".PNG", ".JPG"] }
     for p in [sheet.beside(path, name), sheet.beside("", name)] {
         for e in ends {
-            if let Some(p) = p && let Ok(data) = fs.read(p + e) { return ui.photo(desk, data.to_bytes()).ok() }
+            if let Some(p) = p && let Ok(data) = fs.read(p + e) {
+                if pdf.is_pdf(p + e) && let Ok(b) = pdf.read(data.to_bytes()) {
+                    // as large as the file says, and not as it is drawn
+                    let mut b = b
+                    let of = b.leaves[0]
+                    return ui.photo(desk, b.only(0, shelf.long())).ok().map(|p| { p with width: of.width, height: of.height })
+                }
+                return ui.photo(desk, data.to_bytes()).ok()
+            }
         }
     }
     None
+}
+
+// When a file was written and how large it is, "" for none.
+fn stamp(fs: Fs, path: Str) -> Str {
+    match fs.info(path) {
+        Ok(i) => "{i.modified_ms.value()} {i.size}",
+        Err(_) => "",
+    }
+}
+
+// Reads a PDF, if this is one, and tells how large its pages are.
+fn shelve(mut d: Desk, path: Str, inbox: Chan[app.Msg]) {
+    if !pdf.is_pdf(path) { return }
+    let now = stamp(d.fs, path)
+    let book = match d.fs.read(path) {
+        Ok(s) => pdf.read(s.to_bytes()),
+        Err(e) => Err(e.message()),
+    }
+    d.book = Some(Held { path: path, stamp: now, book: book })
+    inbox.send(app.Msg.Shelved(path, now, book.map(|b| b.leaves.map(|p| (p.width, p.height)))))
+}
+
+// A page of a PDF, as the platform draws it.
+fn leaf(mut d: Desk, desk: Ui, path: Str, stamp: Str, i: Int, inbox: Chan[app.Msg]) -> Option[ui.Photo] {
+    if d.book.map(|b| b.path == path && b.stamp == stamp) != Some(true) { shelve(mut d, path, inbox) }
+    let Some(h) = d.book else { return None }
+    let Ok(b) = h.book else { return None }
+    if h.stamp != stamp || i >= b.leaves.len() { return None }
+    let mut b = b
+    ui.photo(desk, b.only(i, shelf.long())).ok()
 }
 
 // A text that a file of LaTeX takes in. It is called from beside the file that
@@ -635,7 +690,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -710,7 +765,11 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         Jot(n, notes) => {
             return if let Some(r) = d.repo { jot(d, r, n, notes) } else { Ok(()) }
         },
-        Look => d.tend(),
+        Look => {
+            d.tend()
+            // one that was written again, as LaTeX does, git may not tell of
+            if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+        },
         WhoWrote(path, commit, was, text) => {
             let Some(r) = d.repo else { return Ok(()) }
             let mut r = r
@@ -735,7 +794,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
                 inbox.send(app.Msg.FoundFiles(d.files))
                 d.told = Some(git.nothing())
             },
-            Read(path) => inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])),
+            Read(path) => {
+                inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)]))
+                shelve(mut d, path, inbox)
+            },
             _ => {},
         }
         return Ok(())
@@ -806,6 +868,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         }
     }
     d.repo = Some(r)
+    if let Read(path) = ask { shelve(mut d, path, inbox) }
     done
 }
 

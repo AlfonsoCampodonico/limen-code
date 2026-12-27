@@ -17,6 +17,7 @@ use native
 use paint
 use pulls
 use sheet
+use shelf
 use shell
 use time
 use torn
@@ -91,6 +92,8 @@ pub struct App {
     photos: Map[(Str, Str), Option[ui.Photo]],
     // the same for the texts that a file of LaTeX takes in
     texts: Map[(Str, Str), Option[Str]],
+    // the pages of the PDFs that are open, by path
+    shelves: Map[Str, shelf.Shelf],
     // a heading to go to once its file is there
     aim: Str,
     // files as they were before a conflict in them was settled, the last last
@@ -400,6 +403,8 @@ pub enum Ask {
     // pictures, as a Markdown file calls them
     Photos(Str, List[Str]),
     Forget(List[ui.Photo]),
+    // pages of a PDF to draw, and which reading of it they are of
+    Leaves(Str, Str, List[Int]),
     // texts, as a file of LaTeX calls them
     Texts(Str, List[Str]),
     // a text to find in all files
@@ -625,6 +630,9 @@ pub enum Msg {
     Loaded(Target, List[git.Change], List[doc.Section]),
     Pasted(Str),
     Shown(Str, Str, Option[ui.Photo]),
+    // how large the pages of a PDF are, by which reading of it, and one of them
+    Shelved(Str, Str, Result[List[(Float, Float)], Str]),
+    Drawn(Str, Str, Int, Option[ui.Photo]),
     // the texts that a file of LaTeX takes in, as far as they are there
     Lent(Str, List[(Str, Option[Str])]),
     Saved(Str, Int, Str),
@@ -697,6 +705,7 @@ pub fn first() -> App {
         fonts: None,
         photos: map(),
         texts: map(),
+        shelves: map(),
         aim: "",
         settled: [],
         said: "",
@@ -1751,7 +1760,58 @@ fn set_paged(mut a: App, to: Paged) {
 }
 
 // Whether there is only the page.
-fn only_page(a: App) -> Bool { paged(a) == Page && reads(a) }
+fn only_page(a: App) -> Bool { paged(a) == Page && reads(a) || shelf_of(a).is_some() }
+
+// ---------- PDFs ----------
+
+// The PDF that is in sight, once its pages are known.
+fn shelf_of(a: App) -> Option[(Str, shelf.Shelf)] {
+    let Some(Plain(path)) = a.tabs.get(a.at).map(|t| t.of) else { return None }
+    a.shelves.get(path).map(|s| (path, s))
+}
+
+fn zoom(a: App) -> Float { a.size / 12.5 }
+
+// The pages of a PDF that was read, or read again: what is in sight stays.
+fn shelve(mut a: App, path: Str, stamp: Str, all: Result[List[(Float, Float)], Str]) {
+    let was = a.shelves.get(path)
+    let now = match all {
+        Ok(leaves) => shelf.new(stamp, leaves, ""),
+        // one that is being written has no end yet
+        Err(_) if was.map(|s| s.leaves.len() > 0) == Some(true) => { return },
+        Err(e) => shelf.new(stamp, [], e),
+    }
+    if let Some(s) = was {
+        if s.stamp == stamp { return }
+        a.asks.push(Forget(s.pictures()))
+    }
+    a.shelves[path] = now
+}
+
+// Asks for the pages in sight, and lets go of those that are not.
+fn prepare_shelf(mut a: App, path: Str) {
+    let mut s = a.shelves[path]
+    a.shelves.remove(path)
+    let read = s.fit(a.tabs[a.at].read, a.area, zoom(a))
+    a.tabs[a.at].read = read
+    let (asks, gone) = s.turn(read)
+    if asks.len() > 0 { a.asks.push(Leaves(path, s.stamp, asks)) }
+    if gone.len() > 0 { a.asks.push(Forget(gone)) }
+    a.shelves[path] = s
+}
+
+fn to_leaf(mut a: App, s: shelf.Shelf, i: Int) {
+    if i >= 0 && i < s.leaves.len() { a.tabs[a.at].read = s.place(i) }
+}
+
+// Lets go of the PDFs that no tab is of.
+fn clear_shelves(mut a: App) {
+    for (path, s) in a.shelves.entries() {
+        if a.tabs.any(|t| t.of == Plain(path)) { continue }
+        a.asks.push(Forget(s.pictures()))
+        a.shelves.remove(path)
+    }
+}
 
 fn half(a: App) -> Float { (a.area.0 / 2.0).to_int().to_float() }
 
@@ -1956,6 +2016,9 @@ fn tick_box(mut a: App, line: Int) {
 }
 
 fn page_key(mut a: App, k: Str, held: ui.Held) {
+    if let Some((_, s)) = shelf_of(a) && (k == "Left" || k == "Right") {
+        return to_leaf(mut a, s, s.current(a.tabs[a.at].read) + if k == "Left" { -1 } else { 1 })
+    }
     let screen = a.area.1 - 40.0
     let by = match k {
         "Up" => if held.command { -1.0e9 } else { -40.0 },
@@ -2063,7 +2126,9 @@ fn bar() -> Float { 24.0 }
 fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
     if in_tree(a) { return [] }
-    let mut words = [if reads(a) {
+    let mut words = [if let Some((_, s)) = shelf_of(a) {
+        (if s.leaves.is_empty() { "PDF" } else { "Page {s.current(t.read) + 1} of {s.leaves.len()}" }, Quick(":"))
+    } else if reads(a) {
         (match paged(a) {
             Text => "Text",
             Both => "Text and Page",
@@ -2158,6 +2223,7 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
 pub fn board(a: App) -> List[ui.Shape] {
     let mut out = match a.tabs.get(a.at) {
         Some(_) if in_tree(a) => tree_shapes(a),
+        Some(t) if shelf_of(a).is_some() => shelf_shapes(a, t),
         Some(_) if only_page(a) => [],
         Some(t) => shapes(a, t),
         None => nothing_open(a),
@@ -2167,6 +2233,12 @@ pub fn board(a: App) -> List[ui.Shape] {
     draw_shells(a, mut out)
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
+    out
+}
+
+fn shelf_shapes(a: App, t: Tab) -> List[ui.Shape] {
+    let mut out: List[ui.Shape] = []
+    if let Some((_, s)) = shelf_of(a) { s.draw(t.read, mut out) }
     out
 }
 
@@ -2664,9 +2736,10 @@ fn choices(a: App, text: Str) -> List[Choice] {
     }
     if text.starts_with(":") {
         let path = this_file(a)
+        let what = if shelf_of(a).is_some() { "page" } else { "line" }
         return match line {
-            Some(n) if n >= 0 => [Choice { text: "Go to line {n + 1}", marked: [], note: "", does: Some(ToLine(n)) }],
-            _ => [Choice { text: "Type a line's number to go to it", marked: [], note: base(path), does: None }],
+            Some(n) if n >= 0 => [Choice { text: "Go to {what} {n + 1}", marked: [], note: "", does: Some(ToLine(n)) }],
+            _ => [Choice { text: "Type a {what}'s number to go to it", marked: [], note: base(path), does: None }],
         }
     }
     let q = name.replace(" ", "").to_lower()
@@ -2914,6 +2987,10 @@ fn shows_text(mut a: App, path: Str, lines: List[Str]) {
 // ---------- finding in what is shown ----------
 
 fn find_here(mut a: App) {
+    if shelf_of(a).is_some() {
+        a.said = "A PDF can't be searched here yet"
+        return
+    }
     needs_text(mut a)
     let Some(t) = a.tabs.get(a.at) else { return }
     // a word that is selected is what to find
@@ -2992,6 +3069,7 @@ fn row_of(t: Tab, section: Int, old: Bool, line: Int) -> Option[Int] {
 
 // Selects a part of a line and brings it in sight, unfolding what hides it.
 fn go_line(mut a: App, section: Int, old: Bool, line: Int, from: Int, to: Int) {
+    if shelf_of(a).is_some() { return }
     needs_text(mut a)
     let i = a.at
     if row_of(a.tabs[i], section, old, line).is_none() {
@@ -3133,6 +3211,7 @@ fn within(x: Float, most: Float) -> Float {
 
 // Makes the pictures of what is in sight now, and lets go of the others.
 fn prepare(mut a: App) {
+    if a.shelves.len() > 0 { clear_shelves(mut a) }
     if a.at >= a.tabs.len() { return }
     if in_tree(a) {
         let all = tree_lines(a).to_float() * tree_tall() - a.area.1 + tree_tall()
@@ -3145,6 +3224,7 @@ fn prepare(mut a: App) {
         }
         return
     }
+    if let Some((path, _)) = shelf_of(a) { return prepare_shelf(mut a, path) }
     prepare_sheet(mut a)
     // what people said is folded to the room there is
     if a.tabs[a.at].sections.any(|s| s.talks.len() > 0) && a.tabs[a.at].look.room != frame(a, a.tabs[a.at]).columns(false) { again(mut a, a.at) }
@@ -3922,6 +4002,14 @@ fn hear(mut a: App, what: ui.Input) {
     if in_tree(a) { return tree_hears(mut a, what) }
     if box_hears(mut a, what) { return }
     if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
+    if shelf_of(a).is_some() {
+        match what {
+            ui.Wheel(_, dy) => { a.tabs[a.at].read = a.tabs[a.at].read + dy },
+            ui.Pressed(k, held) => page_key(mut a, k, held),
+            _ => {},
+        }
+        return
+    }
     if paged(a) != Text && reads(a) {
         let alone = paged(a) == Page
         match what {
@@ -4187,7 +4275,7 @@ fn act_on(mut a: App, m: Msg) {
         Find => find_here(mut a),
         FindNext => to_match(mut a, 1),
         FindBefore => to_match(mut a, -1),
-        ToLine(n) => if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
+        ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, n.min(s.leaves.len() - 1)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
             Made(id) if id.starts_with("#") => go_to(mut a, of),
@@ -4414,6 +4502,10 @@ fn act_on(mut a: App, m: Msg) {
             for (path, names) in a.texts.keys().group_by(|k| k.0).entries() { a.asks.push(Texts(path, names.map(|k| k.1))) }
         },
         Shown(path, name, photo) => { a.photos[(path, name)] = photo },
+        Shelved(path, stamp, all) => shelve(mut a, path, stamp, all),
+        Drawn(path, stamp, i, photo) => if a.shelves.get(path).map(|s| s.stamp) == Some(stamp) {
+            a.shelves[path].has(i, photo)
+        } else if let Some(p) = photo { a.asks.push(Forget([p])) },
         Lent(path, all) => {
             for (name, one) in all { a.texts[(path, name)] = one }
         },
@@ -4553,7 +4645,9 @@ fn act_on(mut a: App, m: Msg) {
         Opened(name, is_repo) => {
             // the conversations stay, as they are of no folder
             let tabs = a.tabs.filter(|t| is_talk(t.of))
-            a = { first() with name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
+            let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
+            a = { first() with asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -5860,6 +5954,51 @@ test "a Markdown file has its page beside it" {
     assert_eq(here(t.state).map(|p| p.0), Some(180))
     assert(t.menu("Page Beside Text"))
     assert_eq(frame(t.state, t.state.tabs[t.state.at]).width, 1000.0)
+}
+
+test "a PDF shows its pages" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["a.pdf", "b.yaml"] }))
+    hears(mut t, ui.Sized(836.0, 600.0))
+    t.tell(Visit("a.pdf", -1, 0, 0))
+    assert_eq(t.state.asks.last(), Some(Read("a.pdf")))
+    t.tell(Loaded(Plain("a.pdf"), [], [doc.said("a.pdf", "a.pdf", "", "Binary file, 2 KB")]))
+    let sizes = (0..<20).map(|_| (400.0, 600.0))
+    t.tell(Shelved("a.pdf", "one", Ok(sizes)))
+    assert_eq(t.state.asks.last(), Some(Leaves("a.pdf", "one", [0, 1])))
+    t.tell(Drawn("a.pdf", "one", 0, Some(ui.no_photo(9.0, 9.0))))
+    assert("{board(t.state)}".contains("Shot("))
+    let says = |a: App| bar_parts(a).any(|p| p.2 == "Page 1 of 20")
+    assert(says(t.state))
+    // to a page by its number, and to the next
+    t.tell(ToLine(9))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 10 of 20"))
+    hears(mut t, ui.Pressed("Right", no_keys()))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 11 of 20"))
+    // the first one's picture is let go of
+    assert(t.state.asks.any(|x| if let Forget(p) = x { p.len() == 1 } else { false }))
+    // larger, and in a smaller window, it is the same page
+    assert(t.menu("Zoom In"))
+    hears(mut t, ui.Sized(500.0, 400.0))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 11 of 20"))
+    hears(mut t, ui.Pressed("Home", no_keys()))
+    assert(says(t.state))
+    // written again, and in between it is no PDF
+    t.tell(Shelved("a.pdf", "two", Err("No page was found in this PDF")))
+    assert(says(t.state))
+    t.tell(Shelved("a.pdf", "three", Ok(sizes.take(2))))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 1 of 2"))
+    // one of the reading before comes too late
+    let late = ui.no_photo(3.0, 3.0)
+    t.tell(Drawn("a.pdf", "one", 1, Some(late)))
+    assert_eq(t.state.asks.last(), Some(Forget([late])))
+    // nothing is typed in it, and it can't be searched
+    hears(mut t, ui.Pressed("x", no_keys()))
+    t.tell(Find)
+    assert(t.state.over.is_none() && t.state.drafts.is_empty())
+    // the pictures go with the tab
+    t.tell(CloseTab(0))
+    assert(t.state.shelves.is_empty())
 }
 
 test "a LaTeX file has its page, with what it takes in" {

@@ -1,0 +1,198 @@
+// The pages of a PDF, one under the other: how large each is, where it is, and
+// the pictures of those in sight. Places in it are in points of the file, from
+// the top of the first page.
+use native
+use ui
+
+pub struct Shelf {
+    // which reading of the file it is of
+    pub stamp: Str,
+    pub leaves: List[(Float, Float)],
+    // why there are none, or not all
+    pub trouble: Str,
+    // where each page begins, and the end of the last
+    tops: List[Float],
+    wide: Float,
+    // those that were asked for, None until they are there
+    photos: Map[Int, Option[ui.Photo]],
+    lost: Map[Int, Bool],
+    // the canvas and how large all is on it, as it was last fitted
+    area: (Float, Float),
+    zoom: Float,
+}
+
+// Between two pages, and around them.
+fn gap() -> Float { 14.0 }
+
+// As wide as a page is at most while the letters have their usual size.
+fn widest() -> Float { 900.0 }
+
+// The longer side of a page's picture: the most that the platform makes, which
+// is a point of a fine screen for each when a sheet of paper is `widest`.
+pub fn long() -> Float { 2560.0 }
+
+pub fn new(stamp: Str, leaves: List[(Float, Float)], trouble: Str) -> Shelf {
+    let mut tops = [0.0]
+    let mut wide = 1.0
+    for (w, h) in leaves {
+        tops.push(tops[tops.len() - 1] + h)
+        if w > wide { wide = w }
+    }
+    Shelf { stamp: stamp, leaves: leaves, trouble: trouble, tops: tops, wide: wide, photos: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0 }
+}
+
+// How large a point of the file is on the canvas.
+pub fn scale(self: Shelf) -> Float {
+    let room = self.area.0 - gap() * 2.0 - 8.0
+    let want = widest() * self.zoom
+    let wide = if want < room { want } else { room }
+    if wide < 40.0 { 40.0 / self.wide } else { wide / self.wide }
+}
+
+// Where a page begins on the canvas's scale, with what is between those before.
+fn down(self: Shelf, i: Int, by: Float) -> Float { self.tops[i] * by + gap() * (i + 1).to_float() }
+
+pub fn most(self: Shelf) -> Float {
+    let end = self.down(self.leaves.len(), self.scale()) - self.area.1
+    if end > 0.0 { end } else { 0.0 }
+}
+
+// The page that has a place, and how far down in it that is, from 0 to 1.
+pub fn at(self: Shelf, y: Float) -> (Int, Float) {
+    if self.leaves.is_empty() { return (0, 0.0) }
+    let by = self.scale()
+    let i = ((0..<self.leaves.len()).partition_point(|i| self.down(i, by) <= y) - 1).max(0)
+    let part = (y - self.down(i, by)) / (self.leaves[i].1 * by)
+    (i, if part < 0.0 { 0.0 } else if part > 1.0 { 1.0 } else { part })
+}
+
+// How far down that is.
+pub fn put(self: Shelf, p: (Int, Float)) -> Float {
+    if p.0 >= self.leaves.len() { return self.most() }
+    let by = self.scale()
+    // the first line of a page is seen with the edge over it
+    self.down(p.0, by) + p.1 * self.leaves[p.0].1 * by - if p.1 <= 0.0 { gap() } else { 0.0 }
+}
+
+// How far down a page begins.
+pub fn place(self: Shelf, i: Int) -> Float { self.put((i, 0.0)) }
+
+// Lays them out for a canvas, and gives how far down the same place is then.
+pub fn fit(mut self: Shelf, read: Float, area: (Float, Float), zoom: Float) -> Float {
+    let mut read = read
+    if self.area != area || self.zoom != zoom {
+        // not yet laid out, it is at its beginning, or where the last one was
+        let p = if self.area.0 > 0.0 && read > 0.0 { Some(self.at(read)) } else { None }
+        self.area = area
+        self.zoom = zoom
+        if let Some(p) = p { read = self.put(p) }
+    }
+    let end = self.most()
+    if read < 0.0 { 0.0 } else if read > end { end } else { read }
+}
+
+// The page that one reads: the one that has the middle of what is seen.
+pub fn current(self: Shelf, top: Float) -> Int {
+    let end = self.most()
+    if top <= 0.0 { 0 } else if top >= end { (self.leaves.len() - 1).max(0) } else { self.at(top + self.area.1 / 2.0).0 }
+}
+
+// The first page in sight and the last.
+fn seen(self: Shelf, top: Float) -> (Int, Int) { (self.at(top).0, self.at(top + self.area.1).0) }
+
+// Which pages to ask for now, those in sight first, and the pictures that are
+// far away and of no use.
+pub fn turn(mut self: Shelf, top: Float) -> (List[Int], List[ui.Photo]) {
+    if self.leaves.is_empty() { return ([], []) }
+    let (a, b) = self.seen(top)
+    let mut asks: List[Int] = []
+    for i in (a..<b + 1) + [b + 1, a - 1] {
+        if i < 0 || i >= self.leaves.len() || self.photos.contains(i) || self.lost.contains(i) { continue }
+        self.photos[i] = None
+        asks.push(i)
+    }
+    let mut out: List[ui.Photo] = []
+    for (i, p) in self.photos.entries() {
+        // one that is on its way is let go of when it is here
+        if (i < a - 2 || i > b + 2) && let Some(p) = p {
+            out.push(p)
+            self.photos.remove(i)
+        }
+    }
+    (asks, out)
+}
+
+pub fn has(mut self: Shelf, i: Int, p: Option[ui.Photo]) {
+    if p.is_some() { self.photos[i] = p } else {
+        self.photos.remove(i)
+        self.lost[i] = true
+    }
+}
+
+pub fn pictures(self: Shelf) -> List[ui.Photo] {
+    self.photos.values().flat_map(|p| match p {
+        Some(p) => [p],
+        None => [],
+    })
+}
+
+pub fn draw(self: Shelf, top: Float, mut out: List[ui.Shape]) {
+    let (w, h) = self.area
+    let mut inside = [ui.Box(0.0, 0.0, w, h, ui.Paper), ui.Box(0.0, 0.0, w, h, ui.Sheer(ui.Grey, 0.25))]
+    if self.leaves.is_empty() {
+        inside.push(ui.Words(w / 2.0, h / 2.0, self.trouble, 13.0, ui.Around, ui.Faint))
+    } else {
+        let by = self.scale()
+        let (a, b) = self.seen(top)
+        for i in a..<b + 1 {
+            let (pw, ph) = (self.leaves[i].0 * by, self.leaves[i].1 * by)
+            let (x, y) = ((w - pw) / 2.0, self.down(i, by) - top)
+            inside.push(ui.Box(x - 1.0, y - 1.0, pw + 2.0, ph + 2.0, ui.Sheer(ui.Grey, 0.3)))
+            inside.push(ui.Box(x, y, pw, ph, native.white()))
+            match self.photos.get(i) {
+                Some(Some(p)) => inside.push(ui.Shot(x, y, pw, ph, p)),
+                _ => if self.lost.contains(i) { inside.push(ui.Words(w / 2.0, y + ph / 2.0, "Page {i + 1} can't be drawn here", 13.0, ui.Around, ui.Rgb(130, 130, 130))) },
+            }
+        }
+    }
+    let end = self.most()
+    if end > 0.0 {
+        let tall = if h * h / (end + h) > 24.0 { h * h / (end + h) } else { 24.0 }
+        inside.push(native.round(w - 8.0, top / end * (h - tall), 6.0, tall, 3.0, ui.Sheer(ui.Grey, 0.6)))
+    }
+    out.push(ui.Within(0.0, 0.0, w, h, inside))
+}
+
+test "pages under each other, and those in sight" {
+    let mut s = new("a", (0..<10).map(|i| if i == 1 { (800.0, 400.0) } else { (400.0, 800.0) }), "")
+    let area = (836.0, 600.0)
+    assert_eq(s.fit(-5.0, area, 1.0), 0.0)
+    // the widest one fills it
+    assert_eq(s.scale(), 1.0)
+    assert_eq(s.at(0.0), (0, 0.0))
+    assert_eq(s.at(14.0 + 400.0), (0, 0.5))
+    assert_eq(s.at(1.0e9), (9, 1.0))
+    assert_eq((s.current(0.0), s.current(814.0), s.current(s.most())), (0, 1, 9))
+    // the same place in a smaller size, and no further than there is something
+    let there = s.put((4, 0.25))
+    let here = s.fit(there, area, 0.5)
+    assert_eq(s.scale(), 450.0 / 800.0)
+    assert_eq(s.at(here + 0.001).0, 4)
+    assert_eq(s.fit(1.0e9, area, 1.0), s.most())
+    assert_eq(s.turn(0.0), ([0, 1], []))
+    assert_eq(s.turn(0.0), ([], []))
+    s.has(0, Some(ui.no_photo(1.0, 1.0)))
+    s.has(1, None)
+    // far down the first is let go of, and is asked for again after that
+    let (asks, gone) = s.turn(s.most())
+    assert_eq((asks, gone.len()), ([9, 8], 1))
+    assert_eq(s.turn(0.0).0, [0])
+    let mut out: List[ui.Shape] = []
+    s.draw(300.0, mut out)
+    assert("{out}".contains("Page 2 can't be drawn here"))
+    let mut out: List[ui.Shape] = []
+    let mut none = new("a", [], "This is not a PDF")
+    assert_eq(none.fit(9.0, area, 1.0), 0.0)
+    none.draw(0.0, mut out)
+    assert("{out}".contains("This is not a PDF"))
+}
