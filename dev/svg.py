@@ -75,8 +75,9 @@ def drawn(b, inks):
             x, y, r, c, m = (word() for _ in range(5))
             out.append(f"<circle cx='{x}' cy='{y}' r='{r}' {colour(c, m, inks)}/>")
         elif k == "o":
-            for _ in range(6):
-                word()
+            x, y, r, w, c, m = (word() for _ in range(6))
+            ink = colour(c, m, inks).replace("fill", "stroke")
+            out.append(f"<circle cx='{x}' cy='{y}' r='{r}' fill='none' stroke-width='{w}' {ink}/>")
         else:
             raise SystemExit(f"what is {k!r}?")
     return "\n".join(out)

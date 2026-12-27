@@ -53,20 +53,23 @@ pub struct Paper {
 }
 
 // How a run of text looks.
-struct Pen {
-    look: marks.Look,
-    size: Float,
-    ink: ui.Ink,
-    struck: Bool,
+pub struct Pen {
+    pub look: marks.Look,
+    pub size: Float,
+    pub ink: ui.Ink,
+    pub struck: Bool,
+    pub under: Bool,
     // what is behind it
-    ground: Option[ui.Ink],
-    to: Option[Target],
+    pub ground: Option[ui.Ink],
+    pub to: Option[Target],
 }
 
-enum Bit {
+pub enum Bit {
     Piece(marks.Box, Pen),
     // where a line may break
     Gap(Float, Pen),
+    // room that takes what the line has left
+    Stretch,
     End,
 }
 
@@ -74,11 +77,11 @@ pub fn tint() -> ui.Ink { ui.Sheer(ui.Grey, 0.1) }
 
 pub fn hair() -> ui.Ink { ui.Sheer(ui.Grey, 0.4) }
 
-fn pen(p: Paper) -> Pen { Pen { look: marks.typed(), size: p.size, ink: ui.Plain, struck: false, ground: None, to: None } }
+pub fn pen(p: Paper) -> Pen { Pen { look: marks.typed(), size: p.size, ink: ui.Plain, struck: false, under: false, ground: None, to: None } }
 
-fn nothing() -> Flow { Flow { height: 0.0, first: 0.0, marks: [], hits: [], stops: [] } }
+pub fn nothing() -> Flow { Flow { height: 0.0, first: 0.0, marks: [], hits: [], stops: [] } }
 
-fn add(mut a: Flow, b: Flow, dx: Float, dy: Float) {
+pub fn add(mut a: Flow, b: Flow, dx: Float, dy: Float) {
     for m in b.marks { a.marks.push(marks.moved(m, dx, dy)) }
     for h in b.hits { a.hits.push({ h with x: h.x + dx, y: h.y + dy }) }
     for s in b.stops { a.stops.push((s.0, s.1 + dy)) }
@@ -86,11 +89,11 @@ fn add(mut a: Flow, b: Flow, dx: Float, dy: Float) {
 
 // ---------- text ----------
 
-fn glyphs(p: Paper, s: Str, at: Pen) -> marks.Box {
+pub fn glyphs(p: Paper, s: Str, at: Pen) -> marks.Box {
     marks.Box { width: p.fonts.width(s, at.size, at.look), up: at.size * 0.75, down: at.size * 0.22, marks: [marks.Glyphs(0.0, 0.0, s, at.size, at.look, at.ink)] }
 }
 
-fn text(p: Paper, s: Str, at: Pen, width: Float, mut out: List[Bit]) {
+pub fn text(p: Paper, s: Str, at: Pen, width: Float, mut out: List[Bit]) {
     for (i, word) in s.split(" ").with_index() {
         if i > 0 { out.push(Gap(p.fonts.width(" ", at.size, at.look), at)) }
         if word == "" { continue }
@@ -128,7 +131,7 @@ fn bits(p: Paper, spans: List[inline.Span], at: Pen, width: Float, mut out: List
                 out.push(pad)
             },
             inline.Formula(t) => {
-                let b = formula.set(math.parse(t), formula.Style { fonts: p.fonts, size: at.size, open: false, ink: at.ink })
+                let b = formula.set(math.parse(t), formula.Style { fonts: p.fonts, size: at.size, open: false, code: true, ink: at.ink })
                 out.push(Piece(b, at))
             },
             inline.Link(url, x) => {
@@ -209,8 +212,8 @@ pub fn link(url: Str) -> Target {
     Note(path.replace("%20", " "), heading.replace("%20", " ").replace("-", " "))
 }
 
-// A line's pieces, each with its place.
-fn finish(p: Paper, line: List[(Float, Bit)], used: Float, width: Float, side: blocks.Side, size: Float, mut out: Flow) {
+// A line's pieces, each with its place. `even` makes it end where the others do.
+fn finish(p: Paper, line: List[(Float, Bit)], used: Float, width: Float, side: blocks.Side, size: Float, lead: Float, even: Bool, mut out: Flow) {
     let mut up = size * 0.75
     let mut down = size * 0.22
     for (_, b) in line {
@@ -219,7 +222,7 @@ fn finish(p: Paper, line: List[(Float, Bit)], used: Float, width: Float, side: b
             down = marks.larger(down, box.down)
         }
     }
-    let height = marks.larger(size * 1.55, up + down + size * 0.4)
+    let height = marks.larger(size * lead, up + down + size * (lead - 1.15))
     let base = out.height + (height - up - down) / 2.0 + up
     if out.height == 0.0 { out.first = base }
     let shift = match side {
@@ -227,11 +230,30 @@ fn finish(p: Paper, line: List[(Float, Bit)], used: Float, width: Float, side: b
         blocks.Middle => (width - used) / 2.0,
         blocks.Right => width - used,
     }
+    // what the line has left goes to its stretches, or else to its spaces
+    let spare = marks.larger(width - used, 0.0)
+    let some = line.count(|b| b.1 == Stretch)
+    let gaps = if even && some == 0 {
+        line.count(|b| match b.1 {
+            Gap(w, _) => w > 0.0,
+            _ => false,
+        })
+    } else { 0 }
+    let more = if some > 0 { spare / some.to_float() } else if gaps > 0 && spare / gaps.to_float() < size * 0.8 { spare / gaps.to_float() } else { 0.0 }
+    let shift = if some > 0 { 0.0 } else { shift }
+    let mut pushed = 0.0
     for (x, b) in line {
-        let x = x + shift
+        let x = x + shift + pushed
         let (w, at) = match b {
             Piece(box, at) => (box.width, at),
-            Gap(w, at) => (w, at),
+            Gap(w, at) => if gaps > 0 && w > 0.0 {
+                pushed = pushed + more
+                (w + more, at)
+            } else { (w, at) },
+            Stretch => {
+                pushed = pushed + more
+                (0.0, pen(p))
+            },
             End => (0.0, pen(p)),
         }
         if let Some(ink) = at.ground { out.marks.push(marks.Patch(x, base - size * 0.95, w, size * 1.25, ink)) }
@@ -239,12 +261,13 @@ fn finish(p: Paper, line: List[(Float, Bit)], used: Float, width: Float, side: b
             for m in box.marks { out.marks.push(marks.moved(m, x, base)) }
         }
         if at.struck { out.marks.push(marks.Patch(x, base - at.size * 0.28, w, marks.larger(1.0, at.size * 0.06), at.ink)) }
+        if at.under { out.marks.push(marks.Patch(x, base + at.size * 0.14, w, marks.larger(1.0, at.size * 0.05), at.ink)) }
         if let Some(to) = at.to { out.hits.push(Hit { x, y: base - size, width: w, height: size * 1.4, to }) }
     }
     out.height = out.height + height
 }
 
-fn wrapped(p: Paper, all: List[Bit], width: Float, side: blocks.Side, size: Float) -> Flow {
+pub fn wrapped(p: Paper, all: List[Bit], width: Float, side: blocks.Side, size: Float, lead: Float = 1.55, even: Bool = false) -> Flow {
     let mut out = nothing()
     let mut line: List[(Float, Bit)] = []
     let mut x = 0.0
@@ -256,8 +279,17 @@ fn wrapped(p: Paper, all: List[Bit], width: Float, side: blocks.Side, size: Floa
                 if !line.is_empty() { gap = Some((w, all[i])) }
                 i = i + 1
             },
+            Stretch => {
+                if let Some((g, b)) = gap {
+                    line.push((x, b))
+                    x = x + g
+                }
+                gap = None
+                line.push((x, Stretch))
+                i = i + 1
+            },
             End => {
-                finish(p, line, x, width, side, size, mut out)
+                finish(p, line, x, width, side, size, lead, false, mut out)
                 (line, x, gap) = ([], 0.0, None)
                 i = i + 1
             },
@@ -274,7 +306,7 @@ fn wrapped(p: Paper, all: List[Bit], width: Float, side: blocks.Side, size: Floa
                     None => 0.0,
                 }
                 if !line.is_empty() && x + space + w > width + 0.01 {
-                    finish(p, line, x, width, side, size, mut out)
+                    finish(p, line, x, width, side, size, lead, even, mut out)
                     (line, x) = ([], 0.0)
                 } else if let Some((g, b)) = gap {
                     line.push((x, b))
@@ -291,7 +323,7 @@ fn wrapped(p: Paper, all: List[Bit], width: Float, side: blocks.Side, size: Floa
             },
         }
     }
-    if !line.is_empty() || out.height == 0.0 { finish(p, line, x, width, side, size, mut out) }
+    if !line.is_empty() || out.height == 0.0 { finish(p, line, x, width, side, size, lead, false, mut out) }
     out
 }
 
@@ -343,7 +375,7 @@ fn block(p: Paper, b: blocks.Block, at: Pen, width: Float, depth: Int) -> Flow {
     }
 }
 
-fn code(p: Paper, s: Str, name: Str, size: Float, width: Float) -> Flow {
+pub fn code(p: Paper, s: Str, name: Str, size: Float, width: Float) -> Flow {
     let pad = size * 0.9
     let look = marks.typed()
     let one = p.fonts.width("x", size, look)
@@ -392,7 +424,7 @@ fn coloured(p: Paper, words: Str, inks: List[paint.Span], at: Int, size: Float, 
 fn display(p: Paper, s: Str, at: Pen, width: Float) -> Flow {
     let tree = math.parse(s)
     let size = at.size * 1.1
-    let set = |size: Float| formula.set(tree, formula.Style { fonts: p.fonts, size, open: true, ink: at.ink })
+    let set = |size: Float| formula.set(tree, formula.Style { fonts: p.fonts, size, open: true, code: true, ink: at.ink })
     let mut b = set(size)
     // a formula wider than the page is made to fit
     if b.width > width { b = set(marks.larger(size * width / b.width, size * 0.45)) }
@@ -477,7 +509,7 @@ fn list(p: Paper, from: Option[Int], items: List[blocks.Item], at: Pen, width: F
 
 // How wide a cell wants to be, and how wide it has to be for its longest
 // word.
-fn wants(all: List[Bit]) -> (Float, Float) {
+pub fn wants(all: List[Bit]) -> (Float, Float) {
     let mut line = 0.0
     let mut most = 0.0
     let mut word = 0.0
@@ -492,6 +524,7 @@ fn wants(all: List[Bit]) -> (Float, Float) {
                 line = line + w
                 word = 0.0
             },
+            Stretch => { word = 0.0 },
             End => {
                 line = 0.0
                 word = 0.0
@@ -631,24 +664,34 @@ fn slab(p: Paper, b: blocks.Block, width: Float) -> Slab {
         blocks.Rule => (0.0, 0.3),
         _ => (0.0, 0.75),
     }
-    let top = p.size * above
+    framed(one, width, p.size * above, p.size * below)
+}
+
+// Something laid out as a part of the page, with room over and under it.
+pub fn framed(one: Flow, width: Float, top: Float, below: Float) -> Slab {
     // a little more on every side, for what leans out of its box
-    let height = top + one.height + p.size * below
+    let height = top + one.height + below
     let shapes = one.marks.map(|m| marks.shape(marks.moved(m, 2.0, top)))
     Slab { height, picture: ui.picture(width + 4.0, height, shapes), hits: one.hits.map(|h| { h with y: h.y + top }), stops: one.stops.map(|s| (s.0, s.1 + top)) }
 }
 
 // Lays out a note. What `before` has of the same text and width is kept.
 pub fn page(p: Paper, doc: blocks.Doc, width: Float, before: Page) -> Page {
+    stack(p, doc.chunks.map(|c| (c.line, c.end, c.source)), width, before, |i: Int| slab(p, doc.chunks[i].block, width))
+}
+
+// The parts of a page one under the other, each by its lines and by a text
+// that says what it looks like. One that `before` has is not made again.
+pub fn stack(p: Paper, parts: List[(Int, Int, Str)], width: Float, before: Page, make: fn(Int) -> Slab) -> Page {
     let same = before.width == width && before.size == p.size && before.refs == p.refs && before.photos == p.photos
     let mut made: Map[Str, Slab] = map()
     let mut out: List[Placed] = []
     let mut y = 0.0
-    for c in doc.chunks {
-        let had = if same { before.made.get(c.source) } else { None }
-        let one = made.get(c.source) ?? (had ?? slab(p, c.block, width))
-        made[c.source] = one
-        out.push(Placed { y, line: c.line, end: c.end, slab: one })
+    for (i, (line, end, key)) in parts.with_index() {
+        let had = if same { before.made.get(key) } else { None }
+        let one = made.get(key) ?? (had ?? make(i))
+        made[key] = one
+        out.push(Placed { y, line, end, slab: one })
         y = y + one.height
     }
     Page { slabs: out, height: y, width, size: p.size, refs: p.refs, photos: p.photos, made }

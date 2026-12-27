@@ -1,0 +1,103 @@
+// The colours that LaTeX has names for, and those mixed from them.
+
+pub type Rgb = (Int, Int, Int)
+
+fn known(name: Str) -> Option[Rgb] {
+    Some(match name {
+        "black" | "Black" => (0, 0, 0),
+        "white" | "White" => (255, 255, 255),
+        "red" | "Red" => (255, 0, 0),
+        "green" | "Lime" => (0, 255, 0),
+        "Green" => (0, 128, 0),
+        "blue" | "Blue" => (0, 0, 255),
+        "cyan" | "Cyan" | "Aqua" => (0, 255, 255),
+        "magenta" | "Magenta" | "Fuchsia" => (255, 0, 255),
+        "yellow" | "Yellow" => (255, 255, 0),
+        "gray" | "grey" | "Gray" | "Grey" => (128, 128, 128),
+        "darkgray" | "DarkGray" => (64, 64, 64),
+        "lightgray" | "LightGray" => (191, 191, 191),
+        "brown" | "Brown" => (191, 128, 64),
+        "lime" => (191, 255, 0),
+        "olive" | "Olive" => (128, 128, 0),
+        "orange" | "Orange" => (255, 128, 0),
+        "pink" | "Pink" => (255, 191, 191),
+        "purple" | "Purple" => (191, 0, 64),
+        "teal" | "Teal" => (0, 128, 128),
+        "violet" | "Violet" => (128, 0, 128),
+        "Navy" | "NavyBlue" => (0, 0, 128),
+        "RoyalBlue" => (65, 105, 225),
+        "SteelBlue" => (70, 130, 180),
+        "ForestGreen" => (34, 139, 34),
+        "Maroon" => (128, 0, 0),
+        "BrickRed" => (182, 50, 28),
+        "Crimson" => (220, 20, 60),
+        "OliveGreen" => (60, 128, 49),
+        "Gold" => (255, 215, 0),
+        // Beamer's own
+        "structure" => (51, 51, 179),
+        "alert" => (255, 0, 0),
+        "example" => (0, 128, 0),
+        _ => { return None },
+    })
+}
+
+// So many hundredths of one, and the rest of the other.
+pub fn mix(a: Rgb, b: Rgb, much: Float) -> Rgb {
+    let part = |x: Int, y: Int| (x.to_float() * much / 100.0 + y.to_float() * (1.0 - much / 100.0) + 0.5).to_int().max(0).min(255)
+    (part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
+}
+
+// A colour by its name, or mixed as in `blue!50!black`.
+pub fn named(s: Str, own: Map[Str, Rgb]) -> Option[Rgb] {
+    let parts = s.trim().split("!")
+    let one = |n: Str| match own.get(n.trim()) {
+        Some(c) => Some(c),
+        None => known(n.trim()),
+    }
+    let mut c = one(parts[0])?
+    let mut i = 1
+    while i < parts.len() {
+        let much = parts[i].trim().parse_float()?
+        let other = match parts.get(i + 1) {
+            Some(n) => one(n)?,
+            None => (255, 255, 255),
+        }
+        c = mix(c, other, much)
+        i = i + 2
+    }
+    Some(c)
+}
+
+fn hex(s: Str) -> Option[Int] {
+    let mut n = 0
+    for b in s.to_lower().bytes() {
+        n = n * 16 + (if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { return None })
+    }
+    Some(n)
+}
+
+// One said by numbers, as \definecolor takes it.
+pub fn model(kind: Str, said: Str, own: Map[Str, Rgb]) -> Option[Rgb] {
+    let parts = said.split(",").map(|p| p.trim().parse_float() ?? 0.0)
+    let whole = |x: Float| (x * 255.0 + 0.5).to_int().max(0).min(255)
+    match (kind.trim(), parts) {
+        ("HTML", _) => {
+            let n = hex(said.trim().replace("#", ""))?
+            Some((n / 65536 % 256, n / 256 % 256, n % 256))
+        },
+        ("RGB", [r, g, b]) => Some((r.to_int(), g.to_int(), b.to_int())),
+        ("rgb", [r, g, b]) => Some((whole(r), whole(g), whole(b))),
+        ("gray", [g]) => Some((whole(g), whole(g), whole(g))),
+        ("cmyk", [c, m, y, k]) => Some((whole((1.0 - c) * (1.0 - k)), whole((1.0 - m) * (1.0 - k)), whole((1.0 - y) * (1.0 - k)))),
+        ("named" | "", _) => named(said, own),
+        _ => None,
+    }
+}
+
+// Whether light letters are to be read on it.
+pub fn dark(c: Rgb) -> Bool { c.0 * 299 + c.1 * 587 + c.2 * 114 < 128000 }
+
+test "colours" {
+    assert_eq((named("red", map()), named("blue!50!black", map()), named("black!20", map()), named("no", map())), (Some((255, 0, 0)), Some((0, 0, 128)), Some((204, 204, 204)), None))
+    assert_eq((model("HTML", "FF8000", map()), model("rgb", "0,0.5,1", map()), model("RGB", "1, 2, 3", map())), (Some((255, 128, 0)), Some((0, 128, 255)), Some((1, 2, 3))))
+}

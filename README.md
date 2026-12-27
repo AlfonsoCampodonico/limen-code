@@ -27,6 +27,10 @@ Apple silicon comes first.
   the page alone (⇧⌘V): tables, code, LaTeX, pictures from the folder, links
   between files and boxes to tick. It is
   [Limark](https://github.com/AlfonsoCampodonico/markdown)'s page.
+- **LaTeX**, papers and Beamer slides, on the same page as you type, with
+  nothing of TeX installed: sections, theorems, formulas and their numbers,
+  tables, pictures, footnotes, references, `\input` files, your own commands
+  and BibTeX. Slides have their theme's colours, blocks and columns.
 - **Worktrees and submodules**, also of a bare repository, are listed in Source
   Control with their branches. A press, or *Switch Worktree…*, goes to one, at
   the same file. *New Worktree…* makes one for a branch, beside the main folder,
@@ -196,7 +200,7 @@ With `:ro` after the path it can write nothing.
 | ⌘Z, ⇧⌘Z | undo and redo |
 | ⌘/, ⇧⌘K | comment lines, and delete them |
 | ⌥↑, ⌥↓, with ⇧ too | move lines, and copy them |
-| ⌥⌘V, ⇧⌘V | Markdown's page beside the text, and alone |
+| ⌥⌘V, ⇧⌘V | the page of Markdown or LaTeX beside the text, and alone |
 | ⌘N | a new file |
 | ⌘+, ⌘−, ⌘0 | text size |
 
@@ -210,6 +214,10 @@ previous change, `]` and `[` to files, and space scrolls.
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
   has no network.
+- LaTeX is read by the app itself, not by TeX: it looks like the document, but
+  lines and pages end elsewhere, and the letters are the system's. TikZ and
+  other drawings show as their name, what packages define is unknown unless it
+  is common, and a slide shows its last step.
 
 ## What it leaves to git
 
@@ -257,11 +265,12 @@ previous change, `]` and `[` to files, and space scrolls.
 | `diff.lmn` | lines and words compared |
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
-| `sheet.lmn` | which line of a Markdown file is where on its page |
-| `md/`, `page/` | read Markdown and LaTeX, and lay them out; from Limark, with colours for code and pictures of HTML added |
+| `sheet.lmn` | which line of a Markdown or LaTeX file is where on its page |
+| `tex/` | reads LaTeX documents, Beamer's slides and BibTeX |
+| `md/`, `page/` | read Markdown and formulas, and lay out pages; from Limark, with colours for code and pictures of HTML added |
 
 ```sh
-for f in *.lmn md/*.lmn page/*.lmn; do limen test "$f"; done
+for f in *.lmn md/*.lmn page/*.lmn tex/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
 python3 dev/compare_writes.py   # the same for what it writes, in repositories it makes up
 python3 dev/agents.py   # makes the databases in test/ again

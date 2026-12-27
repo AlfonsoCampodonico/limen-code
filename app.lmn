@@ -80,7 +80,7 @@ pub struct App {
     looks: Str,
     // the canvas's, without the bar under it
     area: (Float, Float),
-    // how Markdown is shown, and the page of the file that is
+    // how Markdown and LaTeX are shown, and the page of the file that is
     paged: Paged,
     // what it was before the page was shown alone
     beside: Paged,
@@ -89,6 +89,8 @@ pub struct App {
     // the pictures of Markdown files, by the file's name and theirs; None for
     // one that is not there, or not yet
     photos: Map[(Str, Str), Option[ui.Photo]],
+    // the same for the texts that a file of LaTeX takes in
+    texts: Map[(Str, Str), Option[Str]],
     // a heading to go to once its file is there
     aim: Str,
     // files as they were before a conflict in them was settled, the last last
@@ -398,6 +400,8 @@ pub enum Ask {
     // pictures, as a Markdown file calls them
     Photos(Str, List[Str]),
     Forget(List[ui.Photo]),
+    // texts, as a file of LaTeX calls them
+    Texts(Str, List[Str]),
     // a text to find in all files
     Search(Str),
     // who wrote a file's lines: what it is called in the commit, and its text
@@ -621,6 +625,8 @@ pub enum Msg {
     Loaded(Target, List[git.Change], List[doc.Section]),
     Pasted(Str),
     Shown(Str, Str, Option[ui.Photo]),
+    // the texts that a file of LaTeX takes in, as far as they are there
+    Lent(Str, List[(Str, Option[Str])]),
     Saved(Str, Int, Str),
     Clash(Str),
     Created(Str),
@@ -690,6 +696,7 @@ pub fn first() -> App {
         sheet: sheet.blank(),
         fonts: None,
         photos: map(),
+        texts: map(),
         aim: "",
         settled: [],
         said: "",
@@ -1588,8 +1595,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Whole Files", "E", a.whole, Whole),
             tick("Who Changed Each Line", "alt+L", a.names, Names),
             line,
-            tick("Markdown: Page", "shift+V", paged(a) == Page, AsPage(true)),
-            tick("Markdown: Page Beside Text", "alt+V", paged(a) == Both, AsPage(false)),
+            tick("Show as Page", "shift+V", paged(a) == Page, AsPage(true)),
+            tick("Page Beside Text", "alt+V", paged(a) == Both, AsPage(false)),
             line,
             c("Zoom In", "=", true, Larger),
             c("Zoom Out", "-", true, Smaller),
@@ -1714,10 +1721,10 @@ fn is_single(of: Target) -> Bool {
 
 fn is_split(a: App, t: Tab) -> Bool { !is_single(t.of) && a.split }
 
-// Whether a tab is a Markdown file or a conversation, which have a page.
+// Whether a tab is a file or a conversation that has a page.
 fn is_read(t: Tab) -> Bool {
     let has = match t.of {
-        Plain(path) => sheet.is_markdown(path),
+        Plain(path) => sheet.is_paged(path),
         Talk(..) | Chat(_) | Pull(_) | Letter(_) => true,
         _ => false,
     }
@@ -1811,8 +1818,18 @@ fn prepare_sheet(mut a: App) {
     for (key, photo) in a.photos.entries() {
         if key.0 == path && let Some(p) = photo { photos[key.1] = p }
     }
+    let mut texts: Map[Str, Str] = map()
+    for (key, one) in a.texts.entries() {
+        if key.0 == path && let Some(s) = one { texts[key.1] = s }
+    }
     let (_, _, wide) = sheet_box(a)
-    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + 1.5, photos)
+    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + 1.5, photos, texts)
+    // what it takes in may take in more
+    let more = a.sheet.needs.filter(|n| !a.texts.contains((path, n)))
+    if more.len() > 0 && this_file(a) != "" {
+        for n in more { a.texts[(path, n)] = None }
+        a.asks.push(Texts(path, more))
+    }
     let anew = a.sheet.wants.filter(|w| !a.photos.contains((path, w)))
     // those that an agent names are of another folder
     if anew.len() > 0 && this_file(a) != "" {
@@ -1907,7 +1924,7 @@ fn follow(mut a: App, name: Str, heading: Str) {
     let found = [path, "{path}.md"].find(|p| a.files.binary_search(p).is_some())
     match found {
         Some(p) => {
-            if sheet.is_markdown(p) { a.aim = heading }
+            if sheet.is_paged(p) { a.aim = heading }
             go_to(mut a, Plain(p))
         },
         None => if a.files.any(|f| f.starts_with("{path}/")) {
@@ -4393,8 +4410,13 @@ fn act_on(mut a: App, m: Msg) {
                 None => [],
             })))
             a.photos = map()
+            // and texts, which stay until they were read again
+            for (path, names) in a.texts.keys().group_by(|k| k.0).entries() { a.asks.push(Texts(path, names.map(|k| k.1))) }
         },
         Shown(path, name, photo) => { a.photos[(path, name)] = photo },
+        Lent(path, all) => {
+            for (name, one) in all { a.texts[(path, name)] = one }
+        },
         Split => {
             a.split = !a.split
             for i in 0..<a.tabs.len() { again(mut a, i) }
@@ -5815,10 +5837,10 @@ test "a Markdown file has its page beside it" {
     hears(mut t, ui.Wheel(0.0, -1000000.0))
     assert_eq(sheet_top(t.state, t.state.tabs[0]), 0.0)
     // the page alone, chosen again, goes back to what was there before it
-    assert(t.menu("Markdown: Page") && t.state.paged == Page)
-    assert(t.menu("Markdown: Page") && t.state.paged == Both)
+    assert(t.menu("Show as Page") && t.state.paged == Page)
+    assert(t.menu("Show as Page") && t.state.paged == Both)
     // alone, it scrolls by itself, and nothing is typed in what is not seen
-    assert(t.menu("Markdown: Page"))
+    assert(t.menu("Show as Page"))
     let before = written(t.state)
     hears(mut t, ui.Pressed("x", no_keys()))
     assert_eq(written(t.state), before)
@@ -5836,8 +5858,30 @@ test "a Markdown file has its page beside it" {
     assert_eq(t.state.asks.last(), Some(Read("docs/b.md")))
     t.tell(Loaded(Plain("docs/b.md"), [], [file("docs/b.md", (0..<90).map(|i| "b {i}\n\n").join("") + "# Its end\n\nx\n" + (0..<90).map(|i| "c {i}\n\n").join(""))]))
     assert_eq(here(t.state).map(|p| p.0), Some(180))
-    assert(t.menu("Markdown: Page Beside Text"))
+    assert(t.menu("Page Beside Text"))
     assert_eq(frame(t.state, t.state.tabs[t.state.at]).width, 1000.0)
+}
+
+test "a LaTeX file has its page, with what it takes in" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["a/p.tex", "a/one.tex"] }))
+    hears(mut t, ui.Sized(1000.0, 500.0))
+    t.tell(Visit("a/p.tex", -1, 0, 0))
+    let s = "\\documentclass\{beamer}\n\\begin\{document}\n\\begin\{frame}\{One}\\label\{s}\\input\{one}\\end\{frame}\n\\begin\{frame}\{Two}\\ref\{s}\\includegraphics\{g}\\end\{frame}\n\\end\{document}"
+    t.tell(Loaded(Plain("a/p.tex"), [], [doc.live("a/p.tex", "a/p.tex", "", s.to_bytes(), s.to_bytes())]))
+    assert_eq(frame(t.state, t.state.tabs[0]).width, 500.0)
+    let asked = t.state.asks
+    assert(asked.contains(Texts("a/p.tex", ["one.tex"])))
+    assert(asked.contains(Photos("a/p.tex", ["g"])))
+    assert_eq(t.state.sheet.page.slabs.len(), 2)
+    let before = t.state.sheet.page
+    t.tell(Lent("a/p.tex", [("one.tex", Some("Hello there"))]))
+    assert(t.state.sheet.page != before)
+    // it is asked for once
+    assert_eq(t.state.asks, asked)
+    // a folder that is opened has its own
+    t.tell(Opened("other", true))
+    assert(t.state.texts.is_empty())
 }
 
 test "to another worktree and into a submodule" {
@@ -6098,8 +6142,8 @@ test "the agents, what one said, and what it changed" {
     assert_eq(t.state.tabs[0].read, read)
     assert_eq(status(t.state), "Claude Code, demo, Bash: make")
     // what it is shown as is not what Markdown files are shown as
-    assert(t.menu("Markdown: Page") && t.state.paged == Both && !only_page(t.state))
-    assert(t.menu("Markdown: Page") && only_page(t.state))
+    assert(t.menu("Show as Page") && t.state.paged == Both && !only_page(t.state))
+    assert(t.menu("Show as Page") && only_page(t.state))
     // its changes, in its folder
     assert(t.click("Open Changes"))
     assert_eq(t.state.asks.last(), Some(EnterTop("/r/demo")))

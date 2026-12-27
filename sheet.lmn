@@ -1,10 +1,13 @@
-// A Markdown file as a page: its blocks laid out, the pictures it wants, and
-// which line of the text is where on it. What reads and lays out (md/, page/)
-// is from Limark, https://github.com/AlfonsoCampodonico/markdown.
+// A file of Markdown or LaTeX as a page: its blocks laid out, the pictures and
+// files it wants, and which line of the text is where on it. What reads and
+// lays out Markdown (md/, page/) is from Limark,
+// https://github.com/AlfonsoCampodonico/markdown.
 use md/blocks
 use md/inline
 use page/fonts
 use page/layout
+use page/paper
+use tex/reader
 use text
 use ui
 
@@ -12,16 +15,21 @@ pub struct Sheet {
     pub path: Str,
     lines: List[Str],
     doc: blocks.Doc,
+    // the same for LaTeX
+    tex: Option[reader.Doc],
     pub page: layout.Page,
     // the pictures it wants, as the file calls them
     pub wants: List[Str],
+    // the texts it takes in, as LaTeX does with \input
+    pub needs: List[Str],
+    texts: Map[Str, Str],
     width: Float,
     size: Float,
     photos: Map[Str, ui.Photo],
 }
 
 pub fn blank() -> Sheet {
-    Sheet { path: "", lines: [], doc: blocks.Doc { chunks: [], refs: map() }, page: layout.blank(), wants: [], width: 0.0, size: 0.0, photos: map() }
+    Sheet { path: "", lines: [], doc: blocks.Doc { chunks: [], refs: map() }, tex: None, page: layout.blank(), wants: [], needs: [], texts: map(), width: 0.0, size: 0.0, photos: map() }
 }
 
 pub fn is_markdown(path: Str) -> Bool {
@@ -29,20 +37,38 @@ pub fn is_markdown(path: Str) -> Bool {
     [".md", ".markdown", ".mdown", ".mkd"].any(|e| low.ends_with(e))
 }
 
+// Whether a file has a page.
+pub fn is_paged(path: Str) -> Bool { is_markdown(path) || reader.is_tex(path) }
+
 // Reads the text again if it is another, and lays out what that changes.
-pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str], width: Float, size: Float, photos: Map[Str, ui.Photo]) {
-    let anew = self.path != path || self.lines != lines
+pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str], width: Float, size: Float, photos: Map[Str, ui.Photo], texts: Map[Str, Str]) {
+    let anew = self.path != path || self.lines != lines || self.texts != texts
     if anew {
         self.path = path
         self.lines = lines
-        self.doc = blocks.parse(lines.join("\n"))
-        self.wants = pictures(self.doc)
+        self.texts = texts
+        if reader.is_tex(path) {
+            let doc = reader.read(lines.join("\n"), texts)
+            self.doc = blocks.Doc { chunks: [], refs: map() }
+            self.wants = doc.wants
+            self.needs = doc.needs
+            self.tex = Some(doc)
+        } else {
+            self.doc = blocks.parse(lines.join("\n"))
+            self.wants = pictures(self.doc)
+            self.needs = []
+            self.tex = None
+        }
     }
     if anew || self.width != width || self.size != size || self.photos != photos {
         self.width = width
         self.size = size
         self.photos = photos
-        self.page = layout.page(layout.Paper { fonts: letters, size: size, refs: self.doc.refs, photos: photos }, self.doc, width, self.page)
+        let with = layout.Paper { fonts: letters, size: size, refs: self.doc.refs, photos: photos }
+        self.page = match self.tex {
+            Some(doc) => paper.page(with, doc, width, self.page),
+            None => layout.page(with, self.doc, width, self.page),
+        }
     }
 }
 
@@ -104,8 +130,10 @@ pub fn line_at(self: Sheet, y: Float) -> Int {
     (a.0 + ((y - a.1) / (b.1 - a.1) * (b.0 - a.0).to_float()).to_int()).min(last)
 }
 
-// The line of a heading, by its words or as an address has them.
+// The line of a heading, by its words or as an address has them. In LaTeX, that
+// of a label.
 pub fn heading(self: Sheet, name: Str) -> Option[Int] {
+    if let Some(doc) = self.tex { return doc.places.get(name) }
     let low = bare(name)
     self.doc.chunks.find(|c| match c.block {
         Heading(_, s) => bare(inline.words(inline.parse(s, self.doc.refs))) == low,
@@ -146,7 +174,7 @@ pub fn box_on(line: Str) -> Option[(Int, Str)] {
 
 fn of(s: Str) -> Sheet {
     let mut out = blank()
-    out.update(fonts.load(), "a.md", s.split("\n"), 400.0, 14.0, map())
+    out.update(fonts.load(), "a.md", s.split("\n"), 400.0, 14.0, map(), map())
     out
 }
 

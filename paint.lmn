@@ -32,6 +32,7 @@ enum Shape {
     Json,
     Markup,
     Markdown,
+    Tex,
 }
 
 struct Lang {
@@ -83,6 +84,8 @@ pub fn name(path: Str) -> Str {
         "css" => "CSS",
         "sql" => "SQL",
         "tf" | "hcl" => "Terraform",
+        "tex" | "ltx" | "latex" | "sty" | "cls" | "dtx" => "LaTeX",
+        "bib" => "BibTeX",
         "" => if last == "Dockerfile" || last == "Makefile" { last } else { "Plain Text" },
         _ => if ending.len() < 6 { ending.to_upper() } else { "Plain Text" },
     }
@@ -123,6 +126,8 @@ fn known(path: Str) -> Option[Lang] {
         "lua" => lang(Code, ["--"], [("--[[", "]]", Comment), ("[[", "]]", Quoted)], "\"'", "and break do else elseif end false for function goto if in local nil not or repeat return then true until while"),
         "ex" | "exs" => lang(Code, ["#"], [("\"\"\"", "\"\"\"", Quoted)], "\"", "after alias and case catch cond def defmodule defp defstruct do else end false fn for if import in nil not or quote raise receive rescue require true try unless use when with"),
         "zig" => like_c("\"'", "const var fn pub return if else while for switch struct enum union error try catch defer errdefer comptime inline export extern true false null undefined orelse and or break continue test usingnamespace"),
+        "tex" | "ltx" | "latex" | "sty" | "cls" | "dtx" => lang(Tex, ["%"], [], "", "", false),
+        "bib" => lang(Keys("="), ["%"], [], "\"", "@article @book @booklet @inbook @incollection @inproceedings @conference @manual @mastersthesis @phdthesis @misc @online @proceedings @techreport @unpublished @string @comment @preamble", false),
         "md" | "markdown" | "mdx" => lang(Markdown, [], [("```", "```", Quoted), ("<!--", "-->", Comment)], "", "", false),
         _ => {
             if low.starts_with("dockerfile") || low == "containerfile" {
@@ -164,6 +169,8 @@ pub fn file_in(language: Str) -> Str {
         "kotlin" => "x.kt",
         "ocaml" => "x.ml",
         "terraform" => "x.tf",
+        "latex" => "x.tex",
+        "bibtex" => "x.bib",
         _ => "x.{low}",
     }
 }
@@ -217,6 +224,7 @@ fn line(self: Lang, line: Str, open: Int) -> (List[Span], Int) {
             },
         }
     }
+    if self.shape == Tex { return (tex(line), -1) }
     let mut start = i
     while start < n && (b[start] == 32 || b[start] == 9) { start = start + 1 }
     match self.shape {
@@ -327,6 +335,60 @@ fn line(self: Lang, line: Str, open: Int) -> (List[Span], Int) {
     (out, -1)
 }
 
+// A line of LaTeX: its commands, what they name, and formulas.
+fn tex(line: Str) -> List[Span] {
+    let b = line.to_bytes()
+    let n = b.len()
+    let mut out: List[Span] = []
+    let mut maths = false
+    let mut i = 0
+    while i < n {
+        let from = i
+        let c = b[i]
+        if c == 37 {
+            out.push(Span { from: i, to: n, paint: Comment })
+            break
+        }
+        if c == 92 {
+            i = i + 1
+            while i < n && (b[i] | 32) >= 97 && (b[i] | 32) <= 122 || i < n && b[i] == 64 { i = i + 1 }
+            // one sign is a command too
+            if i == from + 1 { i = i + 1 }
+            while i < n && b[i] >= 128 && b[i] < 192 { i = i + 1 }
+            i = i.min(n)
+            let name = line.slice(from + 1, i)
+            out.push(Span { from: from, to: i, paint: Word })
+            if name == "verb" && i < n && let Some(e) = line.slice(i + 1, n).index_of(line.slice(i, i + 1)) && b[i] < 128 {
+                out.push(Span { from: i, to: i + e + 2, paint: Quoted })
+                i = i + e + 2
+            }
+            let named = match name {
+                "begin" | "end" | "documentclass" | "usepackage" | "usetheme" | "usecolortheme" => Some(Type),
+                "label" | "ref" | "eqref" | "pageref" | "autoref" | "cref" | "Cref" | "cite" | "citep" | "citet" | "input" | "include" | "includegraphics" | "bibliography" => Some(Key),
+                _ => None,
+            }
+            if let Some(paint) = named {
+                let mut at = i
+                if at < n && b[at] == 91 { at = i + (line.slice(i, n).index_of("]") ?? -1) + 1 }
+                if at < n && b[at] == 123 && let Some(e) = line.slice(at, n).index_of("}") && e > 1 {
+                    out.push(Span { from: at + 1, to: at + e, paint: paint })
+                    i = at + e
+                }
+            }
+            continue
+        }
+        if c == 36 {
+            maths = !maths || i + 1 < n && b[i + 1] == 36
+            i = if i + 1 < n && b[i + 1] == 36 { i + 2 } else { i + 1 }
+            out.push(Span { from: from, to: i, paint: Quoted })
+            continue
+        }
+        while i < n && b[i] != 92 && b[i] != 36 && b[i] != 37 { i = i + 1 }
+        if maths { out.push(Span { from: from, to: i, paint: Quoted }) }
+    }
+    out
+}
+
 fn is_name(c: Int) -> Bool {
     c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95 || c >= 128
 }
@@ -393,13 +455,16 @@ test "colours" for (path, line, want) in [
     ("a.md", "# Hi\nsee `x`", "Word=# Hi Quoted=`x`"),
     ("Dockerfile", "FROM alpine", "Word=FROM"),
     ("a.sh", "echo $# $HOME", "Word=echo Key=$HOME"),
+    ("a.tex", "\\begin[x]\{frame} 5\\% \\\\ % c", "Word=\\begin Type=frame Word=\\% Word=\\\\ Comment=% c"),
+    ("a.tex", "a $x\\le 1$ b \\ref\{s:a} \\verb|%|", "Quoted=$ Quoted=x Word=\\le Quoted= 1 Quoted=$ Word=\\ref Key=s:a Word=\\verb Quoted=|%|"),
+    ("a.bib", "@book\{a,\n  title = \"T\"", "Word=@book Key=title Quoted=\"T\""),
     ("a.unknown", "if x", ""),
 ] {
     assert_eq(said(path, line), want)
 }
 
 test "no text breaks it" for all (path: Bool, text: Str) {
-    for name in ["a.go", "a.yaml", "a.json", "a.html", "a.md", "a.tf", "a.py"] {
+    for name in ["a.go", "a.yaml", "a.json", "a.html", "a.md", "a.tf", "a.py", "a.tex", "a.bib"] {
         for (i, line) in lines(name, text.split("\n")).with_index() {
             let mut at = 0
             for s in line {

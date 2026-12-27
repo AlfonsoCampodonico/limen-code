@@ -384,9 +384,9 @@ fn ordered(mut self: Reader, name: Str) -> Option[Tex] {
             let _ = self.braced()
             None
         },
-        "text" | "textrm" | "mbox" | "hbox" | "textnormal" => Some(Words(self.braced(), Upright)),
-        "textbf" => Some(Words(self.braced(), Heavy)),
-        "textit" | "emph" => Some(Words(self.braced(), Slanted)),
+        "text" | "textrm" | "mbox" | "hbox" | "textnormal" | "textsf" | "textup" | "textsc" => Some(words(self.braced(), Upright)),
+        "textbf" => Some(words(self.braced(), Heavy)),
+        "textit" | "emph" => Some(words(self.braced(), Slanted)),
         "texttt" => Some(Words(self.braced(), Typed)),
         "operatorname" => {
             let over = self.eat("*")
@@ -441,7 +441,7 @@ fn ordered(mut self: Reader, name: Str) -> Option[Tex] {
             let own = self.braced()
             Some(Group([Space(2.0), Words("({own})", Upright)]))
         },
-        "label" | "color" | "vspace" | "ref" => {
+        "label" | "color" | "vspace" | "ref" | "intertext" | "shortintertext" => {
             let _ = self.braced()
             None
         },
@@ -450,11 +450,22 @@ fn ordered(mut self: Reader, name: Str) -> Option[Tex] {
             let _ = self.braced()
             Some(Space(1.0))
         },
-        "phantom" | "hphantom" => {
+        "textcolor" => {
+            let _ = self.optional()
+            let _ = self.braced()
+            Some(self.argument())
+        },
+        "alert" | "structure" | "ensuremath" | "smash" | "mathop" | "mathbin" | "mathrel" | "mathord" | "mathopen" | "mathclose" => Some(self.argument()),
+        "substack" => {
+            let inner = Reader { s: self.braced(), b: [], i: 0, face: self.face }
+            let mut inner = { inner with b: inner.s.bytes() }
+            Some(Rows(inner.rows(""), "c"))
+        },
+        "phantom" | "hphantom" | "vphantom" => {
             let _ = self.argument()
             Some(Space(1.0))
         },
-        "displaystyle" | "textstyle" | "scriptstyle" | "nonumber" | "notag" | "limits" | "nolimits" | "hline" | "centering" | "mathstrut" => None,
+        "displaystyle" | "textstyle" | "scriptstyle" | "nonumber" | "notag" | "limits" | "nolimits" | "hline" | "centering" | "mathstrut" | "scriptscriptstyle" | "nolinebreak" | "allowbreak" | "relax" | "qedhere" | "protect" | "bigskip" | "toprule" | "midrule" | "bottomrule" => None,
         "," | "thinspace" => Some(Space(0.17)),
         ":" | ">" | "medspace" => Some(Space(0.22)),
         ";" | "thickspace" => Some(Space(0.28)),
@@ -509,6 +520,12 @@ fn ordered(mut self: Reader, name: Str) -> Option[Tex] {
             Some(Unknown("\\{name}"))
         },
     }
+}
+
+// Words, with the formulas in them.
+fn words(s: Str, face: Face) -> Tex {
+    if !s.contains("$") { return Words(s, face) }
+    Group(s.split("$").with_index().filter(|p| p.1 != "").map(|p| if p.0 % 2 == 1 { parse(p.1) } else { Words(p.1, face) }))
 }
 
 fn letter(name: Str) -> Option[Str] {
@@ -581,6 +598,12 @@ fn binary(name: Str) -> Option[Str] {
         "dagger" => "†",
         "sqcup" => "⊔",
         "sqcap" => "⊓",
+        "bigtriangleup" => "△",
+        "diamond" => "⋄",
+        "uplus" => "⊎",
+        "wr" => "≀",
+        "ltimes" => "⋉",
+        "rtimes" => "⋊",
         _ => { return None },
     })
 }
@@ -614,6 +637,24 @@ fn relation(name: Str) -> Option[Str] {
         "vdash" => "⊢",
         "models" | "vDash" => "⊨",
         "prec" => "≺",
+        "preceq" => "≼",
+        "succeq" => "≽",
+        "lesssim" => "≲",
+        "gtrsim" => "≳",
+        "asymp" => "≍",
+        "doteq" => "≐",
+        "triangleq" => "≜",
+        "subsetneq" => "⊊",
+        "sqsubseteq" => "⊑",
+        "dashv" => "⊣",
+        "leadsto" | "rightsquigarrow" => "⇝",
+        "nearrow" => "↗",
+        "searrow" => "↘",
+        "upharpoonright" | "restriction" => "↾",
+        "Uparrow" => "⇑",
+        "Downarrow" => "⇓",
+        "nmid" => "∤",
+        "vartriangleleft" | "lhd" => "⊲",
         "succ" => "≻",
         "to" | "rightarrow" => "→",
         "gets" | "leftarrow" => "←",
@@ -669,6 +710,20 @@ fn ordinary(name: Str) -> Option[Str] {
         "because" => "∵",
         "checkmark" => "✓",
         "backslash" => "\\",
+        "colon" => ":",
+        "complement" => "∁",
+        "intercal" => "⊺",
+        "sharp" => "♯",
+        "flat" => "♭",
+        "natural" => "♮",
+        "bigstar" => "★",
+        "Diamond" => "◇",
+        "clubsuit" => "♣",
+        "heartsuit" => "♡",
+        "spadesuit" => "♠",
+        "surd" => "√",
+        "P" => "¶",
+        "copyright" => "©",
         "imath" => "ı",
         "jmath" => "ȷ",
         "S" => "§",
@@ -762,6 +817,8 @@ test "what holds other things" {
     assert_eq(parse("\\underbrace\{x}_x"), Labelled(x(), None, Some(x()), "under"))
     assert_eq(parse("\\mathbf\{x}\\mathbb R"), Group([Sign("x", Ord, Heavy), n("ℝ")]))
     assert_eq(parse("\\text\{if x}"), Words("if x", Upright))
+    assert_eq(parse("\\text\{if $x$ is}"), Group([Words("if ", Upright), x(), Words(" is", Upright)]))
+    assert_eq(parse("\\substack\{1\\\\2}"), Rows([[n("1")], [n("2")]], "c"))
 }
 
 test "what is not known, or not closed" {

@@ -1,0 +1,3118 @@
+// Reads LaTeX as TeX does, sign by sign with the document's own commands put
+// in where they are called, and makes blocks of it for page/paper.lmn to lay
+// out. It knows what papers, books and Beamer's slides are likely to use.
+//
+// What a command it does not know holds is shown, without the command.
+use tex/bib
+use tex/inks
+use text
+
+// How letters look.
+pub struct Face {
+    pub bold: Bool,
+    pub italic: Bool,
+    pub typed: Bool,
+    pub caps: Bool,
+    // times the size of the text around
+    pub size: Float,
+    pub ink: Option[inks.Rgb],
+    pub ground: Option[inks.Rgb],
+    pub under: Bool,
+    pub struck: Bool,
+    // how far over the line it is, in its own size
+    pub up: Float,
+    // where a press on it goes: "#label" within the document, or an address
+    pub to: Str,
+}
+
+pub enum Wide {
+    Own,
+    // of the text's width
+    Part(Float),
+    Points(Float),
+}
+
+// A picture: what its file may be called, how wide and how tall it is asked to
+// be, and times its own size.
+pub struct Image {
+    pub names: List[Str],
+    pub wide: Wide,
+    pub tall: Wide,
+    pub scale: Float,
+}
+
+pub enum Bit {
+    Run(Str, Face),
+    Maths(Str, Face),
+    Sight(Image),
+    // room that takes what the line has left
+    Fill,
+    // a line's end
+    End,
+}
+
+pub enum Side {
+    // even at both sides
+    Full,
+    Left,
+    Middle,
+    Right,
+}
+
+pub enum Label {
+    // a sign, by how deep the list is
+    Dot(Int),
+    Said(List[Bit]),
+    Bare,
+}
+
+pub struct Item {
+    pub label: Label,
+    pub blocks: List[Block],
+}
+
+pub struct Col {
+    pub side: Side,
+    pub wide: Wide,
+}
+
+pub struct Cell {
+    pub bits: List[Bit],
+    // how many columns it takes
+    pub span: Int,
+    pub side: Option[Side],
+    pub ground: Option[inks.Rgb],
+}
+
+pub struct Grid {
+    pub cols: List[Col],
+    // the columns that have a line before them; one past the last for the end
+    pub bars: List[Int],
+    pub rows: List[List[Cell]],
+    // over which row, from which column to before which, and how thick
+    pub rules: List[(Int, Int, Int, Float)],
+}
+
+pub struct Slide {
+    pub title: List[Bit],
+    pub subtitle: List[Bit],
+    pub blocks: List[Block],
+    // from the top, not in the middle
+    pub top: Bool,
+    pub plain: Bool,
+    // light on dark, with nothing around
+    pub loud: Bool,
+    pub number: Int,
+    // of all
+    pub of: Int,
+}
+
+pub enum Block {
+    Para(List[Bit], Side),
+    // how deep, from 0, a part, to 6
+    Head(Int, List[Bit]),
+    // LaTeX, and the numbers of its rows, or one for all of it
+    Display(Str, List[Str]),
+    Items(List[Item]),
+    // its language and its text
+    Code(Str, Str),
+    Table(Grid, Side),
+    Inset(List[Block]),
+    // a frame with a title, in this colour
+    Card(List[Bit], List[Block], Option[inks.Rgb]),
+    Columns(List[(Float, List[Block])]),
+    // a line so far in
+    Line(Int, List[Bit]),
+    Rule,
+    // some room, in the text's size
+    Room(Float),
+    // what stands for something that is not drawn
+    Chip(Str),
+    Frame(Slide),
+    // where a column and an item start, before they are put together
+    Cut(Float),
+    Mark(Label),
+}
+
+pub struct Chunk {
+    // its first line in the file, and the one after its last
+    pub line: Int,
+    pub end: Int,
+    pub block: Block,
+}
+
+// How slides look.
+pub struct Theme {
+    pub structure: inks.Rgb,
+    pub text: inks.Rgb,
+    pub ground: inks.Rgb,
+    pub alert: inks.Rgb,
+    pub title: inks.Rgb,
+    // behind the title of a slide
+    pub bar: Option[inks.Rgb],
+    // the line of names under it
+    pub foot: Bool,
+    // blocks have a ground
+    pub boxes: Bool,
+    pub bold: Bool,
+    // how wide it is to its height
+    pub ratio: Float,
+}
+
+pub struct Doc {
+    pub chunks: List[Chunk],
+    pub slides: Bool,
+    pub theme: Theme,
+    // who, what and when, for the foot of slides
+    pub foot: (Str, Str, Str),
+    // the lines of labels and headings, by "label" and "@3"
+    pub places: Map[Str, Int],
+    // pictures it has, by the names their files may have
+    pub wants: List[Str],
+    // files it takes text from that were not given
+    pub needs: List[Str],
+}
+
+pub fn plain() -> Face { Face { bold: false, italic: false, typed: false, caps: false, size: 1.0, ink: None, ground: None, under: false, struck: false, up: 0.0, to: "" } }
+
+struct Place {
+    // its number, what it is, its name, and its line
+    number: Str,
+    what: Str,
+    name: Str,
+    line: Int,
+}
+
+struct Heading {
+    level: Int,
+    number: Str,
+    title: Str,
+    key: Str,
+}
+
+// What is only known at the end of a document, and wanted before that.
+struct Known {
+    places: Map[Str, Place],
+    heads: List[Heading],
+    // what is cited, in order
+    cited: List[Str],
+    // how each is called, and by whom and when
+    refs: Map[Str, (Str, Str, Str)],
+    frames: Int,
+}
+
+struct Source {
+    s: Str,
+    b: Bytes,
+    i: Int,
+}
+
+struct Macro {
+    args: Int,
+    // what its first argument is when it is left out, if it can be
+    first: Option[Str],
+    body: Str,
+}
+
+struct Theorem {
+    title: Str,
+    // "" without a number
+    counter: Str,
+    upright: Bool,
+}
+
+struct Mood {
+    face: Face,
+    side: Side,
+}
+
+struct Listing {
+    kind: Str,
+    // how a number is written, as in "(\\alph*)"
+    form: Str,
+    n: Int,
+}
+
+enum Kind {
+    Article,
+    Book,
+    Slides,
+}
+
+// What is read but not put in a block yet.
+struct Pile {
+    out: List[Chunk],
+    bits: List[Bit],
+    from: Int,
+}
+
+struct Reader {
+    // the file, and over it what commands stand for; the last is read first
+    sources: List[Source],
+    // where the file's lines start
+    starts: List[Int],
+    // whether the first source is the file, and the last line there if not
+    main: Bool,
+    line: Int,
+    files: Map[Str, Str],
+    known: Known,
+    found: Known,
+    macros: Map[Str, Macro],
+    envs: Map[Str, (Macro, Str)],
+    theorems: Map[Str, Theorem],
+    upright: Bool,
+    inks: Map[Str, inks.Rgb],
+    counts: Map[Str, Int],
+    // counters that start again with another: the one, the other
+    within: List[(Str, Str)],
+    // what a label names here, and what that is
+    now: (Str, Str, Str),
+    mood: Mood,
+    moods: List[Mood],
+    kind: Kind,
+    open: List[Str],
+    lists: List[Listing],
+    notes: List[(Int, List[Bit])],
+    meta: Map[Str, Str],
+    theme: Theme,
+    metropolis: Bool,
+    // the step of a slide that is shown: its last
+    last: Int,
+    title: List[Bit],
+    subtitle: List[Bit],
+    dirs: List[Str],
+    wants: List[Str],
+    needs: List[Str],
+    // the document has begun; it had a class; `@` is a letter
+    begun: Bool,
+    classed: Bool,
+    at_letter: Bool,
+    appendix: Bool,
+    // cited by names and years
+    by_name: Bool,
+    unsorted: Bool,
+    // how many commands of the document's own may still be put in
+    fuel: Int,
+    deep: Int,
+}
+
+fn no_known() -> Known { Known { places: map(), heads: [], cited: [], refs: map(), frames: 0 } }
+
+fn source(s: Str) -> Source { Source { s, b: s.to_bytes(), i: 0 } }
+
+pub fn is_tex(path: Str) -> Bool {
+    let low = path.to_lower()
+    [".tex", ".ltx", ".latex"].any(|e| low.ends_with(e))
+}
+
+pub fn first_theme() -> Theme {
+    Theme { structure: (51, 51, 179), text: (0, 0, 0), ground: (255, 255, 255), alert: (230, 0, 0), title: (51, 51, 179), bar: None, foot: false, boxes: false, bold: false, ratio: 4.0 / 3.0 }
+}
+
+// Reads a document. `files` has the others it takes text from, by the names it
+// calls them.
+pub fn read(s: Str, files: Map[Str, Str]) -> Doc {
+    let s = s.replace("\r\n", "\n")
+    let first = pass(s, files, no_known())
+    // what is said of later parts takes a second reading
+    let r = if first.1.found.asks() { pass(s, files, first.1.found) } else { first }
+    let (chunks, r) = r
+    let short = |name: Str| r.meta.get("short " + name) ?? (r.meta.get(name) ?? "")
+    let mut r = r
+    let foot = (r.words(short("author")), r.words(short("title")), r.words(short("date")))
+    let mut places: Map[Str, Int] = map()
+    for (k, p) in r.found.places.entries() { places[k] = p.line }
+    Doc { chunks, slides: r.kind == Slides, theme: r.theme, foot, places, wants: r.wants.distinct(), needs: r.needs.distinct() }
+}
+
+fn asks(self: Known) -> Bool { self.places.len() > 0 || self.cited.len() > 0 || self.frames > 0 }
+
+fn pass(s: Str, files: Map[Str, Str], known: Known) -> (List[Chunk], Reader) {
+    let mut starts = [0]
+    for (i, c) in s.bytes().with_index() {
+        if c == 10 { starts.push(i + 1) }
+    }
+    let mut r = Reader {
+        sources: [source(s)],
+        starts,
+        main: true,
+        line: 0,
+        files,
+        known,
+        found: no_known(),
+        macros: map(),
+        envs: map(),
+        theorems: map(),
+        upright: false,
+        inks: map(),
+        counts: map(),
+        within: [],
+        now: ("", "", ""),
+        mood: Mood { face: plain(), side: Full },
+        moods: [],
+        kind: Article,
+        open: [],
+        lists: [],
+        notes: [],
+        meta: map(),
+        theme: first_theme(),
+        metropolis: false,
+        last: 1,
+        title: [],
+        subtitle: [],
+        dirs: [],
+        wants: [],
+        needs: [],
+        begun: false,
+        classed: false,
+        at_letter: false,
+        appendix: false,
+        by_name: false,
+        unsorted: false,
+        fuel: 20000,
+        deep: 0,
+    }
+    let mut out = r.fill("", [])
+    if !r.notes.is_empty() { out.push(Chunk { line: r.line, end: r.line + 1, block: r.noted() }) }
+    (out, r)
+}
+
+// ---------- the signs ----------
+
+// Whether there is more to read. What a command stood for is left at its end.
+fn more(mut self: Reader) -> Bool {
+    while true {
+        let n = self.sources.len() - 1
+        if self.sources[n].i < self.sources[n].b.len() { return true }
+        if n == 0 { return false }
+        self.sources.pop()
+    }
+    false
+}
+
+fn peek(self: Reader, by: Int = 0) -> Int {
+    let s = self.sources[self.sources.len() - 1]
+    s.b.get(s.i + by) ?? 0
+}
+
+fn take(mut self: Reader, n: Int) { self.sources[self.sources.len() - 1].i = self.sources[self.sources.len() - 1].i + n }
+
+fn sees(self: Reader, what: Str) -> Bool {
+    let s = self.sources[self.sources.len() - 1]
+    s.s.slice(s.i, s.i + what.len()) == what
+}
+
+fn eat(mut self: Reader, what: Str) -> Bool {
+    if !self.sees(what) { return false }
+    self.take(what.len())
+    true
+}
+
+fn over(mut self: Reader, s: Str) { self.sources.push(source(s)) }
+
+// The line of the file that is read, also while a command stands for something.
+fn where(mut self: Reader) -> Int {
+    if self.main { self.line = self.starts.partition_point(|n| n <= self.sources[0].i) - 1 }
+    self.line
+}
+
+// Past spaces and comments, but not past an empty line.
+fn space(mut self: Source) {
+    while self.i < self.b.len() {
+        let c = self.b[self.i]
+        if c == 37 {
+            while self.i < self.b.len() && self.b[self.i] != 10 { self.i = self.i + 1 }
+            self.i = self.i + 1
+        } else if c == 10 {
+            let mut e = self.i + 1
+            while e < self.b.len() && (self.b[e] == 32 || self.b[e] == 9) { e = e + 1 }
+            if e < self.b.len() && self.b[e] == 10 { return }
+            self.i = e
+        } else if c == 32 || c == 9 || c == 13 {
+            self.i = self.i + 1
+        } else {
+            return
+        }
+    }
+    self.i = self.b.len()
+}
+
+// The command at `i`, with its place after it; "" if there is none.
+fn command(self: Source, letters: Bool = false) -> Str {
+    if self.i >= self.b.len() || self.b[self.i] != 92 { return "" }
+    let mut e = self.i + 1
+    while e < self.b.len() && (text.is_alpha(self.b[e]) || letters && self.b[e] == 64) { e = e + 1 }
+    if e == self.i + 1 {
+        e = e + 1
+        while e < self.b.len() && self.b[e] >= 128 && self.b[e] < 192 { e = e + 1 }
+    }
+    self.s.slice(self.i + 1, e)
+}
+
+// The place after the brace that closes the one at `at`.
+fn closed(b: Bytes, at: Int) -> Int {
+    let mut depth = 0
+    let mut i = at
+    while i < b.len() {
+        match b[i] {
+            92 => { i = i + 1 },
+            37 => {
+                while i + 1 < b.len() && b[i + 1] != 10 { i = i + 1 }
+            },
+            123 => { depth = depth + 1 },
+            125 => {
+                depth = depth - 1
+                if depth == 0 { return i + 1 }
+            },
+            _ => {},
+        }
+        i = i + 1
+    }
+    b.len() + 1
+}
+
+// What a command is given: in braces, a command, or one sign.
+fn arg(mut self: Source) -> Str {
+    self.space()
+    if self.i >= self.b.len() { return "" }
+    if self.b[self.i] == 10 { return "" }
+    let from = self.i
+    if self.b[from] == 123 {
+        let e = closed(self.b, from)
+        self.i = e.min(self.b.len())
+        return self.s.slice(from + 1, e - 1)
+    }
+    if self.b[from] == 125 { return "" }
+    let name = self.command()
+    if name != "" {
+        self.i = from + 1 + name.len()
+        return "\\" + name
+    }
+    let mut e = from + 1
+    while e < self.b.len() && self.b[e] >= 128 && self.b[e] < 192 { e = e + 1 }
+    self.i = e
+    self.s.slice(from, e)
+}
+
+// What is in square brackets, if they are next.
+fn option(mut self: Source) -> Option[Str] {
+    let was = self.i
+    self.space()
+    if self.i >= self.b.len() || self.b[self.i] != 91 {
+        self.i = was
+        return None
+    }
+    let from = self.i + 1
+    let mut i = from
+    while i < self.b.len() && self.b[i] != 93 {
+        if self.b[i] == 92 { i = i + 1 }
+        i = if i < self.b.len() && self.b[i] == 123 { closed(self.b, i) } else { i + 1 }
+    }
+    if i >= self.b.len() {
+        self.i = was
+        return None
+    }
+    self.i = i + 1
+    Some(self.s.slice(from, i))
+}
+
+fn arg(mut self: Reader) -> Str {
+    let _ = self.more()
+    self.sources[self.sources.len() - 1].arg()
+}
+
+fn option(mut self: Reader) -> Option[Str] {
+    let _ = self.more()
+    self.sources[self.sources.len() - 1].option()
+}
+
+fn space(mut self: Reader) { self.sources[self.sources.len() - 1].space() }
+
+fn star(mut self: Reader) -> Bool { self.eat("*") }
+
+// Beamer's `<2->`, with its signs.
+fn spec(mut self: Reader) -> Option[Str] {
+    if self.kind != Slides || self.peek() != 60 { return None }
+    let s = self.sources[self.sources.len() - 1]
+    let mut e = s.i + 1
+    while e < s.b.len() && s.b[e] != 62 && s.b[e] != 10 && e < s.i + 60 { e = e + 1 }
+    if e >= s.b.len() || s.b[e] != 62 { return None }
+    self.take(e + 1 - s.i)
+    Some(s.s.slice(s.i + 1, e))
+}
+
+// Whether what is only on some steps of a slide is on the one that is shown.
+fn on(self: Reader, spec: Option[Str]) -> Bool {
+    let Some(s) = spec else { return true }
+    let s = s.split("|")[0]
+    if s.trim() == "" || s.contains("+") || s.contains("@") || s.contains(":") || s.contains(".") { return true }
+    s.split(",").any(|p| match p.trim().split("-") {
+        [n] => n.parse_int() == Some(self.last),
+        [from, to] => (from.parse_int() ?? 1) <= self.last && self.last <= to.parse_int() ?? 1000000,
+        _ => true,
+    })
+}
+
+// How many steps a slide has.
+fn steps(s: Str) -> Int {
+    let b = s.to_bytes()
+    let mut most = 1
+    let mut turns = 0
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 60 && i > 0 && (text.is_alpha(b[i - 1]) || b[i - 1] == 125 || b[i - 1] == 93) {
+            let mut n = 0
+            let mut top = 0
+            let mut e = i + 1
+            while e < b.len() && (text.is_digit(b[e]) || b[e] == 45 || b[e] == 44 || b[e] == 43 || b[e] == 32) {
+                if b[e] == 43 { turns = turns + 1 }
+                n = if text.is_digit(b[e]) && n < 1000 { n * 10 + b[e] - 48 } else { 0 }
+                top = top.max(n)
+                e = e + 1
+            }
+            if e < b.len() && (b[e] == 62 || b[e] == 124) { most = most.max(top) }
+        }
+        i = i + 1
+    }
+    most.max(1 + turns.max(0)).max(1 + text.count(s, "\\pause"))
+}
+
+// What is up to the end of the environment that has begun, with those of the
+// same name in it.
+fn body(mut self: Reader, name: Str, nested: Bool = true) -> Str {
+    let n = self.sources.len() - 1
+    let s = self.sources[n].s
+    let from = self.sources[n].i
+    let (begin, end) = ("\\begin\{{name}}", "\\end\{{name}}")
+    let mut at = from
+    let mut depth = 1
+    while true {
+        let rest = s.slice(at, s.len())
+        let Some(e) = rest.index_of(end) else {
+            self.sources[n].i = s.len()
+            return s.slice(from, s.len())
+        }
+        if nested {
+            depth = depth + text.count(rest.slice(0, e), begin)
+        }
+        depth = depth - 1
+        at = at + e + end.len()
+        if depth <= 0 { break }
+    }
+    self.sources[n].i = at
+    s.slice(from, at - end.len())
+}
+
+// ---------- blocks ----------
+
+// Everything up to the end of the environment `until`, or of what is read.
+fn fill(mut self: Reader, until: Str, seed: List[Bit]) -> List[Chunk] {
+    let mut p = Pile { out: [], bits: seed, from: self.where() }
+    let depth = self.moods.len()
+    let was = self.mood
+    self.open.push(until)
+    while self.more() {
+        let c = self.peek()
+        match c {
+            37 => {
+                while self.peek() != 10 && self.peek() != 0 { self.take(1) }
+                self.take(1)
+                while self.peek() == 32 || self.peek() == 9 { self.take(1) }
+                if self.peek() == 10 { self.flush(mut p) }
+            },
+            123 => {
+                self.take(1)
+                self.moods.push(self.mood)
+            },
+            125 => {
+                self.take(1)
+                if self.moods.len() > depth && let Some(m) = self.moods.pop() { self.mood = m }
+            },
+            92 => if self.order(mut p, until) { break },
+            36 => self.dollar(mut p),
+            10 | 32 | 9 | 13 => {
+                let mut ends = 0
+                while [10, 32, 9, 13].contains(self.peek()) {
+                    if self.peek() == 10 { ends = ends + 1 }
+                    self.take(1)
+                }
+                if ends > 1 { self.flush(mut p) } else { self.gap(mut p) }
+            },
+            _ => self.letters(mut p),
+        }
+    }
+    self.flush(mut p)
+    self.moods.truncate(depth.min(self.moods.len()))
+    self.mood = was
+    self.open.pop()
+    p.out
+}
+
+// Plain text up to the next sign that means something.
+fn letters(mut self: Reader, mut p: Pile) {
+    let typed = self.mood.face.typed
+    let c = self.peek()
+    let taken = match c {
+        126 => ("\u{a0}", 1),
+        38 | 35 | 94 | 95 => (if self.begun || !self.classed { self.sources[self.sources.len() - 1].s.slice(self.sources[self.sources.len() - 1].i, self.sources[self.sources.len() - 1].i + 1) } else { "" }, 1),
+        45 if !typed => if self.sees("---") { ("—", 3) } else if self.sees("--") { ("–", 2) } else { ("-", 1) },
+        96 if !typed => if self.sees("``") { ("“", 2) } else { ("‘", 1) },
+        39 if !typed => if self.sees("''") { ("”", 2) } else { ("’", 1) },
+        63 if self.sees("?`") => ("¿", 2),
+        33 if self.sees("!`") => ("¡", 2),
+        _ => {
+            let s = self.sources[self.sources.len() - 1]
+            let mut e = s.i + 1
+            while e < s.b.len() && ![92, 123, 125, 36, 37, 38, 35, 94, 95, 126, 45, 96, 39, 10, 32, 9, 13, 63, 33].contains(s.b[e]) { e = e + 1 }
+            (s.s.slice(s.i, e), e - s.i)
+        },
+    }
+    self.take(taken.1)
+    self.say(mut p, taken.0)
+}
+
+fn say(mut self: Reader, mut p: Pile, s: Str) {
+    if s == "" { return }
+    if p.bits.is_empty() { p.from = self.where() }
+    let f = self.mood.face
+    if f.caps && s.to_upper() != s {
+        for part in s.chars().chunk_by(|c| c >= "a" && c <= "z") {
+            let t = part.join("")
+            run(mut p.bits, t.to_upper(), if t.to_upper() == t { f } else { { f with size: f.size * 0.8 } })
+        }
+        return
+    }
+    run(mut p.bits, s, f)
+}
+
+fn run(mut bits: List[Bit], s: Str, f: Face) {
+    if let Some(Run(t, g)) = bits.last() && g == f { bits[bits.len() - 1] = Run(t + s, f) } else { bits.push(Run(s, f)) }
+}
+
+fn gap(mut self: Reader, mut p: Pile) {
+    match p.bits.last() {
+        None | Some(End) => {},
+        Some(Run(t, _)) if t.ends_with(" ") => {},
+        _ => run(mut p.bits, " ", self.mood.face),
+    }
+}
+
+fn put_bit(mut self: Reader, mut p: Pile, b: Bit) {
+    if p.bits.is_empty() { p.from = self.where() }
+    p.bits.push(b)
+}
+
+// Ends the paragraph.
+fn flush(mut self: Reader, mut p: Pile) {
+    let bits = trimmed(p.bits)
+    p.bits = []
+    if bits.is_empty() || bits.all(|b| b == Fill) { return }
+    p.out.push(Chunk { line: p.from, end: self.where() + 1, block: Para(bits, self.mood.side) })
+}
+
+fn trimmed(bits: List[Bit]) -> List[Bit] {
+    let mut out = bits
+    while true {
+        match out.last() {
+            Some(Run(t, f)) => {
+                if t.trim() == "" && !t.contains("\u{a0}") && f.ground.is_none() {
+                    out.pop()
+                    continue
+                }
+                if t.ends_with(" ") { out[out.len() - 1] = Run(t.slice(0, t.len() - 1), f) }
+                return out
+            },
+            Some(End) => { out.pop() },
+            _ => { return out },
+        }
+    }
+    out
+}
+
+fn put(mut self: Reader, mut p: Pile, b: Block, from: Int) {
+    self.flush(mut p)
+    p.out.push(Chunk { line: from, end: self.where().max(from) + 1, block: b })
+}
+
+// A part of the text by itself, as blocks and as the text of a line.
+fn sub(mut self: Reader, s: Str, seed: List[Bit] = []) -> List[Block] {
+    let line = self.where()
+    let (sources, main) = (self.sources, self.main)
+    self.sources = [source(s)]
+    self.main = false
+    self.line = line
+    // parts in parts in parts come to an end, whatever was written
+    self.deep = self.deep + 1
+    let out = if self.deep > 60 { [] } else { self.fill("", seed) }
+    self.deep = self.deep - 1
+    self.sources = sources
+    self.main = main
+    out.map(|c| c.block)
+}
+
+fn inline(mut self: Reader, s: Str) -> List[Bit] { flat(self.sub(s)) }
+
+// The same in letters that have nothing of those around.
+fn fresh(mut self: Reader, s: Str) -> List[Bit] { self.styled(s, plain()) }
+
+fn styled(mut self: Reader, s: Str, f: Face) -> List[Bit] {
+    let was = self.mood
+    self.mood = Mood { face: f, side: Full }
+    let out = self.inline(s)
+    self.mood = was
+    out
+}
+
+fn flat(bs: List[Block]) -> List[Bit] {
+    let mut out: List[Bit] = []
+    for b in bs {
+        let one = match b {
+            Para(x, _) | Head(_, x) | Line(_, x) => x,
+            Display(s, _) => [Maths(s, plain())],
+            Items(items) => {
+                let mut all: List[Bit] = []
+                for i in items {
+                    if !all.is_empty() { all.push(End) }
+                    match i.label {
+                        Dot(_) => all.push(Run("• ", plain())),
+                        Said(x) => { all = all + x + [Run(" ", plain())] },
+                        Bare => {},
+                    }
+                    all = all + flat(i.blocks)
+                }
+                all
+            },
+            Inset(x) | Card(_, x, _) => flat(x),
+            Columns(x) => x.flat_map(|c| flat(c.1)),
+            Table(g, _) => {
+                let mut all: List[Bit] = []
+                for r in g.rows {
+                    if !all.is_empty() { all.push(End) }
+                    for (i, c) in r.with_index() {
+                        if i > 0 { all.push(Run(" ", plain())) }
+                        all = all + c.bits
+                    }
+                }
+                all
+            },
+            _ => [],
+        }
+        if one.is_empty() { continue }
+        if !out.is_empty() { out.push(End) }
+        out = out + one
+    }
+    out
+}
+
+// A text's words, for where there are only those.
+fn words(mut self: Reader, s: Str) -> Str { said(self.fresh(s)) }
+
+pub fn said(bits: List[Bit]) -> Str {
+    bits.map(|b| match b {
+        Run(t, f) => if f.up > 0.0 { "" } else { t },
+        Maths(t, _) => t,
+        End => " ",
+        _ => "",
+    }).join("").trim()
+}
+
+// ---------- formulas ----------
+
+fn dollar(mut self: Reader, mut p: Pile) {
+    let start = self.where()
+    let s = self.sources[self.sources.len() - 1]
+    let two = self.sees("$$")
+    let from = s.i + (if two { 2 } else { 1 })
+    let mut e = from
+    while e < s.b.len() && s.b[e] != 36 {
+        e = e + (if s.b[e] == 92 { 2 } else { 1 })
+    }
+    let e = e.min(s.b.len())
+    self.take(e - s.i + (if two { 2 } else { 1 }))
+    let said = self.expand(s.s.slice(from, e))
+    if two { self.put(mut p, Display(said, []), start) } else if said.trim() != "" { self.put_bit(mut p, Maths(said, self.mood.face)) }
+}
+
+fn formula(mut self: Reader, mut p: Pile, end: Str, start: Int, display: Bool) {
+    let s = self.sources[self.sources.len() - 1]
+    let n = s.s.slice(s.i, s.s.len()).index_of(end) ?? (s.s.len() - s.i)
+    self.take(n + end.len())
+    let said = self.expand(s.s.slice(s.i, s.i + n))
+    if display { self.put(mut p, Display(said, []), start) } else { self.put_bit(mut p, Maths(said, self.mood.face)) }
+}
+
+// A formula with the document's own commands, and what it refers to, put in.
+fn expand(mut self: Reader, s: Str, depth: Int = 0) -> Str {
+    let mut from = source(s)
+    let mut out = ""
+    let mut done = 0
+    while from.i < from.b.len() {
+        if from.b[from.i] == 37 {
+            out = out + s.slice(done, from.i)
+            while from.i < from.b.len() && from.b[from.i] != 10 { from.i = from.i + 1 }
+            done = from.i
+            continue
+        }
+        let name = from.command(self.at_letter)
+        if name == "" {
+            from.i = from.i + 1
+            continue
+        }
+        let at = from.i
+        from.i = at + 1 + name.len()
+        let put = match name {
+            "label" => {
+                self.label(from.arg())
+                Some("")
+            },
+            "ref" | "cref" | "autoref" => Some(self.number(from.arg())),
+            "eqref" => Some("({self.number(from.arg())})"),
+            _ => match self.macros.get(name) {
+                Some(m) if depth < 30 && self.fuel > 0 => {
+                    self.fuel = self.fuel - 1
+                    let put = with_args(m, mut from)
+                    // a command's end is no letter's start
+                    Some(self.expand(put, depth + 1) + (if m.args == 0 && text.is_alpha(from.b.get(from.i) ?? 0) { " " } else { "" }))
+                },
+                _ => None,
+            },
+        }
+        if let Some(x) = put {
+            out = out + s.slice(done, at) + x
+            done = from.i
+        }
+    }
+    out + s.slice(done, s.len())
+}
+
+// What a command stands for, with what it is given.
+fn with_args(m: Macro, mut from: Source) -> Str {
+    let mut args: List[Str] = []
+    if let Some(d) = m.first { args.push(from.option() ?? d) }
+    while args.len() < m.args { args.push(from.arg()) }
+    if m.args == 0 { return m.body }
+    let b = m.body.to_bytes()
+    let mut out = ""
+    let mut done = 0
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 35 && i + 1 < b.len() {
+            let n = b[i + 1] - 49
+            if n >= 0 && n < 9 {
+                out = out + m.body.slice(done, i) + (args.get(n) ?? "")
+                done = i + 2
+            } else if b[i + 1] == 35 {
+                out = out + m.body.slice(done, i + 1)
+                done = i + 2
+            }
+            i = i + 1
+        }
+        i = i + 1
+    }
+    out + m.body.slice(done, b.len())
+}
+
+// A text cut at `\\`, or at `&`, but not within braces and environments.
+fn cut(s: Str, rows: Bool) -> List[Str] {
+    let b = s.to_bytes()
+    let mut out: List[Str] = []
+    let mut from = 0
+    let mut depth = 0
+    let mut i = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 37 {
+            while i < b.len() && b[i] != 10 { i = i + 1 }
+            continue
+        }
+        if c == 123 { depth = depth + 1 }
+        if c == 125 { depth = depth - 1 }
+        if c == 92 {
+            let name = Source { s, b, i }.command()
+            if name == "begin" { depth = depth + 1 }
+            if name == "end" { depth = depth - 1 }
+            if rows && depth == 0 && (name == "\\" || name == "tabularnewline" || name == "cr") {
+                out.push(s.slice(from, i))
+                let mut rest = Source { s, b, i: i + 1 + name.len() }
+                if rest.i < b.len() && b[rest.i] == 42 { rest.i = rest.i + 1 }
+                // a row can start with a bracket of its own on the next line
+                if b.get(rest.i) == Some(91) {
+                    let _ = rest.option()
+                }
+                i = rest.i
+                from = i
+                continue
+            }
+            i = i + 1 + name.len().max(1)
+            continue
+        }
+        if !rows && c == 38 && depth == 0 {
+            out.push(s.slice(from, i))
+            from = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(from.min(s.len()), s.len()))
+    out
+}
+
+fn maths(mut self: Reader, mut p: Pile, env: Str, start: Int) {
+    let bare = env.replace("*", "")
+    if bare == "alignat" {
+        let _ = self.arg()
+    }
+    let raw = self.body(env)
+    let numbered = !env.ends_with("*") && bare != "displaymath" && bare != "math"
+    let each = ["align", "alignat", "flalign", "gather", "eqnarray"].contains(bare)
+    let mut rows = if each { cut(raw, true) } else { [raw] }
+    if rows.len() > 1 && rows[rows.len() - 1].trim() == "" { rows.truncate(rows.len() - 1) }
+    let mut numbers: List[Str] = []
+    let mut out: List[Str] = []
+    for r in rows {
+        let mut r = r
+        let mut number = ""
+        if let Some(i) = r.index_of("\\tag") {
+            let mut from = source(r)
+            from.i = i + 4
+            let free = from.i < from.b.len() && from.b[from.i] == 42
+            if free { from.i = from.i + 1 }
+            let own = from.arg()
+            r = r.slice(0, i) + r.slice(from.i, r.len())
+            number = if free { own } else { "({own})" }
+            self.now = (own, "equation", "")
+        } else if numbered && !r.contains("\\nonumber") && !r.contains("\\notag") {
+            number = "({self.step("equation")})"
+        }
+        numbers.push(number)
+        out.push(self.expand(r).trim())
+    }
+    let all = out.join(" \\\\\n")
+    let whole = match bare {
+        "equation" | "displaymath" | "math" | "dmath" => all,
+        "flalign" => "\\begin\{align}{all}\\end\{align}",
+        // its middle column is a sign between two others
+        "eqnarray" => "\\begin\{array}\{rcl}{all}\\end\{array}",
+        "alignat" => "\\begin\{align}{all}\\end\{align}",
+        _ => "\\begin\{{bare}}{all}\\end\{{bare}}",
+    }
+    self.put(mut p, Display(whole, if numbers.all(|n| n == "") { [] } else { numbers }), start)
+}
+
+// ---------- numbers ----------
+
+fn count(self: Reader, name: Str) -> Int { self.counts.get(name) ?? 0 }
+
+fn step(mut self: Reader, name: Str) -> Str {
+    self.counts[name] = self.count(name) + 1
+    self.clear_under(name, 0)
+    let n = self.numbered(name)
+    self.now = (n, name, "")
+    n
+}
+
+fn clear_under(mut self: Reader, name: Str, depth: Int) {
+    if depth > 8 { return }
+    let own = match name {
+        "chapter" => ["section", "figure", "table", "equation", "footnote"],
+        "section" => ["subsection"],
+        "subsection" => ["subsubsection"],
+        _ => [],
+    }
+    for n in own + self.within.filter(|w| w.1 == name).map(|w| w.0) {
+        if n == name { continue }
+        self.counts[n] = 0
+        self.clear_under(n, depth + 1)
+    }
+}
+
+fn numbered(self: Reader, name: Str, depth: Int = 0) -> Str {
+    let n = self.count(name)
+    if depth > 8 { return "{n}" }
+    if let Some((_, up)) = self.within.find(|w| w.0 == name) { return "{self.numbered(up, depth + 1)}.{n}" }
+    let top = if self.kind == Book { "chapter" } else { "section" }
+    match name {
+        "part" => roman(n).to_upper(),
+        _ if name == top && self.appendix => alphabet(n).to_upper(),
+        "section" => if self.kind == Book { "{self.numbered("chapter", depth + 1)}.{n}" } else { "{n}" },
+        "subsection" => "{self.numbered("section", depth + 1)}.{n}",
+        "subsubsection" => "{self.numbered("subsection", depth + 1)}.{n}",
+        "figure" | "table" | "equation" => if self.kind == Book && self.count("chapter") > 0 { "{self.numbered("chapter", depth + 1)}.{n}" } else { "{n}" },
+        _ => "{n}",
+    }
+}
+
+fn alphabet(n: Int) -> Str {
+    if n > 0 && n < 27 { (96 + n).to_char() } else { "{n}" }
+}
+
+fn roman(n: Int) -> Str {
+    if n < 1 || n > 4000 { return "{n}" }
+    let mut n = n
+    let mut out = ""
+    for (v, s) in [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")] {
+        while n >= v {
+            out = out + s
+            n = n - v
+        }
+    }
+    out
+}
+
+fn label(mut self: Reader, key: Str) {
+    let line = self.where()
+    self.found.places[key.trim()] = Place { number: self.now.0, what: self.now.1, name: self.now.2, line }
+}
+
+fn number(self: Reader, key: Str) -> Str { self.known.places.get(key.trim()).map(|p| p.number) ?? "??" }
+
+// What `\cref` and the like call a thing.
+fn called(self: Reader, what: Str) -> Str {
+    match what {
+        "subsection" | "subsubsection" => "section",
+        "" => "",
+        _ => self.theorems.get(what).map(|t| t.title.to_lower()) ?? what,
+    }
+}
+
+fn refers(mut self: Reader, mut p: Pile, keys: Str, how: Str) {
+    let was = self.mood.face
+    for (i, k) in keys.split(",").with_index() {
+        let k = k.trim()
+        if i > 0 { self.say(mut p, ", ") }
+        self.mood.face.to = "#{k}"
+        let n = self.number(k)
+        let place = self.known.places.get(k)
+        let what = self.called(place.map(|x| x.what) ?? "")
+        let large = what.slice(0, 1).to_upper() + what.slice(1, what.len())
+        let shown = if what == "equation" { "({n})" } else { n }
+        self.say(mut p, match how {
+            "eqref" => "({n})",
+            "autoref" | "Cref" => if what == "" { shown } else { "{large}\u{a0}{shown}" },
+            "cref" => if what == "" { shown } else { "{what}\u{a0}{shown}" },
+            "nameref" => place.map(|x| x.name) ?? "??",
+            _ => n,
+        })
+        self.mood.face = was
+    }
+}
+
+fn cites(mut self: Reader, mut p: Pile, how: Str) {
+    let _ = self.star()
+    let one = self.option()
+    let two = self.option()
+    let (before, after) = if two.is_some() { (one ?? "", two ?? "") } else { ("", one ?? "") }
+    let keys = self.arg().split(",").map(|k| k.trim()).filter(|k| k != "")
+    for k in keys {
+        if !self.found.cited.contains(k) { self.found.cited.push(k) }
+    }
+    if how == "nocite" { return }
+    let was = self.mood.face
+    let within = how == "citet" || how == "textcite" || how == "Citet"
+    let round = self.by_name
+    let (open, close) = if how == "citeauthor" || how == "citeyear" || within { ("", "") } else if round { ("(", ")") } else { ("[", "]") }
+    self.say(mut p, open)
+    if before != "" {
+        let got = self.words(before)
+        self.say(mut p, got + " ")
+    }
+    for (i, k) in keys.with_index() {
+        if i > 0 {
+            self.say(mut p, if round { "; " } else { ", " })
+        }
+        self.mood.face.to = "#@cite {k}"
+        let (n, who, year) = self.known.refs.get(k) ?? ("?", "?", "?")
+        self.say(mut p, match how {
+            "citeauthor" => who,
+            "citeyear" => year,
+            _ => if within {
+                if round { "{who} ({year})" } else { "{who} [{n}]" }
+            } else if round { "{who}, {year}" } else { n },
+        })
+        self.mood.face = was
+    }
+    if after != "" {
+        let got = self.words(after)
+        self.say(mut p, ", " + got)
+    }
+    self.say(mut p, close)
+}
+
+// ---------- the bibliography ----------
+
+fn bibliography(mut self: Reader, mut p: Pile, names: List[Str], start: Int) {
+    let mut all: List[bib.Entry] = []
+    let mut missing = false
+    for n in names {
+        let name = if n.ends_with(".bib") { n } else { "{n}.bib" }
+        match self.files.get(name) {
+            Some(s) => { all = all + bib.read(s) },
+            None => {
+                self.needs.push(name)
+                missing = true
+            },
+        }
+    }
+    let cited = self.known.cited + self.found.cited.filter(|c| !self.known.cited.contains(c))
+    let every = cited.contains("*")
+    let mut some = cited.flat_map(|c| all.filter(|e| e.key == c).take(1)) + (if every { all.filter(|e| !cited.contains(e.key)) } else { [] })
+    if !self.unsorted { some = some.sort_by(|e| e.order()) }
+    if some.is_empty() {
+        if missing { self.put(mut p, Chip(names.join(", ")), start) }
+        return
+    }
+    self.references(mut p, start)
+    let mut items: List[Item] = []
+    for (i, e) in some.with_index() {
+        let label = if self.by_name { Bare } else { Said([Run("[{i + 1}]", plain())]) }
+        self.found.refs[e.key] = ("{i + 1}", self.words(e.who()), e.year())
+        self.found.places["@cite {e.key}"] = Place { number: "", what: "", name: "", line: start }
+        let line = self.fresh(e.line())
+        items.push(Item { label, blocks: [Para(line, Full)] })
+    }
+    self.put(mut p, Items(items), start)
+}
+
+fn references(mut self: Reader, mut p: Pile, start: Int) {
+    if self.kind == Slides { return }
+    let name = if self.kind == Book { "Bibliography" } else { "References" }
+    self.put(mut p, Head(if self.kind == Book { 1 } else { 2 }, [Run(name, plain())]), start)
+}
+
+fn by_hand(mut self: Reader, mut p: Pile, start: Int) {
+    let _ = self.arg()
+    self.references(mut p, start)
+    self.lists.push(Listing { kind: "bib", form: "", n: 0 })
+    let out = self.fill("thebibliography", [])
+    self.lists.pop()
+    self.put(mut p, Items(items(out.map(|c| c.block))), start)
+}
+
+fn items(bs: List[Block]) -> List[Item] {
+    let mut out: List[Item] = []
+    for b in bs {
+        if let Mark(l) = b {
+            out.push(Item { label: l, blocks: [] })
+        } else if out.is_empty() {
+            out.push(Item { label: Bare, blocks: [b] })
+        } else {
+            out[out.len() - 1].blocks.push(b)
+        }
+    }
+    out
+}
+
+// ---------- environments ----------
+
+fn enter(mut self: Reader, mut p: Pile, start: Int) {
+    let env = self.arg().trim()
+    let bare = env.replace("*", "")
+    if let Some((begin, end)) = self.envs.get(env) && self.fuel > 0 {
+        self.fuel = self.fuel - 1
+        let first = with_args(begin, mut self.sources[self.sources.len() - 1])
+        let inner = self.body(env)
+        self.over("\\begingroup " + first + inner + end + "\\endgroup ")
+        return
+    }
+    match bare {
+        "document" => {
+            // what stood before it is not of the text
+            p.out = []
+            p.bits = []
+            self.begun = true
+            self.mood = Mood { face: plain(), side: Full }
+        },
+        "equation" | "align" | "gather" | "multline" | "eqnarray" | "displaymath" | "math" | "alignat" | "flalign" | "dmath" => self.maths(mut p, env, start),
+        "verbatim" | "Verbatim" | "BVerbatim" | "alltt" | "lstlisting" | "minted" | "listing" if bare != "listing" => {
+            let o = self.option() ?? ""
+            let mut lang = keyed(o, "language")
+            if bare == "minted" { lang = self.arg() }
+            let raw = self.body(env, false)
+            // it starts on the line after
+            let raw = match raw.index_of("\n") {
+                Some(i) if raw.slice(0, i).trim() == "" => raw.slice(i + 1, raw.len()),
+                _ => raw,
+            }
+            let lines = raw.split("\n")
+            let keep = if lines.len() > 1 && lines[lines.len() - 1].trim() == "" { lines.take(lines.len() - 1) } else { lines }
+            self.put(mut p, Code(lang, keep.join("\n")), start)
+            if keyed(o, "caption") != "" { self.caption(mut p, "listing", keyed(o, "caption"), start) }
+            if keyed(o, "label") != "" { self.label(keyed(o, "label")) }
+        },
+        "comment" => {
+            let _ = self.body(env, false)
+        },
+        "filecontents" => {
+            let _ = self.option()
+            let name = self.arg()
+            let s = self.body(env, false)
+            self.files[name] = s
+        },
+        "tikzpicture" | "pgfpicture" | "tikzcd" | "circuitikz" | "forest" | "pspicture" | "picture" | "axis" => {
+            let _ = self.body(env)
+            self.put(mut p, Chip(if bare == "tikzcd" { "A diagram of TikZ" } else if bare.starts_with("ps") || bare == "picture" { "A drawing" } else { "A drawing of TikZ" }), start)
+        },
+        "tabular" | "tabularx" | "tabulary" | "longtable" | "array" | "supertabular" | "tblr" => self.table(mut p, env, start),
+        "itemize" | "enumerate" | "description" | "compactitem" | "compactenum" | "inparaenum" | "dinglist" => self.list(mut p, env, start),
+        "thebibliography" => self.by_hand(mut p, start),
+        "center" | "flushleft" | "flushright" | "centering" | "raggedright" => {
+            self.flush(mut p)
+            let was = self.mood
+            self.mood.side = match bare {
+                "center" | "centering" => Middle,
+                "flushright" => Right,
+                _ => Left,
+            }
+            self.through(mut p, env)
+            self.mood = was
+        },
+        "quote" | "quotation" | "verse" | "displayquote" => {
+            let inner = self.fill(env, [])
+            self.put(mut p, Inset(inner.map(|c| c.block)), start)
+        },
+        "abstract" => {
+            let was = self.mood
+            self.mood.face.size = 0.92
+            let inner = self.fill(env, [])
+            self.mood = was
+            self.put(mut p, Para([Run("Abstract", { plain() with bold: true, size: 0.92 })], Middle), start)
+            self.put(mut p, Inset(inner.map(|c| c.block)), start)
+        },
+        "figure" | "table" | "wrapfigure" | "wraptable" | "SCfigure" | "sidewaysfigure" | "sidewaystable" | "algorithm" | "listing" | "marginfigure" => {
+            let _ = self.spec()
+            let _ = self.option()
+            if bare.starts_with("wrap") {
+                let _ = self.arg()
+                let _ = self.arg()
+            }
+            self.flush(mut p)
+            self.counts["subfigure"] = 0
+            let was = self.mood
+            self.mood.side = Left
+            self.through(mut p, env)
+            self.mood = was
+        },
+        "minipage" | "subfigure" | "subtable" => {
+            while self.option().is_some() {}
+            let w = part(measure(self.arg()))
+            let inner = self.fill(env, []).map(|c| c.block)
+            self.beside(mut p, w, inner, start)
+        },
+        "columns" => {
+            let _ = self.spec()
+            let _ = self.option()
+            let inner = self.fill(env, []).map(|c| c.block)
+            let mut cols: List[(Float, List[Block])] = []
+            for b in inner {
+                if let Cut(w) = b {
+                    cols.push((w, []))
+                } else if !cols.is_empty() {
+                    cols[cols.len() - 1].1.push(b)
+                } else {
+                    cols.push((1.0, [b]))
+                }
+            }
+            self.put(mut p, Columns(cols), start)
+        },
+        "column" => {
+            let _ = self.spec()
+            let _ = self.option()
+            let w = part(measure(self.arg()))
+            self.put(mut p, Cut(w), start)
+            self.through(mut p, env)
+        },
+        "frame" => {
+            let s = self.body(env)
+            self.frame(mut p, s, start)
+        },
+        "block" | "alertblock" | "exampleblock" | "tcolorbox" | "mdframed" | "framed" | "shaded" | "beamercolorbox" | "leftbar" => {
+            let _ = self.spec()
+            let o = self.option() ?? ""
+            let title = if bare.ends_with("block") || bare == "beamercolorbox" { self.arg() } else { keyed(o, "title") }
+            let _ = self.spec()
+            let head = if bare == "beamercolorbox" { [] } else { self.fresh(title) }
+            let ink = match bare {
+                "alertblock" => Some(self.theme.alert),
+                "exampleblock" => Some((0, 128, 0)),
+                _ => inks.named(keyed(o, "colframe"), self.inks),
+            }
+            let inner = self.fill(env, [])
+            self.put(mut p, Card(head, inner.map(|c| c.block), ink), start)
+        },
+        "algorithmic" | "algorithmicx" => {
+            let _ = self.option()
+            let s = self.body(env)
+            self.steps_of(mut p, s, start)
+        },
+        "appendices" => {
+            self.appendix = true
+            self.counts["section"] = 0
+            self.through(mut p, env)
+        },
+        "proof" => {
+            let _ = self.spec()
+            let name = self.option() ?? "Proof"
+            if self.kind == Slides {
+                let inner = self.fill(env, []).map(|c| c.block)
+                let got = self.fresh(name)
+                self.put(mut p, Card(got, ended(inner), None), start)
+                return
+            }
+            self.flush(mut p)
+            let got = self.styled(name, { plain() with italic: true })
+            let inner = self.fill(env, got + [Run(". ", { plain() with italic: true })])
+            let blocks = ended(inner.map(|c| c.block))
+            for (i, b) in blocks.with_index() {
+                let c = inner.get(i)
+                p.out.push(Chunk { line: c.map(|x| x.line) ?? start, end: c.map(|x| x.end) ?? (start + 1), block: b })
+            }
+        },
+        _ => if let Some(t) = self.theorem_of(bare) { self.theorem(mut p, env, t, start) } else {
+            // it may say how it is to be, and what is in it is shown
+            let _ = self.spec()
+            let _ = self.option()
+            if bare != "titlepage" && self.peek() == 123 {
+                let _ = self.arg()
+            }
+            self.through(mut p, env)
+        },
+    }
+}
+
+// What is in an environment, as if it was not in one.
+fn through(mut self: Reader, mut p: Pile, env: Str) {
+    let bits = p.bits
+    p.bits = []
+    let first = p.from
+    let inner = self.fill(env, bits)
+    for (i, c) in inner.with_index() {
+        p.out.push(if i == 0 && !bits.is_empty() { { c with line: first } } else { c })
+    }
+}
+
+fn beside(mut self: Reader, mut p: Pile, w: Float, inner: List[Block], start: Int) {
+    let alone = trimmed(p.bits).all(|b| b == Fill)
+    if alone {
+        p.bits = []
+        if let Some(c) = p.out.last() && let Columns(cols) = c.block && cols.fold(w, |a, x| a + x.0) < 1.02 && c.end >= start {
+            p.out[p.out.len() - 1] = { c with block: Columns(cols + [(w, inner)]), end: self.where() + 1 }
+            return
+        }
+    }
+    self.put(mut p, Columns([(w, inner)]), start)
+}
+
+fn ended(bs: List[Block]) -> List[Block] {
+    let sign = [Fill, Run("□", plain())]
+    match bs {
+        [.., Para(bits, side)] => bs.take(bs.len() - 1) + [Para(bits + sign, side)],
+        _ => bs + [Para(sign, Right)],
+    }
+}
+
+fn theorem_of(self: Reader, name: Str) -> Option[Theorem] {
+    if let Some(t) = self.theorems.get(name) { return Some(t) }
+    if self.kind != Slides { return None }
+    let title = match name {
+        "theorem" => "Theorem",
+        "lemma" => "Lemma",
+        "corollary" => "Corollary",
+        "definition" => "Definition",
+        "definitions" => "Definitions",
+        "example" => "Example",
+        "examples" => "Examples",
+        "fact" => "Fact",
+        "problem" => "Problem",
+        "solution" => "Solution",
+        _ => { return None },
+    }
+    Some(Theorem { title, counter: "", upright: name != "theorem" && name != "lemma" && name != "corollary" })
+}
+
+fn theorem(mut self: Reader, mut p: Pile, env: Str, t: Theorem, start: Int) {
+    self.flush(mut p)
+    let _ = self.spec()
+    let note = self.option()
+    let _ = self.spec()
+    let mut head = t.title
+    if t.counter != "" {
+        head = "{head} {self.step(t.counter)}"
+        self.now.1 = env
+    }
+    let was = self.mood
+    if !t.upright { self.mood.face.italic = true }
+    if self.kind == Slides {
+        let title = [Run(head, plain())] + (match note {
+            Some(n) => [Run(" (", plain())] + self.fresh(n) + [Run(")", plain())],
+            None => [],
+        })
+        let inner = self.fill(env, []).map(|c| c.block)
+        self.mood = was
+        let ink = if env.starts_with("example") { Some((0, 128, 0)) } else { None }
+        self.put(mut p, Card(title, inner, ink), start)
+        return
+    }
+    let seed = [Run(head, { plain() with bold: true })] + (match note {
+        Some(n) => [Run(" (", plain())] + self.fresh(n) + [Run(")", plain())],
+        None => [],
+    }) + [Run(". ", { plain() with bold: true })]
+    let inner = self.fill(env, seed)
+    self.mood = was
+    for c in inner { p.out.push(c) }
+}
+
+// ---------- lists ----------
+
+fn list(mut self: Reader, mut p: Pile, env: Str, start: Int) {
+    let _ = self.spec()
+    let mut o = self.option() ?? ""
+    let _ = self.spec()
+    // `[<+->]` only says when they come
+    if o.starts_with("<") { o = self.option() ?? "" }
+    let kind = env.replace("*", "").replace("compact", "").replace("inpara", "").replace("enum", "enumerate").replace("enumerateerate", "enumerate").replace("item", "itemize").replace("itemizeize", "itemize")
+    let depth = self.lists.count(|l| l.kind == kind)
+    let form = if kind != "enumerate" { keyed(o, "label") } else if o.contains("label") {
+        keyed(o, "label")
+    } else if o != "" && !o.contains("=") && o != "noitemsep" && o != "resume" {
+        by_example(o)
+    } else {
+        match depth {
+            0 => "\\arabic*.",
+            1 => "(\\alph*)",
+            2 => "\\roman*.",
+            _ => "\\Alph*.",
+        }
+    }
+    let from = (keyed(o, "start").parse_int() ?? 1) - 1
+    let n = if o.contains("resume") { self.count("resume {depth}") } else { from }
+    self.lists.push(Listing { kind, form, n })
+    let was = self.mood
+    let inner = self.fill(env, [])
+    self.mood = was
+    if let Some(l) = self.lists.pop() { self.counts["resume {depth}"] = l.n }
+    self.put(mut p, Items(items(inner.map(|c| c.block))), start)
+}
+
+// `[(a)]` and `[1.]` say by an example how items are numbered.
+fn by_example(o: Str) -> Str {
+    for (i, c) in o.chars().with_index() {
+        let how = match c {
+            "1" => "\\arabic*",
+            "a" => "\\alph*",
+            "A" => "\\Alph*",
+            "i" => "\\roman*",
+            "I" => "\\Roman*",
+            _ => { continue },
+        }
+        return o.chars().take(i).join("") + how + o.chars().skip(i + 1).join("")
+    }
+    o
+}
+
+fn item(mut self: Reader, mut p: Pile, start: Int) {
+    let _ = self.spec()
+    let own = self.option()
+    let _ = self.spec()
+    let n = self.lists.len() - 1
+    if n < 0 { return self.flush(mut p) }
+    let l = self.lists[n]
+    let label = match own {
+        Some(s) => if l.kind == "description" { Bare } else { Said(self.fresh(s)) },
+        None => if l.kind == "enumerate" {
+            self.lists[n].n = l.n + 1
+            let i = l.n + 1
+            let form = l.form.replace("\\arabic*", "{i}").replace("\\alph*", alphabet(i)).replace("\\Alph*", alphabet(i).to_upper()).replace("\\roman*", roman(i)).replace("\\Roman*", roman(i).to_upper())
+            let bits = self.fresh(form)
+            self.now = (said(bits), "item", "")
+            Said(bits)
+        } else if l.kind == "itemize" && l.form != "" {
+            Said(self.fresh(l.form))
+        } else {
+            Dot(self.lists.count(|x| x.kind == "itemize") - 1)
+        },
+    }
+    self.put(mut p, Mark(label), start)
+    if l.kind == "description" && let Some(s) = own {
+        for b in self.styled(s, { plain() with bold: true }) { self.put_bit(mut p, b) }
+        self.say(mut p, " ")
+    }
+}
+
+// ---------- tables ----------
+
+// What an option says, as in `width=3cm, title={A, b}`.
+fn keyed(all: Str, name: Str) -> Str {
+    let mut s = source(all)
+    while s.i < s.b.len() {
+        while s.i < s.b.len() && (s.b[s.i] <= 32 || s.b[s.i] == 44) { s.i = s.i + 1 }
+        let from = s.i
+        while s.i < s.b.len() && s.b[s.i] != 61 && s.b[s.i] != 44 {
+            s.i = if s.b[s.i] == 123 { closed(s.b, s.i) } else { s.i + 1 }
+        }
+        let key = all.slice(from, s.i).trim()
+        if s.i >= s.b.len() || s.b[s.i] == 44 { continue }
+        s.i = s.i + 1
+        let at = s.i
+        while s.i < s.b.len() && s.b[s.i] != 44 {
+            s.i = if s.b[s.i] == 123 { closed(s.b, s.i) } else { s.i + 1 }
+        }
+        if key == name {
+            let v = all.slice(at, s.i).trim()
+            return if v.starts_with("\{") && closed(v.to_bytes(), 0) == v.len() { v.slice(1, v.len() - 1) } else { v }
+        }
+    }
+    ""
+}
+
+pub fn measure(s: Str) -> Wide {
+    let s = s.trim()
+    for unit in ["\\textwidth", "\\linewidth", "\\columnwidth", "\\paperwidth", "\\hsize", "\\textheight", "\\paperheight"] {
+        if let Some(i) = s.index_of(unit) {
+            return Part(if s.slice(0, i).trim() == "" { 1.0 } else { s.slice(0, i).parse_float() ?? 1.0 })
+        }
+    }
+    let mut n = 0
+    let b = s.bytes()
+    while n < b.len() && (text.is_digit(b[n]) || b[n] == 46 || b[n] == 45) { n = n + 1 }
+    let Some(v) = s.slice(0, n).parse_float() else { return Own }
+    Points(v * (match s.slice(n, s.len()).trim() {
+        "cm" => 28.45,
+        "mm" => 2.845,
+        "in" => 72.27,
+        "em" => 10.0,
+        "ex" => 4.3,
+        "px" => 0.75,
+        _ => 1.0,
+    }))
+}
+
+// As a part of the text's width, a page's being 345 points.
+fn part(w: Wide) -> Float {
+    match w {
+        Part(x) => if x < 0.02 { 0.02 } else if x > 1.0 { 1.0 } else { x },
+        Points(x) => if x < 7.0 { 0.02 } else if x > 345.0 { 1.0 } else { x / 345.0 },
+        Own => 1.0,
+    }
+}
+
+fn columns(spec: Str) -> (List[Col], List[Int]) {
+    let mut s = source(spec)
+    let mut cols: List[Col] = []
+    let mut bars: List[Int] = []
+    while s.i < s.b.len() {
+        let c = s.b[s.i]
+        s.i = s.i + 1
+        match c {
+            108 => cols.push(Col { side: Left, wide: Own }),
+            99 | 83 => cols.push(Col { side: Middle, wide: Own }),
+            114 => cols.push(Col { side: Right, wide: Own }),
+            88 | 76 | 74 => cols.push(Col { side: Left, wide: Part(0.0) }),
+            67 => cols.push(Col { side: Middle, wide: Part(0.0) }),
+            82 => cols.push(Col { side: Right, wide: Part(0.0) }),
+            112 | 109 | 98 => cols.push(Col { side: Left, wide: measure(s.arg()) }),
+            124 => if !bars.contains(cols.len()) { bars.push(cols.len()) },
+            64 | 33 | 62 | 60 => {
+                let how = s.arg()
+                if c == 62 && how.contains("\\centering") {
+                    // it is of the column that follows
+                    s.space()
+                    let n = cols.len()
+                    let (more, _) = columns(s.s.slice(s.i, s.s.len()))
+                    if let Some(one) = more.first() {
+                        let _ = n
+                        cols.push({ one with side: Middle })
+                        s.i = s.i + 1
+                        if one.wide != Own {
+                            let _ = s.arg()
+                        }
+                    }
+                }
+            },
+            42 => {
+                let n = s.arg().parse_int() ?? 1
+                let (more, lines) = columns(s.arg())
+                for _ in 0..<n.min(60) {
+                    for l in lines {
+                        if !bars.contains(cols.len() + l) { bars.push(cols.len() + l) }
+                    }
+                    cols = cols + more
+                }
+            },
+            _ => {},
+        }
+    }
+    (cols, bars)
+}
+
+fn table(mut self: Reader, mut p: Pile, env: Str, start: Int) {
+    if env.starts_with("tabularx") || env.starts_with("tabulary") || env == "tabular*" {
+        let _ = self.arg()
+    }
+    let _ = self.option()
+    let (cols, bars) = columns(self.arg())
+    let raw = self.body(env)
+    let mut rows: List[List[Cell]] = []
+    let mut rules: List[(Int, Int, Int, Float)] = []
+    let mut caption = ""
+    let all = cut(raw, true)
+    for (i, line) in all.with_index() {
+        let mut s = source(line)
+        let mut ground: Option[inks.Rgb] = None
+        let mut skip = false
+        // the lines over it
+        while true {
+            while s.i < s.b.len() && s.b[s.i] <= 32 { s.i = s.i + 1 }
+            s.space()
+            let name = s.command()
+            let was = s.i
+            s.i = s.i + 1 + name.len()
+            match name {
+                "hline" | "midrule" | "specialrule" | "hdashline" | "firsthline" | "lasthline" => {
+                    if name == "specialrule" {
+                        for _ in 0..<3 {
+                            let _ = s.arg()
+                        }
+                    }
+                    let _ = s.option()
+                    rules.push((rows.len(), 0, 1000, 1.0))
+                },
+                "toprule" | "bottomrule" | "Xhline" => {
+                    let _ = if name == "Xhline" { Some(s.arg()) } else { s.option() }
+                    rules.push((rows.len(), 0, 1000, 1.7))
+                },
+                "cline" | "cmidrule" => {
+                    let _ = s.option()
+                    if s.b.get(s.i) == Some(40) {
+                        while s.i < s.b.len() && s.b[s.i] != 41 { s.i = s.i + 1 }
+                        s.i = s.i + 1
+                    }
+                    if let [a, b] = s.arg().split("-").map(|n| n.parse_int() ?? 1) { rules.push((rows.len(), a - 1, b, 0.7)) }
+                },
+                "rowcolor" => {
+                    let kind = s.option() ?? ""
+                    ground = inks.model(kind, s.arg(), self.inks)
+                },
+                "caption" => {
+                    let _ = s.option()
+                    caption = s.arg()
+                },
+                "label" => self.label(s.arg()),
+                "endfirsthead" => {
+                    // the head of the pages that follow is as this one
+                    skip = true
+                    if let Some(e) = raw.index_of("\\endhead") {
+                        let _ = e
+                    }
+                },
+                "endhead" | "endfoot" | "endlastfoot" | "addlinespace" | "noalign" | "centering" | "small" | "footnotesize" => {
+                    let _ = s.option()
+                },
+                _ => {
+                    s.i = was
+                    break
+                },
+            }
+        }
+        let rest = line.slice(s.i.min(line.len()), line.len())
+        // the last may only have a line over it
+        if rest.trim() == "" && (i == all.len() - 1 || s.i > 0 && !line.contains("&")) || skip && rest.trim() == "" { continue }
+        let mut row: List[Cell] = []
+        let mut at = 0
+        for c in cut(rest, false) {
+            let mut one = Cell { bits: [], span: 1, side: None, ground }
+            let mut said = c.trim()
+            let mut s = source(said)
+            s.space()
+            if s.command() == "multicolumn" {
+                s.i = s.i + 12
+                one.span = (s.arg().parse_int() ?? 1).max(1)
+                one.side = columns(s.arg()).0.first().map(|x| x.side)
+                said = s.arg()
+                s = source(said)
+                s.space()
+            }
+            if s.command() == "multirow" {
+                s.i = s.i + 9
+                let _ = s.option()
+                let _ = s.arg()
+                let _ = s.option()
+                let _ = s.arg()
+                said = s.arg()
+                s = source(said)
+                s.space()
+            }
+            if s.command() == "cellcolor" {
+                s.i = s.i + 10
+                let kind = s.option() ?? ""
+                one.ground = inks.model(kind, s.arg(), self.inks)
+                said = said.slice(s.i, said.len())
+            }
+            let was = self.mood
+            one.bits = self.inline(said)
+            self.mood = was
+            at = at + one.span
+            row.push(one)
+        }
+        rows.push(row)
+    }
+    if rows.is_empty() { return }
+    // as many columns as are used
+    let mut cols = cols
+    let most = rows.map(|r| r.sum_by(|c| c.span)).max() ?? 1
+    while cols.len() < most.min(200) { cols.push(Col { side: Left, wide: Own }) }
+    // one that stands in a line of text is not read as such, but has its own
+    self.put(mut p, Table(Grid { cols, bars, rows, rules }, self.mood.side), start)
+    if caption != "" { self.caption(mut p, "table", caption, start) }
+}
+
+// ---------- slides ----------
+
+fn frame(mut self: Reader, mut p: Pile, s: Str, start: Int) {
+    let mut from = source(s)
+    // `<2->`, `[plain]`, `{Title}{Subtitle}`
+    let angle = |mut from: Source| {
+        if from.i < from.b.len() && from.b[from.i] == 60 && let Some(e) = from.s.slice(from.i, from.b.len()).index_of(">") { from.i = from.i + e + 1 }
+    }
+    angle(mut from)
+    let mut opts = ""
+    while let Some(o) = from.option() { opts = opts + "," + o }
+    angle(mut from)
+    let (title, subtitle) = (self.title, self.subtitle)
+    self.title = []
+    self.subtitle = []
+    let was = (self.mood, self.last, self.notes)
+    self.mood = Mood { face: plain(), side: Left }
+    self.notes = []
+    self.last = steps(s)
+    let next = |from: Source| {
+        let mut e = from.i
+        while e < from.b.len() && (from.b[e] == 32 || from.b[e] == 9) { e = e + 1 }
+        from.b.get(e) == Some(123)
+    }
+    if next(from) {
+        let t = from.arg()
+        self.title = self.fresh(t)
+        if next(from) {
+            let t = from.arg()
+            self.subtitle = self.fresh(t)
+        }
+    }
+    let words = opts.split(",").map(|o| o.trim())
+    if !words.contains("noframenumbering") { self.found.frames = self.found.frames + 1 }
+    let mut blocks = self.sub(s.slice(from.i, s.len()))
+    if !self.notes.is_empty() { blocks.push(self.noted()) }
+    let one = Slide { title: self.title, subtitle: self.subtitle, blocks, top: words.contains("t"), plain: words.contains("plain"), loud: words.contains("standout"), number: self.found.frames, of: self.known.frames }
+    self.title = title
+    self.subtitle = subtitle
+    (self.mood, self.last, self.notes) = was
+    self.put(mut p, Frame(one), start)
+}
+
+fn theme_named(mut self: Reader, name: Str) {
+    let t = first_theme()
+    let ratio = self.theme.ratio
+    let blue = (51, 51, 179)
+    let bar = |c: inks.Rgb, foot: Bool| { t with structure: c, title: (255, 255, 255), bar: Some(c), foot: foot, boxes: true }
+    self.metropolis = name == "metropolis" || name == "m" || name == "moloch"
+    self.theme = { match name {
+        "metropolis" | "m" | "moloch" => { t with structure: (35, 55, 59), text: (35, 55, 59), ground: (250, 250, 250), alert: (235, 129, 27), title: (250, 250, 250), bar: Some((35, 55, 59)) },
+        "Madrid" => bar(blue, true),
+        "CambridgeUS" => { bar((153, 0, 0), true) with title: (153, 0, 0), bar: Some((230, 230, 230)) },
+        "AnnArbor" => { bar((0, 46, 98), true) with title: (0, 46, 98), bar: Some((255, 203, 5)) },
+        "Boadilla" => { bar(blue, true) with title: blue, bar: Some((214, 214, 240)) },
+        "Warsaw" | "Berlin" | "Copenhagen" | "Luebeck" | "Ilmenau" | "Dresden" | "Darmstadt" | "Frankfurt" | "Singapore" | "Szeged" | "Malmoe" | "Antibes" | "JuanLesPins" | "Montpellier" => if name == "Singapore" || name == "Montpellier" { { t with boxes: false } } else { bar(blue, ["Warsaw", "Copenhagen", "Luebeck", "Malmoe"].contains(name)) },
+        "Berkeley" | "PaloAlto" | "Hannover" | "Goettingen" | "Marburg" => if name == "Berkeley" || name == "PaloAlto" { bar(blue, false) } else { t },
+        "Pittsburgh" | "Rochester" | "Bergen" => if name == "Rochester" { bar(blue, false) } else { t },
+        _ => t,
+    } with ratio: ratio }
+    self.inks["structure"] = self.theme.structure
+}
+
+fn colours_named(mut self: Reader, name: Str, o: Str) {
+    let t = self.theme
+    let of = |c: inks.Rgb| { t with structure: c, title: if t.bar.is_some() { (255, 255, 255) } else { c }, bar: t.bar.map(|_| c) }
+    self.theme = match name {
+        "structure" => {
+            let own = ["named", "RGB", "rgb", "HTML"].map(|k| if keyed(o, k) == "" { None } else { inks.model(k, keyed(o, k), self.inks) }).find(|c| c.is_some())
+            match own {
+                Some(Some(c)) => of(c),
+                _ => t,
+            }
+        },
+        "beaver" => { of((153, 0, 0)) with title: (153, 0, 0), bar: Some((230, 230, 230)) },
+        "crane" => { of((180, 95, 6)) with title: (120, 60, 0), bar: Some((255, 204, 77)) },
+        "spruce" => of((0, 87, 63)),
+        "wolverine" => { of((0, 46, 98)) with title: (0, 46, 98), bar: Some((255, 203, 5)) },
+        "seahorse" | "lily" => { t with title: t.structure, bar: t.bar.map(|_| inks.mix(t.structure, (255, 255, 255), 20.0)) },
+        "whale" | "orchid" => { t with title: (255, 255, 255), bar: Some(t.structure), boxes: true },
+        "dolphin" => { t with title: t.structure, bar: None },
+        "crow" | "owl" => { t with ground: (0, 0, 0), text: (255, 255, 255), title: (255, 255, 255), structure: (200, 200, 200), bar: None },
+        _ => t,
+    }
+    self.inks["structure"] = self.theme.structure
+}
+
+fn colour_set(mut self: Reader, what: Str, how: Str) {
+    let fg = inks.named(keyed(how, "fg"), self.inks)
+    let bg = inks.named(keyed(how, "bg"), self.inks)
+    match what.trim() {
+        "structure" => if let Some(c) = fg {
+            if self.theme.title == self.theme.structure { self.theme.title = c }
+            if self.theme.bar == Some(self.theme.structure) { self.theme.bar = Some(c) }
+            self.theme.structure = c
+            self.inks["structure"] = c
+        },
+        "frametitle" => {
+            if let Some(c) = fg { self.theme.title = c }
+            if bg.is_some() { self.theme.bar = bg }
+        },
+        "palette primary" => {
+            if bg.is_some() && self.theme.bar.is_some() { self.theme.bar = bg }
+            if let Some(c) = fg && self.theme.bar.is_some() { self.theme.title = c }
+        },
+        "normal text" => {
+            if let Some(c) = fg { self.theme.text = c }
+            if let Some(c) = bg { self.theme.ground = c }
+        },
+        "background canvas" => if let Some(c) = bg { self.theme.ground = c },
+        "alerted text" => if let Some(c) = fg { self.theme.alert = c },
+        _ => {},
+    }
+}
+
+// The names a document starts with.
+fn front(mut self: Reader) -> List[Block] {
+    let was = self.mood
+    let slides = self.kind == Slides
+    let get = |n: Str| self.meta.get(n) ?? ""
+    let (title, subtitle, author, institute, date, logo) = (get("title"), get("subtitle"), get("author"), get("institute"), get("date"), get("titlegraphic"))
+    self.mood.side = Middle
+    let sized = |size: Float| { plain() with size: size }
+    let mut out: List[Block] = []
+    if title != "" {
+        let bits = self.styled(title, if slides { { sized(1.6) with bold: self.metropolis, ink: Some(self.theme.structure) } } else { sized(1.75) })
+        out.push(Para(bits, Middle))
+    }
+    if subtitle != "" { out.push(Para(self.styled(subtitle, sized(1.15)), Middle)) }
+    out.push(Room(if slides { 0.9 } else { 0.3 }))
+    let people = author.replace("\\And", "\\and").replace("\\AND", "\\and").split("\\and")
+    if author != "" {
+        if people.len() == 1 || slides && !author.contains("\\\\") {
+            out.push(Para(self.styled(people.join("\\qquad "), sized(if slides { 1.0 } else { 1.1 })), Middle))
+        } else {
+            for some in people.chunks(3) {
+                let n = some.len().to_float()
+                let mut cols: List[(Float, List[Block])] = []
+                for a in some { cols.push((1.0 / n, [Para(self.styled(a, sized(1.0)), Middle)])) }
+                out.push(Columns(cols))
+            }
+        }
+    }
+    if institute != "" { out.push(Para(self.styled(institute, sized(0.8)), Middle)) }
+    if date != "" {
+        out.push(Para(self.styled(date, sized(if slides { 0.95 } else { 1.0 })), Middle))
+    }
+    if logo != "" {
+        out.push(Room(0.5))
+        out = out + self.sub(logo)
+    }
+    self.mood = was
+    out
+}
+
+fn contents(mut self: Reader, start: Int, mut p: Pile) {
+    if self.kind != Slides { self.put(mut p, Head(2, [Run("Contents", plain())]), start) }
+    let slides = self.kind == Slides
+    let top = self.known.heads.map(|h| h.level).min() ?? 2
+    let mut out: List[Item] = []
+    for h in self.known.heads {
+        if h.level > (if slides { 2 } else { 3 }) + (if self.kind == Book { 0 } else { 1 }) { continue }
+        let f = { plain() with bold: !slides && h.level <= top, to: "#{h.key}" }
+        let bits = (if h.number == "" { [] } else { [Run("{h.number}\u{a0}\u{a0}", f)] }) + self.styled(h.title, f)
+        if slides { out.push(Item { label: Dot(h.level - top), blocks: [Para(bits, Left)] }) } else { self.put(mut p, Line(h.level - top, bits), start) }
+    }
+    if slides && !out.is_empty() { self.put(mut p, Items(out), start) }
+}
+
+// ---------- parts of a document ----------
+
+fn heading(mut self: Reader, mut p: Pile, name: Str, start: Int) {
+    let level = match name {
+        "part" => 0,
+        "chapter" => 1,
+        "section" => 2,
+        "subsection" => 3,
+        "subsubsection" => 4,
+        "paragraph" => 5,
+        _ => 6,
+    }
+    let _ = self.spec()
+    let free = self.star()
+    let _ = self.option()
+    let title = self.arg()
+    if level > 4 {
+        self.flush(mut p)
+        self.now.2 = title
+        for b in self.styled(title, { plain() with bold: true }) { self.put_bit(mut p, b) }
+        self.say(mut p, "  ")
+        return
+    }
+    let number = if free || self.kind == Slides && false { "" } else { self.step(name) }
+    let slides = self.kind == Slides
+    let shown = if slides { "" } else { number }
+    let bits = self.fresh(title)
+    if !free { self.now.2 = said(bits) }
+    let key = "@{self.found.heads.len()}"
+    self.found.places[key] = Place { number: shown, what: name, name: said(bits), line: start }
+    if !free { self.found.heads.push(Heading { level, number: shown, title, key }) } else { self.found.places["@* {start}"] = Place { number: "", what: name, name: said(bits), line: start } }
+    if slides {
+        // a slide of its own for each part, where the document or its theme has that
+        let own = self.meta.get(if name == "section" { "at section" } else { "at subsection" }) ?? (if self.metropolis && name == "section" { "\\begin\{frame}[noframenumbering,plain]\\centering\\Large \\sectionname@now\\end\{frame}" } else { "" })
+        self.meta["section now"] = title
+        self.flush(mut p)
+        if own != "" && !free && self.begun { self.over(own.replace("\\sectionname@now", title).replace("\\insertsectionhead", title).replace("\\insertsection", title).replace("\\secname", title)) }
+        return
+    }
+    if !self.notes.is_empty() && level < 3 {
+        let got = self.noted()
+        self.put(mut p, got, start)
+    }
+    let lead = if number == "" { [] } else if name == "part" { [Run("Part {number}\u{a0}\u{a0}", plain())] } else if name == "chapter" { [Run("{if self.appendix { "Appendix" } else { "Chapter" }} {number}\u{a0}\u{a0}", plain())] } else { [Run("{number}\u{a0}\u{a0}", plain())] }
+    self.put(mut p, Head(level, lead + bits), start)
+}
+
+// The notes that were made since the last part began.
+fn noted(mut self: Reader) -> Block {
+    let small = { plain() with size: 0.82 }
+    let items = self.notes.map(|n| Item { label: Said([Run("{n.0}", { small with size: 0.62, up: 0.45 })]), blocks: [Para(n.1, Left)] })
+    self.notes = []
+    Inset([Rule, Items(items)])
+}
+
+fn note(mut self: Reader, mut p: Pile) {
+    let _ = self.spec()
+    let _ = self.option()
+    let s = self.arg()
+    self.counts["footnote"] = self.count("footnote") + 1
+    let n = self.count("footnote")
+    let bits = self.styled(s, { plain() with size: 0.82 })
+    self.notes.push((n, bits))
+    // the note is after the word, not after a space
+    let f = self.mood.face
+    self.mood.face = { f with size: f.size * 0.65, up: 0.55 }
+    self.say(mut p, "{n}")
+    self.mood.face = f
+}
+
+fn caption(mut self: Reader, mut p: Pile, kind: Str, s: Str, start: Int) {
+    let was = self.mood
+    let small = { plain() with size: 0.92 }
+    if kind.starts_with("sub") {
+        self.counts["subfigure"] = self.count("subfigure") + 1
+        let n = "({alphabet(self.count("subfigure"))})"
+        // it is called by the figure's number, which comes after it
+        self.now = ("{self.count("figure") + 1}{alphabet(self.count("subfigure"))}", "figure", "")
+        let bits = self.styled(s, small)
+        self.put(mut p, Para([Run("{n} ", small)] + bits, Middle), start)
+    } else {
+        let n = self.step(kind)
+        let name = kind.slice(0, 1).to_upper() + kind.slice(1, kind.len())
+        let bits = self.styled(s, small)
+        self.now.2 = said(bits)
+        let head = if self.kind == Slides { "{name}: " } else { "{name} {n}: " }
+        self.put(mut p, Para([Run(head, { small with bold: true })] + bits, Middle), start)
+    }
+    self.mood = was
+}
+
+// The float that is open.
+fn float(self: Reader) -> Str {
+    for name in self.open.reverse() {
+        let n = name.replace("*", "")
+        if n.starts_with("sub") && n != "subequations" { return "subfigure" }
+        if n.ends_with("figure") { return "figure" }
+        if n.ends_with("table") { return "table" }
+        if n == "algorithm" || n == "listing" { return n }
+    }
+    "figure"
+}
+
+// The steps of an algorithm, each on a line.
+fn steps_of(mut self: Reader, mut p: Pile, s: Str, start: Int) {
+    let heavy = { plain() with bold: true }
+    let mut from = source(s)
+    let mut depth = 0
+    let mut line: List[Bit] = []
+    let mut done = 0
+    let mut at = 0
+    let put = |x: Str| Run(x, heavy)
+    while true {
+        let name = from.command()
+        if from.i < from.b.len() && name == "" {
+            from.i = from.i + 1
+            continue
+        }
+        let low = name.to_lower()
+        let known = ["state", "statex", "if", "elsif", "else", "endif", "for", "forall", "endfor", "while", "endwhile", "repeat", "until", "loop", "endloop", "return", "require", "ensure", "function", "endfunction", "procedure", "endprocedure", "comment"].contains(low)
+        if from.i < from.b.len() && !known {
+            from.i = from.i + 1 + name.len()
+            continue
+        }
+        // what was said since the last
+        let words = s.slice(done, from.i.min(s.len())).trim()
+        if words != "" {
+            line = line + (if line.is_empty() { [] } else { [Run(" ", plain())] }) + self.inline(words)
+        }
+        if low == "comment" {
+            from.i = from.i + 8
+            line = line + [Run("  ▷ ", plain())] + self.inline(from.arg())
+            done = from.i
+            continue
+        }
+        if !line.is_empty() {
+            self.put(mut p, Line(at + 1, line), start)
+            line = []
+        }
+        if from.i >= from.b.len() { break }
+        from.i = from.i + 1 + name.len()
+        at = depth
+        match low {
+            "if" => {
+                line = [put("if ")] + self.inline(from.arg()) + [put(" then")]
+                depth = depth + 1
+            },
+            "elsif" => {
+                at = depth - 1
+                line = [put("else if ")] + self.inline(from.arg()) + [put(" then")]
+            },
+            "else" => {
+                at = depth - 1
+                line = [put("else")]
+            },
+            "for" | "forall" | "while" => {
+                line = [put(if low == "forall" { "for all " } else { "{low} " })] + self.inline(from.arg()) + [put(" do")]
+                depth = depth + 1
+            },
+            "repeat" | "loop" => {
+                line = [put(low)]
+                depth = depth + 1
+            },
+            "until" => {
+                depth = (depth - 1).max(0)
+                at = depth
+                line = [put("until ")] + self.inline(from.arg())
+            },
+            "function" | "procedure" => {
+                let title = from.arg()
+                line = [put("{low} ")] + self.inline(title) + [Run("(", plain())] + self.inline(from.arg()) + [Run(")", plain())]
+                depth = depth + 1
+            },
+            "endif" | "endfor" | "endwhile" | "endloop" | "endfunction" | "endprocedure" => {
+                depth = (depth - 1).max(0)
+                at = depth
+                line = [put("end {low.slice(3, low.len())}")]
+            },
+            "return" | "require" | "ensure" => { line = [put("{low}{if low == "return" { "" } else { ":" }}")] },
+            _ => {},
+        }
+        done = from.i.min(s.len())
+    }
+}
+
+// ---------- commands ----------
+
+// Goes on in another look, up to the end of the braces that follow.
+fn into(mut self: Reader, m: Mood) {
+    let _ = self.more()
+    self.space()
+    if self.peek() != 123 {
+        let a = self.arg()
+        self.over("\{" + a + "}")
+    }
+    self.take(1)
+    self.moods.push(self.mood)
+    self.mood = m
+}
+
+fn looks(mut self: Reader, f: Face) { self.into({ self.mood with face: f }) }
+
+// The command that is next, and what it does. Whether it ends what is read.
+fn order(mut self: Reader, mut p: Pile, until: Str) -> Bool {
+    let start = self.where()
+    let top = self.sources.len() - 1
+    let before = self.sources[top].i
+    let name = self.sources[top].command(self.at_letter)
+    self.take(1 + name.len())
+    let word = text.is_alpha(name.bytes().get(0) ?? 0)
+    if word && self.peek() != 60 { self.space() }
+    if let Some(m) = self.macros.get(name) {
+        if self.fuel <= 0 || self.sources.len() > 100 { return false }
+        self.fuel = self.fuel - 1
+        let got = with_args(m, mut self.sources[top])
+        self.over(got)
+        return false
+    }
+    let f = self.mood.face
+    match name {
+        "begin" => self.enter(mut p, start),
+        "end" => {
+            let env = self.arg().trim()
+            if env == until { return true }
+            if env == "document" && self.begun {
+                self.sources = self.sources.take(1)
+                self.sources[0].i = self.sources[0].b.len()
+                return true
+            }
+            if self.open.contains(env) && env != "" {
+                self.sources[top].i = before
+                return true
+            }
+        },
+        "begingroup" | "bgroup" => self.moods.push(self.mood),
+        "endgroup" | "egroup" => {
+            self.flush_side(mut p)
+            if let Some(m) = self.moods.pop() { self.mood = m }
+        },
+        "par" => self.flush(mut p),
+        "\\" | "newline" | "linebreak" | "tabularnewline" => {
+            let _ = self.star()
+            if self.peek() == 91 || name == "linebreak" {
+                let _ = self.option()
+            }
+            if !p.bits.is_empty() { p.bits.push(End) }
+        },
+        "(" => self.formula(mut p, "\\)", start, false),
+        "[" => self.formula(mut p, "\\]", start, true),
+        " " | "\n" | "\t" | "space" | "nobreakspace" => self.say(mut p, if name == "nobreakspace" { "\u{a0}" } else { " " }),
+        "," | ":" | ";" | ">" | "thinspace" => self.say(mut p, "\u{202f}"),
+        "!" | "/" | "-" | "@" | "protect" | "relax" | "noindent" | "indent" | "leavevmode" | "null" | "unskip" | "ignorespaces" | "allowbreak" | "sloppy" | "fussy" | "maketitle*" | "newpage" | "clearpage" | "cleardoublepage" | "pagebreak" | "nopagebreak" | "nolinebreak" | "goodbreak" | "break" | "frontmatter" | "mainmatter" | "backmatter" | "makeindex" | "printindex" | "makeglossaries" | "pause" | "doublespacing" | "singlespacing" | "onehalfspacing" | "boldmath" | "unboldmath" | "columnbreak" | "newblock" | "hline" | "hss" | "vfil" | "strut" | "phantomsection" | "listoffigures" | "listoftables" | "listoftodos" | "bigbreak" | "fi" | "iftrue" | "lstlistoflistings" | "sectionpage" | "flushbottom" | "raggedbottom" | "twocolumn" | "onecolumn" | "selectfont" | "normalfont*" | "qedhere" => {
+            if ["newpage", "clearpage", "cleardoublepage", "pagebreak"].contains(name) { self.flush(mut p) }
+            if name == "pagebreak" || name == "twocolumn" {
+                let _ = self.option()
+            }
+        },
+        "&" | "%" | "$" | "#" | "_" | "\{" | "\}" => self.say(mut p, name),
+        "quad" => self.say(mut p, "\u{2003}"),
+        "qquad" => self.say(mut p, "\u{2003}\u{2003}"),
+        "enspace" | "enskip" => self.say(mut p, "\u{2002}"),
+        "hfill" | "hfil" | "dotfill" | "hrulefill" => p.bits.push(Fill),
+        "hspace" => {
+            let _ = self.star()
+            match measure(self.arg()) {
+                Own => p.bits.push(Fill),
+                Points(x) if x < 4.0 => {},
+                Points(x) => self.say(mut p, text.repeat("\u{2002}", (x / 5.0).to_int().max(1).min(40))),
+                Part(x) => self.say(mut p, text.repeat("\u{2003}", (x * 30.0).to_int().max(1))),
+            }
+        },
+        "vspace" | "vskip" => {
+            let _ = self.star()
+            if let Points(x) = measure(self.arg()) && x > 2.0 {
+                self.put(mut p, Room(if x > 60.0 { 6.0 } else { x / 10.0 }), start)
+            } else { self.flush(mut p) }
+        },
+        "smallskip" | "medskip" | "bigskip" | "vfill" => self.put(mut p, Room(match name {
+            "smallskip" => 0.2,
+            "medskip" => 0.5,
+            _ => 1.0,
+        }), start),
+        "hrule" => self.put(mut p, Rule, start),
+        "rule" => {
+            let _ = self.option()
+            let (w, h) = (measure(self.arg()), self.arg())
+            if part(w) > 0.3 && !h.starts_with("0pt") { self.put(mut p, Rule, start) }
+        },
+        // how letters look
+        "textbf" | "strong" => self.looks({ f with bold: true }),
+        "textmd" | "textup" | "textrm" | "textnormal" | "textsf" | "mbox" | "hbox" | "makebox" | "raisebox" | "text" | "resizebox" | "scalebox" | "rotatebox" | "adjustbox" | "parbox" | "foreignlanguage" | "only" | "uncover" | "visible" | "onslide" | "invisible" | "alert" | "structure" | "alt" | "temporal" | "action" => self.held(mut p, name, f, start),
+        "textit" | "textsl" => self.looks({ f with italic: true }),
+        "emph" => {
+            let _ = self.spec()
+            self.looks({ f with italic: !f.italic })
+        },
+        "texttt" => self.looks({ f with typed: true }),
+        "textsc" => self.looks({ f with caps: true }),
+        "underline" | "uline" => self.looks({ f with under: true }),
+        "sout" | "st" => self.looks({ f with struck: true }),
+        "textsuperscript" => self.looks({ f with size: f.size * 0.7, up: 0.5 }),
+        "textsubscript" => self.looks({ f with size: f.size * 0.7, up: -0.2 }),
+        "bfseries" | "bf" => { self.mood.face.bold = true },
+        "mdseries" => { self.mood.face.bold = false },
+        "itshape" | "it" | "slshape" | "sl" => { self.mood.face.italic = true },
+        "em" => { self.mood.face.italic = !f.italic },
+        "upshape" => { self.mood.face.italic = false },
+        "ttfamily" | "tt" => { self.mood.face.typed = true },
+        "rmfamily" | "sffamily" | "rm" | "sf" => { self.mood.face.typed = false },
+        "scshape" | "sc" => { self.mood.face.caps = true },
+        "normalfont" => { self.mood.face = { f with bold: false, italic: false, typed: false, caps: false } },
+        "tiny" => { self.mood.face.size = 0.55 },
+        "scriptsize" => { self.mood.face.size = 0.7 },
+        "footnotesize" => { self.mood.face.size = 0.8 },
+        "small" => { self.mood.face.size = 0.9 },
+        "normalsize" => { self.mood.face.size = 1.0 },
+        "large" => { self.mood.face.size = 1.2 },
+        "Large" => { self.mood.face.size = 1.44 },
+        "LARGE" => { self.mood.face.size = 1.73 },
+        "huge" => { self.mood.face.size = 2.07 },
+        "Huge" | "HUGE" => { self.mood.face.size = 2.49 },
+        "fontsize" => {
+            let x = measure(self.arg())
+            let _ = self.arg()
+            if let Points(n) = x && n > 3.0 { self.mood.face.size = n / 10.0 }
+        },
+        "centering" => { self.mood.side = Middle },
+        "raggedright" | "flushleft" => { self.mood.side = Left },
+        "raggedleft" | "flushright" => { self.mood.side = Right },
+        "justifying" => { self.mood.side = Full },
+        "centerline" => {
+            self.flush(mut p)
+            let s = self.arg()
+            let bits = self.inline(s)
+            self.put(mut p, Para(bits, Middle), start)
+        },
+        // colours
+        "textcolor" => {
+            let kind = self.option() ?? ""
+            let c = inks.model(kind, self.arg(), self.inks)
+            self.looks({ f with ink: if c.is_some() { c } else { f.ink } })
+        },
+        "color" => {
+            let kind = self.option() ?? ""
+            let c = inks.model(kind, self.arg(), self.inks)
+            if c.is_some() { self.mood.face.ink = c }
+        },
+        "colorbox" | "hl" | "fcolorbox" => {
+            if name == "fcolorbox" {
+                let _ = self.arg()
+            }
+            let c = if name == "hl" { Some((255, 240, 120)) } else { inks.named(self.arg(), self.inks) }
+            self.looks({ f with ground: if c.is_some() { c } else { f.ground }, ink: if c.is_some() && f.ink.is_none() { Some((0, 0, 0)) } else { f.ink } })
+        },
+        "fbox" | "framebox" => {
+            let _ = self.option()
+            let _ = self.option()
+            self.looks({ f with under: true })
+        },
+        "definecolor" | "providecolor" => {
+            let _ = self.option()
+            let key = self.arg()
+            let kind = self.arg()
+            if let Some(c) = inks.model(kind, self.arg(), self.inks) { self.inks[key.trim()] = c }
+        },
+        "colorlet" => {
+            let key = self.arg()
+            if let Some(c) = inks.named(self.arg(), self.inks) { self.inks[key.trim()] = c }
+        },
+        // parts
+        "part" | "chapter" | "section" | "subsection" | "subsubsection" | "paragraph" | "subparagraph" => self.heading(mut p, name, start),
+        "appendix" => {
+            self.appendix = true
+            self.counts[if self.kind == Book { "chapter" } else { "section" }] = 0
+        },
+        "tableofcontents" => {
+            let _ = self.option()
+            self.contents(start, mut p)
+        },
+        "title" | "author" | "date" | "subtitle" | "institute" | "titlegraphic" => {
+            let _ = self.spec()
+            if let Some(s) = self.option() { self.meta["short {name}"] = s }
+            let s = self.arg()
+            self.meta[name] = if name == "author" && self.meta.contains("author") && s != "" && !self.begun { self.meta["author"] + "\\and " + s } else { s }
+        },
+        "affil" | "affiliation" => {
+            let _ = self.option()
+            let s = self.arg()
+            self.meta["institute"] = (if self.meta.contains("institute") { self.meta["institute"] + "\\\\ " } else { "" }) + s
+        },
+        "maketitle" | "titlepage" | "inserttitlepage" => if self.kind == Slides && self.main {
+            self.frame(mut p, "[plain]\\titlepage", start)
+        } else {
+            for b in self.front() { self.put(mut p, b, start) }
+            if self.kind != Slides { self.put(mut p, Room(0.8), start) }
+        },
+        "today" => self.say(mut p, "Today"),
+        "inserttitle" | "insertsubtitle" | "insertauthor" | "insertinstitute" | "insertdate" => self.over("\{" + (self.meta.get(name.slice(6, name.len())) ?? "") + "}"),
+        "insertsection" | "insertsectionhead" | "secname" => self.over(self.meta.get("section now") ?? ""),
+        "insertframenumber" => self.say(mut p, "{self.found.frames}"),
+        "inserttotalframenumber" => self.say(mut p, "{self.known.frames}"),
+        "footnote" | "thanks" => {
+            // not on a space of its own
+            if let Some(Run(t, g)) = p.bits.last() && t.ends_with(" ") { p.bits[p.bits.len() - 1] = Run(t.slice(0, t.len() - 1), g) }
+            self.note(mut p)
+        },
+        "footnotemark" => {
+            let n = self.option() ?? "{self.count("footnote") + 1}"
+            self.mood.face = { f with size: f.size * 0.65, up: 0.55 }
+            self.say(mut p, n)
+            self.mood.face = f
+        },
+        "footnotetext" => {
+            let n = self.option().flat_map(|s| s.parse_int())
+            let got = self.arg()
+            let bits = self.styled(got, { plain() with size: 0.82 })
+            self.counts["footnote"] = self.count("footnote") + 1
+            self.notes.push((n ?? self.count("footnote"), bits))
+        },
+        "caption" | "captionof" | "subcaption" => {
+            let _ = self.star()
+            let kind = if name == "captionof" { self.arg() } else if name == "subcaption" { "subfigure" } else { self.float() }
+            let _ = self.option()
+            let s = self.arg()
+            // a table's stands on its own, not in the columns of what is beside
+            self.caption(mut p, kind, s, start)
+        },
+        "subfloat" | "subfigure" | "subcaptionbox" => {
+            let said = if name == "subcaptionbox" { Some(self.arg()) } else { self.option() }
+            let _ = self.option()
+            let s = self.arg()
+            let mut inner = self.sub(s)
+            let mut q = Pile { out: [], bits: [], from: start }
+            if let Some(c) = said { self.caption(mut q, "subfigure", c, start) }
+            inner = inner + q.out.map(|c| c.block)
+            let w = wide_of(inner)
+            self.beside(mut p, w, inner, start)
+        },
+        "column" => {
+            let _ = self.spec()
+            let _ = self.option()
+            let w = part(measure(self.arg()))
+            self.put(mut p, Cut(w), start)
+        },
+        "item" => self.item(mut p, start),
+        "bibitem" => {
+            let own = self.option()
+            let key = self.arg().trim()
+            let n = "{self.found.refs.len() + 1}"
+            let label = match own {
+                Some(s) => self.words(s),
+                None => n,
+            }
+            self.found.refs[key] = (label, label, "")
+            self.found.places["@cite {key}"] = Place { number: "", what: "", name: "", line: start }
+            self.put(mut p, Mark(Said([Run("[{label}]", plain())])), start)
+        },
+        "frame" => {
+            let _ = self.spec()
+            let o = self.option()
+            let s = self.arg()
+            self.frame(mut p, (match o {
+                Some(o) => "[{o}]",
+                None => "",
+            }) + "\\relax " + s, start)
+        },
+        "frametitle" | "framesubtitle" => {
+            let _ = self.spec()
+            let _ = self.option()
+            let got = self.arg()
+            let bits = self.fresh(got)
+            if name == "frametitle" { self.title = bits } else { self.subtitle = bits }
+        },
+        // what is elsewhere
+        "label" => {
+            let got = self.arg()
+            self.label(got)
+        },
+        "ref" | "eqref" | "autoref" | "cref" | "Cref" | "pageref" | "nameref" | "vref" | "subref" => {
+            let _ = self.star()
+            let got = self.arg()
+            self.refers(mut p, got, name)
+        },
+        "hyperref" | "hyperlink" => {
+            let key = if name == "hyperref" { self.option() ?? "" } else { self.arg() }
+            self.looks({ f with to: "#{key}" })
+        },
+        "hypertarget" => {
+            let got = self.arg()
+            self.label(got)
+            self.looks(f)
+        },
+        "href" => {
+            let _ = self.option()
+            let to = address(self.arg())
+            self.looks({ f with to: to })
+        },
+        "url" | "nolinkurl" | "path" => {
+            let to = address(self.arg())
+            self.mood.face = { f with typed: true, to: if name == "path" { "" } else { to } }
+            self.say(mut p, to)
+            self.mood.face = f
+        },
+        "cite" | "citep" | "citet" | "Citet" | "parencite" | "textcite" | "autocite" | "footcite" | "citeauthor" | "citeyear" | "citealp" | "citealt" | "nocite" | "supercite" | "onlinecite" => self.cites(mut p, name),
+        "bibliography" => {
+            let names = self.arg().split(",").map(|n| n.trim())
+            self.bibliography(mut p, names, start)
+        },
+        "addbibresource" => {
+            let _ = self.option()
+            let n = self.arg().trim()
+            self.meta["bib"] = (match self.meta.get("bib") {
+                Some(s) => s + ",",
+                None => "",
+            }) + n
+        },
+        "printbibliography" => {
+            let _ = self.option()
+            let names = (self.meta.get("bib") ?? "").split(",").filter(|n| n != "")
+            self.bibliography(mut p, names, start)
+        },
+        "bibliographystyle" => {
+            let how = self.arg()
+            self.unsorted = ["unsrt", "ieee", "unsrtnat", "IEEEtran", "ieeetr", "naturemag", "vancouver"].any(|s| how.starts_with(s))
+            if how.contains("apa") || how == "chicago" || how == "agsm" { self.by_name = true }
+            if how == "unsrt" || how == "plain" || how == "ieeetr" || how == "IEEEtran" { self.by_name = false }
+        },
+        "input" | "include" | "subfile" | "import" | "subimport" => {
+            let dir = if name.ends_with("import") { self.arg() } else { "" }
+            let file = dir + self.arg().trim()
+            self.include(mut p, file, start)
+        },
+        "includegraphics" | "includesvg" | "pgfimage" => {
+            let when = self.spec()
+            let _ = self.star()
+            let o = self.option() ?? ""
+            let when = when ?? (self.spec() ?? "")
+            let file = self.arg().trim().replace("\"", "")
+            if !self.on(Some(when)) || file == "" { return false }
+            let names = [file] + self.dirs.map(|d| if d.ends_with("/") { d + file } else { "{d}/{file}" })
+            self.wants = self.wants + names
+            self.put_bit(mut p, Sight(Image { names, wide: measure(keyed(o, "width")), tall: measure(keyed(o, "height")), scale: keyed(o, "scale").parse_float() ?? 1.0 }))
+        },
+        "graphicspath" => {
+            let mut s = source(self.arg())
+            while s.i < s.b.len() {
+                let d = s.arg()
+                if d == "" { break }
+                self.dirs.push(d.replace("./", ""))
+            }
+        },
+        "tikz" => {
+            let _ = self.option()
+            if self.peek() == 123 {
+                let _ = self.arg()
+            } else {
+                let s = self.sources[self.sources.len() - 1]
+                self.take((s.s.slice(s.i, s.s.len()).index_of(";") ?? 0) + 1)
+            }
+            self.say(mut p, "▣")
+        },
+        "verb" | "lstinline" | "mintinline" => {
+            let _ = self.star()
+            let _ = if name == "verb" { None } else { self.option() }
+            if name == "mintinline" {
+                let _ = self.arg()
+            }
+            let s = self.sources[self.sources.len() - 1]
+            if self.peek() == 0 { return false }
+            let from = s.i + 1
+            let end = if self.peek() == 123 { "}" } else { s.s.slice(s.i, from) }
+            let n = s.s.slice(from, s.s.len()).index_of(end) ?? 0
+            self.take(n + 2)
+            self.mood.face = { f with typed: true }
+            self.say(mut p, s.s.slice(from, from + n))
+            self.mood.face = f
+        },
+        // what the document defines
+        "newcommand" | "renewcommand" | "providecommand" | "DeclareRobustCommand" | "newrobustcmd" => {
+            let _ = self.star()
+            let key = self.arg().trim().replace("\\", "")
+            let args = self.option().flat_map(|n| n.trim().parse_int()) ?? 0
+            let first = self.option()
+            let body = self.arg()
+            // what is known here is known better than by its body, unless it says something else
+            if key != "" && !(name == "providecommand" && self.macros.contains(key)) { self.macros[key] = Macro { args, first, body } }
+        },
+        "NewDocumentCommand" | "RenewDocumentCommand" | "DeclareDocumentCommand" | "ProvideDocumentCommand" => {
+            let key = self.arg().trim().replace("\\", "")
+            let how = self.arg()
+            let mut s = source(how)
+            let mut args = 0
+            let mut first: Option[Str] = None
+            while s.i < s.b.len() {
+                let c = s.arg()
+                if c == "m" || c == "o" || c == "O" || c == "s" { args = args + 1 }
+                if c == "O" {
+                    let d = s.arg()
+                    if args == 1 { first = Some(d) }
+                }
+                if c == "o" && args == 1 { first = Some("") }
+                if c == "" { break }
+            }
+            self.macros[key] = Macro { args, first, body: self.arg() }
+        },
+        "def" | "gdef" | "edef" | "xdef" => {
+            let s = self.sources[self.sources.len() - 1]
+            let key = s.command(true)
+            if key == "" { return false }
+            self.take(1 + key.len())
+            let mut args = 0
+            while self.peek() != 123 && self.peek() != 0 {
+                if self.peek() == 35 { args = args + 1 }
+                self.take(1)
+            }
+            self.macros[key] = Macro { args, first: None, body: self.arg() }
+        },
+        "let" => {
+            let key = self.arg().replace("\\", "")
+            self.space()
+            let _ = self.eat("=")
+            let to = self.arg()
+            if let Some(m) = self.macros.get(to.replace("\\", "")) { self.macros[key] = m } else if key != to.replace("\\", "") && to.starts_with("\\") { self.macros[key] = Macro { args: 0, first: None, body: to } }
+        },
+        "DeclareMathOperator" => {
+            let over = self.star()
+            let key = self.arg().trim().replace("\\", "")
+            self.macros[key] = Macro { args: 0, first: None, body: "\\operatorname{if over { "*" } else { "" }}\{{self.arg()}}" }
+        },
+        "newenvironment" | "renewenvironment" => {
+            let _ = self.star()
+            let key = self.arg().trim()
+            let args = self.option().flat_map(|n| n.trim().parse_int()) ?? 0
+            let first = self.option()
+            let begin = self.arg()
+            let end = self.arg()
+            self.envs[key] = (Macro { args, first, body: begin }, end)
+        },
+        "newtheorem" => {
+            let free = self.star()
+            let key = self.arg().trim()
+            let shared = self.option()
+            let title = self.arg()
+            if let Some(up) = self.option() { self.within.push((key, up.trim())) }
+            self.theorems[key] = Theorem { title, counter: if free { "" } else { shared ?? key }, upright: self.upright }
+        },
+        "declaretheorem" => {
+            let o = self.option() ?? ""
+            let key = self.arg().trim()
+            let title = if keyed(o, "name") != "" { keyed(o, "name") } else { key.slice(0, 1).to_upper() + key.slice(1, key.len()) }
+            let shared = if keyed(o, "sibling") != "" { keyed(o, "sibling") } else { keyed(o, "numberlike") }
+            if keyed(o, "within") != "" { self.within.push((key, keyed(o, "within"))) }
+            self.theorems[key] = Theorem { title, counter: if keyed(o, "numbered") == "no" { "" } else if shared != "" { shared } else { key }, upright: keyed(o, "style") == "definition" }
+        },
+        "theoremstyle" => { self.upright = self.arg() != "plain" },
+        "numberwithin" | "counterwithin" => {
+            let key = self.arg()
+            let got = self.arg()
+            self.within.push((key, got))
+        },
+        "newcounter" => {
+            let key = self.arg()
+            if let Some(up) = self.option() { self.within.push((key, up)) }
+        },
+        "setcounter" | "addtocounter" => {
+            let key = self.arg()
+            let n = self.arg().trim().parse_int() ?? 0
+            self.counts[key] = if name == "setcounter" { n } else { self.count(key) + n }
+        },
+        "stepcounter" | "refstepcounter" => {
+            let got = self.arg()
+            let _ = self.step(got)
+        },
+        "arabic" | "roman" | "Roman" | "alph" | "Alph" => {
+            let n = self.count(self.arg())
+            self.say(mut p, match name {
+                "arabic" => "{n}",
+                "roman" => roman(n),
+                "Roman" => roman(n).to_upper(),
+                "alph" => alphabet(n),
+                _ => alphabet(n).to_upper(),
+            })
+        },
+        "thesection" | "thesubsection" | "thechapter" | "thefigure" | "thetable" | "theequation" => self.say(mut p, self.numbered(name.slice(3, name.len()))),
+        "makeatletter" => { self.at_letter = true },
+        "makeatother" => { self.at_letter = false },
+        "iffalse" | "else" => {
+            let s = self.sources[self.sources.len() - 1]
+            self.take((s.s.slice(s.i, s.s.len()).index_of("\\fi") ?? s.s.len()) + 3)
+        },
+        // what the document is
+        "documentclass" => {
+            let o = self.option() ?? ""
+            let class = self.arg().trim()
+            self.classed = true
+            self.kind = if class == "beamer" { Slides } else if ["book", "report", "scrbook", "scrreprt", "memoir", "amsbook"].contains(class) { Book } else { Article }
+            self.theme.ratio = match keyed(o, "aspectratio") {
+                "169" => 16.0 / 9.0,
+                "1610" => 1.6,
+                "149" => 14.0 / 9.0,
+                "54" => 1.25,
+                "32" => 1.5,
+                _ => 4.0 / 3.0,
+            }
+            if class.starts_with("IEEE") { self.unsorted = true }
+        },
+        "usepackage" | "RequirePackage" => {
+            let o = self.option() ?? ""
+            let all = self.arg().split(",").map(|n| n.trim())
+            if all.contains("natbib") { self.by_name = !o.contains("numbers") && !o.contains("super") }
+            if all.contains("biblatex") {
+                self.by_name = o.contains("authoryear") || o.contains("apa") || o.contains("chicago")
+                self.unsorted = keyed(o, "sorting") == "none" || o.contains("ieee")
+            }
+        },
+        "usetheme" => {
+            let _ = self.option()
+            let got = self.arg()
+            self.theme_named(got.trim())
+        },
+        "usecolortheme" => {
+            let o = self.option() ?? ""
+            let got = self.arg()
+            self.colours_named(got.trim(), o)
+        },
+        "setbeamercolor" => {
+            let _ = self.star()
+            let what = self.arg()
+            let got = self.arg()
+            self.colour_set(what, got)
+        },
+        "AtBeginSection" | "AtBeginSubsection" => {
+            let _ = self.option()
+            self.meta[if name == "AtBeginSection" { "at section" } else { "at subsection" }] = self.arg()
+        },
+        "setbeamertemplate" => {
+            let _ = self.arg()
+            let _ = self.option()
+            if self.peek() == 123 {
+                let _ = self.arg()
+            }
+        },
+        "SI" | "qty" => {
+            let _ = self.option()
+            let n = self.arg()
+            let got = self.arg()
+            self.say(mut p, "{n}\u{202f}{units(got)}")
+        },
+        "si" | "unit" => {
+            let _ = self.option()
+            let got = self.arg()
+            self.say(mut p, units(got))
+        },
+        "num" => {
+            let _ = self.option()
+            let got = self.arg()
+            self.say(mut p, got.replace("e", "×10^"))
+        },
+        "ensuremath" => {
+            let got = self.arg()
+            let s = self.expand(got)
+            self.put_bit(mut p, Maths(s, f))
+        },
+        "texorpdfstring" => {
+            let s = self.arg()
+            let _ = self.arg()
+            self.over(s)
+        },
+        "note" => {
+            let _ = self.spec()
+            let _ = self.option()
+            let _ = self.arg()
+        },
+        _ => {
+            if let Some(n) = swallowed(name) {
+                let _ = self.star()
+                let _ = self.spec()
+                while self.option().is_some() {}
+                for _ in 0..<n {
+                    let _ = self.arg()
+                    let _ = self.option()
+                }
+            } else if let Some(s) = sign(name) {
+                self.say(mut p, s)
+                // `\LaTeX{}` ends with nothing
+                if self.sees("\{}") { self.take(2) }
+            } else if let Some(m) = accent(name) {
+                let a = self.arg()
+                if a.starts_with("\\") { self.space() }
+                let on = if a == "\\i" { "i" } else if a == "\\j" { "j" } else { a }
+                let cs = on.chars()
+                if let Some(c) = cs.first() { self.say(mut p, joined(c, m) + cs.skip(1).join("")) }
+            } else if self.kind == Slides {
+                let _ = self.spec()
+            }
+        },
+    }
+    false
+}
+
+// A group that made a paragraph stand elsewhere ends it.
+fn flush_side(mut self: Reader, mut p: Pile) {
+    if let Some(m) = self.moods.last() && m.side != self.mood.side { self.flush(mut p) }
+}
+
+// Commands that hold something, some only on some steps of a slide.
+fn held(mut self: Reader, mut p: Pile, name: Str, f: Face, start: Int) {
+    let when = self.spec()
+    let on = self.on(when)
+    match name {
+        "textmd" => self.looks({ f with bold: false }),
+        "textup" => self.looks({ f with italic: false }),
+        "textrm" | "textsf" => self.looks({ f with typed: false }),
+        "textnormal" => self.looks({ f with bold: false, italic: false, typed: false, caps: false }),
+        "makebox" => {
+            while self.option().is_some() {}
+            self.looks(f)
+        },
+        "raisebox" | "scalebox" | "rotatebox" | "foreignlanguage" | "adjustbox" => {
+            let _ = self.option()
+            let _ = self.arg()
+            while self.option().is_some() {}
+            self.whole(mut p)
+        },
+        "resizebox" => {
+            let _ = self.star()
+            let _ = self.arg()
+            let _ = self.arg()
+            self.whole(mut p)
+        },
+        "parbox" => {
+            while self.option().is_some() {}
+            let w = part(measure(self.arg()))
+            let got = self.arg()
+            let inner = self.sub(got)
+            self.beside(mut p, w, inner, start)
+        },
+        "alert" => self.looks({ f with ink: if on { Some(self.theme.alert) } else { f.ink } }),
+        "structure" => self.looks({ f with ink: Some(self.theme.structure) }),
+        "alt" => {
+            let (a, b) = (self.arg(), self.arg())
+            self.over(if on { a } else { b })
+        },
+        "temporal" => {
+            let _ = self.arg()
+            let _ = self.arg()
+            let got = self.arg()
+            self.over(got)
+        },
+        "only" | "uncover" | "visible" | "onslide" | "action" | "invisible" => {
+            // without braces it is for all that follows
+            self.space()
+            if self.peek() != 123 { return }
+            let s = self.arg()
+            let when = when ?? (self.spec() ?? "")
+            if self.on(Some(when)) != (name == "invisible") { self.whole_of(mut p, s) }
+        },
+        _ => self.looks(f),
+    }
+}
+
+// What is in the braces that follow, which can be more than words.
+fn whole(mut self: Reader, mut p: Pile) {
+    let s = self.arg()
+    self.whole_of(mut p, s)
+}
+
+fn whole_of(mut self: Reader, mut p: Pile, s: Str) { self.over("\{" + s.trim() + "}") }
+
+fn include(mut self: Reader, mut p: Pile, file: Str, start: Int) {
+    if file == "" { return }
+    let names = if file.ends_with(".tex") { [file] } else { ["{file}.tex", file] }
+    for n in names {
+        if let Some(s) = self.files.get(n) {
+            // files can't hold each other without end
+            if self.sources.len() > 20 { return }
+            let s = s.replace("\r\n", "\n")
+            let own = match (s.index_of("\\begin\{document}"), s.index_of("\\end\{document}")) {
+                (Some(a), Some(b)) if a < b => s.slice(a + 16, b),
+                _ => s,
+            }
+            self.over(own)
+            return
+        }
+    }
+    self.needs.push(names[0])
+    if self.begun || !self.classed { self.put(mut p, Chip(names[0]), start) }
+}
+
+fn wide_of(bs: List[Block]) -> Float {
+    for b in bs {
+        if let Para(bits, _) = b {
+            for x in bits {
+                if let Sight(i) = x && i.wide != Own { return part(i.wide) }
+            }
+        }
+    }
+    0.48
+}
+
+fn address(s: Str) -> Str { s.trim().replace("\\%", "%").replace("\\#", "#").replace("\\_", "_").replace("\\&", "&").replace("\\~\{}", "~").replace("\n", "") }
+
+fn units(s: Str) -> Str {
+    let mut out = ""
+    let mut from = source(s)
+    while from.i < from.b.len() {
+        let name = from.command()
+        if name == "" {
+            out = out + s.slice(from.i, from.i + 1).replace("~", " ").replace(".", "·")
+            from.i = from.i + 1
+            continue
+        }
+        from.i = from.i + 1 + name.len()
+        out = out + (match name {
+            "kilo" => "k",
+            "mega" => "M",
+            "giga" => "G",
+            "tera" => "T",
+            "centi" => "c",
+            "milli" => "m",
+            "micro" => "µ",
+            "nano" => "n",
+            "pico" => "p",
+            "meter" | "metre" => "m",
+            "gram" => "g",
+            "kilogram" => "kg",
+            "second" => "s",
+            "minute" => "min",
+            "hour" => "h",
+            "ampere" => "A",
+            "kelvin" => "K",
+            "mole" => "mol",
+            "hertz" => "Hz",
+            "newton" => "N",
+            "joule" => "J",
+            "watt" => "W",
+            "volt" => "V",
+            "ohm" => "Ω",
+            "pascal" => "Pa",
+            "tesla" => "T",
+            "byte" => "B",
+            "bit" => "bit",
+            "percent" => "%",
+            "degree" => "°",
+            "celsius" | "degreeCelsius" => "°C",
+            "per" => "/",
+            "squared" => "²",
+            "cubed" => "³",
+            _ => name,
+        })
+    }
+    out
+}
+
+// Commands that only say how things are to be, and how much they are given.
+fn swallowed(name: Str) -> Option[Int] {
+    Some(match name {
+        "pagestyle" | "thispagestyle" | "pagenumbering" | "hypersetup" | "geometry" | "index" | "usetikzlibrary" | "tikzset" | "lstset" | "captionsetup" | "linespread" | "setlist" | "newlength" | "newif" | "hyphenation" | "enlargethispage" | "usefonttheme" | "useoutertheme" | "useinnertheme" | "setbeamersize" | "setbeamercovered" | "logo" | "keywords*" | "sisetup" | "fancyhead" | "fancyfoot" | "fancyhf" | "lhead" | "rhead" | "chead" | "lfoot" | "rfoot" | "cfoot" | "allowdisplaybreaks" | "includeonly" | "newtoggle" | "usemintedstyle" | "setminted" | "subjclass" | "tcbuselibrary" | "pgfplotsset" | "graphicspath*" | "hologo*" | "setmainfont" | "setsansfont" | "setmonofont" | "setmathfont" | "setstretch" | "AtBeginDocument" | "AtEndDocument" | "gls*" | "includepdf" | "todo" | "markboth*" | "markright" | "settowidth*" | "vphantom" | "hphantom" | "phantom" | "transfade" | "beamertemplatenavigationsymbolsempty*" | "providetoggle" | "microtypesetup" | "crefname*" | "SetKwInOut*" | "balance*" | "bibliographyunit*" | "PassOptionsToClass*" | "urlstyle" | "lstloadlanguages" => 1,
+        "setlength" | "addtolength" | "settowidth" | "setbeamerfont" | "markboth" | "PassOptionsToPackage" | "PassOptionsToClass" | "newcolumntype" | "lstdefinestyle" | "lstdefinelanguage" | "tcbset*" | "pgfdeclareimage" | "SetKwInOut" | "newtcolorbox" | "DeclareUnicodeCharacter" | "newtheoremstyle*" | "patchcmd*" | "addtobeamertemplate*" | "defbeamertemplate*" | "newfontfamily" | "addtocontents" => 2,
+        "crefname" | "Crefname" | "addcontentsline" | "addtobeamertemplate" | "DeclareFieldFormat*" => 3,
+        "titlespacing" => 4,
+        "titleformat" => 5,
+        "patchcmd" => 5,
+        "newtheoremstyle" => 9,
+        _ => { return None },
+    })
+}
+
+fn sign(name: Str) -> Option[Str] {
+    Some(match name {
+        "ldots" | "dots" | "textellipsis" => "…",
+        "LaTeX" => "LaTeX",
+        "TeX" => "TeX",
+        "LaTeXe" => "LaTeX 2ε",
+        "XeLaTeX" | "LuaLaTeX" | "pdfLaTeX" | "BibTeX" | "XeTeX" | "LuaTeX" | "pdfTeX" => name,
+        "S" => "§",
+        "P" => "¶",
+        "copyright" | "textcopyright" => "©",
+        "textregistered" => "®",
+        "texttrademark" => "™",
+        "pounds" | "textsterling" => "£",
+        "euro" | "texteuro" | "EUR" => "€",
+        "textdegree" | "degree" => "°",
+        "textbackslash" => "\\",
+        "textbar" => "|",
+        "textless" => "<",
+        "textgreater" => ">",
+        "textasciitilde" => "~",
+        "textasciicircum" => "^",
+        "textunderscore" => "_",
+        "textendash" => "–",
+        "textemdash" => "—",
+        "textbullet" => "•",
+        "textquotedblleft" | "lq" => "“",
+        "textquotedblright" | "rq" => "”",
+        "textquoteleft" => "‘",
+        "textquoteright" => "’",
+        "textquotesingle" => "'",
+        "textrightarrow" => "→",
+        "textleftarrow" => "←",
+        "texttimes" => "×",
+        "textmu" => "µ",
+        "textpm" => "±",
+        "slash" => "/",
+        "ss" => "ß",
+        "ae" => "æ",
+        "AE" => "Æ",
+        "oe" => "œ",
+        "OE" => "Œ",
+        "o" => "ø",
+        "O" => "Ø",
+        "aa" => "å",
+        "AA" => "Å",
+        "l" => "ł",
+        "L" => "Ł",
+        "i" => "ı",
+        "j" => "ȷ",
+        "dag" | "textdagger" => "†",
+        "ddag" => "‡",
+        "checkmark" | "cmark" => "✓",
+        "xmark" => "✗",
+        "qed" => "□",
+        "and" => ", ",
+        "eg" => "e.g.",
+        "ie" => "i.e.",
+        "guillemotleft" | "og" => "«",
+        "guillemotright" | "fg" => "»",
+        _ => { return None },
+    })
+}
+
+// The mark that goes on the letter after it.
+fn accent(name: Str) -> Option[Int] {
+    Some(match name {
+        "`" => 0x300,
+        "'" => 0x301,
+        "^" => 0x302,
+        "~" => 0x303,
+        "=" => 0x304,
+        "u" => 0x306,
+        "." => 0x307,
+        "\"" => 0x308,
+        "r" => 0x30a,
+        "H" => 0x30b,
+        "v" => 0x30c,
+        "c" => 0x327,
+        "k" => 0x328,
+        "d" => 0x323,
+        "b" => 0x331,
+        _ => { return None },
+    })
+}
+
+// A letter with its mark, as one where there is one.
+fn joined(c: Str, mark: Int) -> Str {
+    let all = [
+        (0x300, "AÀEÈIÌOÒUÙaàeèiìoòuù"),
+        (0x301, "AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýcćnńsśzź"),
+        (0x302, "AÂEÊIÎOÔUÛaâeêiîoôuû"),
+        (0x303, "AÃNÑOÕaãnñoõ"),
+        (0x308, "AÄEËIÏOÖUÜaäeëiïoöuüyÿ"),
+        (0x30a, "AÅaåuů"),
+        (0x30b, "OŐoőUŰuű"),
+        (0x30c, "CČcčSŠsšZŽzžRŘrřEĚeěnň"),
+        (0x327, "CÇcçSŞsş"),
+        (0x328, "aąeę"),
+        (0x306, "aăgğ"),
+        (0x304, "aāeēiīoōuū"),
+    ]
+    let Some((_, pairs)) = all.find(|p| p.0 == mark) else { return c + mark.to_char() }
+    match pairs.chars().chunks(2).find(|p| p[0] == c) {
+        Some(p) => p[1],
+        None => c + mark.to_char(),
+    }
+}
+
+// ---------- tests ----------
+
+fn blocks_of(s: Str) -> List[Block] { read(s, map()).chunks.map(|c| c.block) }
+
+// What blocks say, and what kind they are.
+fn told(b: Block) -> Str {
+    match b {
+        Para(x, _) => said(x),
+        Head(n, x) => "{text.repeat("#", n)} {said(x)}",
+        Display(s, n) => "[{s}]{n.join(",")}",
+        Items(all) => all.map(|i| "{match i.label {
+            Dot(_) => "-",
+            Said(x) => said(x),
+            Bare => "",
+        }} {i.blocks.map(|b| told(b)).join("/")}").join("; "),
+        Code(lang, s) => "`{lang} {s}`",
+        Table(g, _) => g.rows.map(|r| r.map(|c| said(c.bits)).join("|")).join(" / "),
+        Inset(x) => "> " + x.map(|b| told(b)).join("/"),
+        Card(t, x, _) => "<{said(t)}: {x.map(|b| told(b)).join("/")}>",
+        Columns(x) => x.map(|c| c.1.map(|b| told(b)).join("/")).join(" || "),
+        Line(n, x) => "{n} {said(x)}",
+        Rule => "---",
+        Room(_) => "",
+        Chip(s) => "?{s}",
+        Frame(s) => "\{{said(s.title)}: {s.blocks.map(|b| told(b)).join("/")}}",
+        Cut(_) | Mark(_) => panic("left over"),
+    }
+}
+
+fn tell(s: Str) -> List[Str] { blocks_of(s).map(|b| told(b)) }
+
+test "text" {
+    assert_eq(tell("One % not this\n  two---three ``x'' 5\\%\\\\\n~\n\nNext \\LaTeX\{} \\'etude \\c\{c}a na\\\"\\i ve"), ["One two—three “x” 5% \u{a0}", "Next LaTeX étude ça naïve"])
+    let [Para(bits, _)] = blocks_of("a \\textbf\{b \\emph\{c}} \{\\it d} \\texttt\{--x} \\foo\{e}") else { panic("no paragraph") }
+    let looks = bits.map(|b| match b {
+        Run(t, f) => "{t}{if f.bold { "*" } else { "" }}{if f.italic { "/" } else { "" }}{if f.typed { "`" } else { "" }}",
+        _ => "?",
+    })
+    assert_eq(looks, ["a ", "b *", "c*/", " ", "d/", " ", "--x`", " e"])
+}
+
+test "commands of its own" {
+    assert_eq(tell("\\newcommand\{\\hi}[2][you]\{Hi #1 and #2}\\hi\{me} \\hi[A]\{B}, \\def\\x#1\{<#1>}\\x\{\\x y}"), ["Hi you and me Hi A and B, <<y>>"])
+    assert_eq(tell("\\newcommand\\R\{\\mathbb R}\\newcommand\\n[1]\{|#1|}$\\n\{\\R x}$"), ["|\\mathbb R x|"])
+    assert_eq(tell("\\newenvironment\{big}[1]\{\\textbf\{#1:}}\{(end)}\\begin\{big}\{T}in\\end\{big}"), ["T:in(end)"])
+    // one that stands for itself comes to an end
+    assert(tell("\\def\\a\{\\a\\a}\\a").len() < 2)
+}
+
+test "numbers and what refers to them" {
+    let s = "\\documentclass\{article}\\newtheorem\{thm}\{Theorem}[section]\nnot seen\\begin\{document}\\section\{A}\\label\{a}\\subsection\{B}\\label\{b}\\section*\{C}\\begin\{thm}[N]\\label\{t}x\\end\{thm}\n\\begin\{equation}\\label\{e}x\\end\{equation}\\begin\{align}a&=b\\\\c&=d\\nonumber\\\\e&=f\\label\{g}\\end\{align} See \\ref\{a}, \\ref\{b}, \\autoref\{t}, \\eqref\{e}, \\cref\{g}, \\ref\{no}.\\end\{document} gone"
+    assert_eq(tell(s), ["## 1\u{a0}\u{a0}A", "### 1.1\u{a0}\u{a0}B", "## C", "Theorem 1.1 (N). x", "[x](1)", "[\\begin\{align}a&=b \\\\\nc&=d\\nonumber \\\\\ne&=f\\end\{align}](2),,(3)", "See 1, 1.1, Theorem\u{a0}1.1, (1), equation\u{a0}(3), ??."])
+}
+
+test "lists and tables" {
+    assert_eq(tell("\\begin\{enumerate}\\item a\\item[x] b\\begin\{itemize}\\item c\\end\{itemize}\\item d\\end\{enumerate}"), ["1. a; x b/- c; 2. d"])
+    assert_eq(tell("\\begin\{enumerate}[label=(\\roman*), start=3]\\item a\\end\{enumerate}\\begin\{description}\\item[T] a\\end\{description}"), ["(iii) a", " T a"])
+    let t = "\\begin\{tabular}\{|l*\{2}\{c|}p\{2cm}}\\hline a & b\\&c & \\multicolumn\{2}\{r}\{$x&y$} \\\\[2pt] \\cmidrule(lr)\{2-3} 1 & \\begin\{tabular}\{l}p\\\\q\\end\{tabular} & 3 \\\\ \\hline\\end\{tabular}"
+    assert_eq(tell(t), ["a|b&c|x&y / 1|p q|3"])
+    let [Table(g, _)] = blocks_of(t) else { panic("no table") }
+    assert_eq((g.cols.len(), g.bars, g.rules.map(|r| (r.0, r.1))), (4, [0, 2, 3], [(0, 0), (1, 1), (2, 0)]))
+}
+
+test "what is as it is written" {
+    assert_eq(tell("\\begin\{verbatim}\n\\a\{ % $\n\\end\{verbatim} \\verb|\\b%| \\begin\{lstlisting}[language=Go]\nx\n\\end\{lstlisting}"), ["` \\a\{ % $`", "\\b%", "`Go x`"])
+}
+
+test "other files, and what is cited" {
+    let s = "\\input\{one}\\cite\{b,a}\\bibliography\{r}"
+    let doc = read(s, map())
+    assert_eq(doc.needs, ["one.tex", "r.bib"])
+    let files = map([("one.tex", "In \\input\{two.tex}"), ("two.tex", "it."), ("r.bib", "@misc\{a, title=\{T}, author=\{X A}}@misc\{b, title=\{U}, author=\{X B}}@misc\{c, title=\{V}}")])
+    let doc = read(s, files)
+    assert_eq(doc.chunks.map(|c| told(c.block)), ["In it.[2, 1]", "## References", "[1] X A. T.; [2] X B. U."])
+    assert(doc.places.contains("@cite a"))
+    // a file that takes in itself comes to an end
+    let _ = read("\\input\{x}", map([("x.tex", "a \\input\{x}")]))
+}
+
+test "slides show their last step" {
+    let s = "\\documentclass[aspectratio=169]\{beamer}\\usetheme\{Madrid}\\begin\{document}\\section\{S}\n\\begin\{frame}\{A}\\only<1>\{x}\\only<2->\{y}\\pause z\\begin\{block}\{B}c\\end\{block}\\end\{frame}\n\\frame[plain]\{\\frametitle\{D}\\tableofcontents}\\end\{document}"
+    let doc = read(s, map())
+    assert_eq(doc.chunks.map(|c| (c.line, told(c.block))), [(1, "\{A: yz/<B: c>}"), (2, "\{D: - S}")])
+    assert(doc.slides && doc.theme.foot && doc.theme.ratio > 1.7)
+    let Frame(one) = doc.chunks[1].block else { panic("no slide") }
+    assert_eq((one.plain, one.number, one.of), (true, 2, 2))
+}
+
+test "columns, pictures and captions" {
+    let s = "\\graphicspath\{\{img/}}\\begin\{figure}\\begin\{minipage}\{.4\\textwidth}a\\end\{minipage}\\hfill\\begin\{minipage}\{5cm}b\\end\{minipage}\n\\includegraphics[width=3cm]\{p}\\caption\{C}\\label\{f}\\end\{figure} \\ref\{f}"
+    let doc = read(s, map())
+    assert_eq(doc.wants, ["p", "img/p"])
+    assert_eq(doc.chunks.map(|c| told(c.block)), ["a || b", "", "Figure 1: C", "1"])
+}
+
+test "lines go on" {
+    let doc = read("a\n\n\\section\{b}\nc\nd\n\n\\begin\{itemize}\n\\item e\n\\end\{itemize}\nf", map())
+    assert_eq(doc.chunks.map(|c| c.line), [0, 2, 3, 6, 9])
+}
+
+test "a formula by itself, far into the text" {
+    assert_eq(tell("Some words before it.\n\\begin\{quote}\nThen\n\\[ x \\]\nand $y$.\\end\{quote}"), ["Some words before it.", "> Then/[ x ]/and y."])
+    // one that has no end, and more in each other than anyone writes
+    let _ = read("a \\[ b", map())
+    let _ = read(text.repeat("\\begin\{quote}", 20000), map())
+    let _ = read(text.repeat("\\textbf\{", 20000), map())
+}

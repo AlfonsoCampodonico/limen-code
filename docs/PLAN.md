@@ -65,6 +65,7 @@ to the reader of `.git`.
 17. Who last changed each line of a file.
 18. Terminals: the user's own shell under the text.
 19. Sessions of Claude Code in the window, with what they ask.
+20. LaTeX and Beamer as a page, read by the app itself.
 
 ## Next
 

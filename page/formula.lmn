@@ -9,6 +9,8 @@ pub struct Style {
     pub size: Float,
     // on a line of its own, with room for limits and tall fractions
     pub open: Bool,
+    // in the fixed-width font, as notes are
+    pub code: Bool,
     pub ink: ui.Ink,
 }
 
@@ -22,9 +24,9 @@ fn small(st: Style) -> Style { { st with size: marks.larger(st.size * 0.7, 7.0),
 pub fn set(t: math.Tex, st: Style) -> marks.Box {
     let size = st.size
     match t {
-        math.Sign(s, _, face) => letters(s, look(face), st),
-        math.Words(s, face) => letters(s, look(face), st),
-        math.Name(s, _) => letters(s, marks.typed(), st),
+        math.Sign(s, _, face) => letters(s, look(face, st.code), st),
+        math.Words(s, face) => letters(s, look(face, st.code), st),
+        math.Name(s, _) => letters(s, look(math.Upright, st.code), st),
         math.Large(s, _) => large(s, st),
         math.Group(xs) => line(xs, st),
         math.Space(em) => marks.space(em * size),
@@ -48,12 +50,13 @@ pub fn set(t: math.Tex, st: Style) -> marks.Box {
     }
 }
 
-fn look(f: math.Face) -> marks.Look {
+// In the page's own letters, so that a formula is of it.
+fn look(f: math.Face, code: Bool) -> marks.Look {
+    let own = if code { marks.typed() } else { marks.plain() }
     match f {
-        // in the notes' own letters, so that a formula is of the page
-        math.Upright => marks.typed(),
-        math.Slanted => { marks.typed() with italic: true },
-        math.Heavy => { marks.typed() with bold: true },
+        math.Upright => own,
+        math.Slanted => { own with italic: true },
+        math.Heavy => { own with bold: true },
         math.Typed => marks.typed(),
     }
 }
@@ -144,6 +147,36 @@ fn line(xs: List[math.Tex], st: Style) -> marks.Box {
         had = Some(k)
     }
     { b with width: at }
+}
+
+// A formula in the pieces that it may be broken in: after a sign that stands
+// between two others.
+pub fn pieces(t: math.Tex, st: Style) -> List[marks.Box] {
+    let math.Group(xs) = t else { return [set(t, st)] }
+    let mut out: List[marks.Box] = []
+    let mut some: List[math.Tex] = []
+    let mut last: Option[Class] = None
+    for x in xs {
+        if let Some(k) = last && holds(Some(k)) == false && (k == Kind(math.Relation) || k == Kind(math.Binary)) && some.len() > 1 {
+            let mut b = line(some, st)
+            // the space that the sign has after it
+            b.width = b.width + between(k, Kind(math.Ord)) * st.size
+            out.push(b)
+            some = []
+        }
+        if let math.Space(_) = x {} else { last = Some(class(x)) }
+        some.push(x)
+    }
+    if !some.is_empty() { out.push(line(some, st)) }
+    out
+}
+
+// The lines that the rows of a formula stand on, from the one it is set on.
+pub fn stands(t: math.Tex, st: Style) -> List[Float] {
+    match t {
+        math.Rows(rows, sides) => rows_of(rows, sides, st).1,
+        _ => [0.0],
+    }
 }
 
 // Whether a sign such as + after this stands between two things.
@@ -340,7 +373,9 @@ fn fenced(open: Str, xs: List[math.Tex], close: Str, st: Style) -> marks.Box {
     out
 }
 
-fn grid(rows: List[List[math.Tex]], sides: Str, st: Style) -> marks.Box {
+fn grid(rows: List[List[math.Tex]], sides: Str, st: Style) -> marks.Box { rows_of(rows, sides, st).0 }
+
+fn rows_of(rows: List[List[math.Tex]], sides: Str, st: Style) -> (marks.Box, List[Float]) {
     let size = st.size
     let pairs = sides == "rl"
     let cells = rows.map(|r| r.map(|t| set(t, { st with open: st.open && pairs })))
@@ -387,7 +422,7 @@ fn grid(rows: List[List[math.Tex]], sides: Str, st: Style) -> marks.Box {
             marks.put(mut out, b, x, placed[i] + shift)
         }
     }
-    { out with up: -shift, down: foot + shift, width: at }
+    ({ out with up: -shift, down: foot + shift, width: at }, placed.map(|y| y + shift))
 }
 
 fn accent(name: Str, x: math.Tex, st: Style) -> marks.Box {
@@ -459,7 +494,7 @@ fn labelled(x: math.Tex, over: Option[math.Tex], under: Option[math.Tex], brace:
     stacked(base, over.map(|t| set(t, part)), under.map(|t| set(t, part)), gap)
 }
 
-fn try(s: Str) -> marks.Box { set(math.parse(s), Style { fonts: fonts.load(), size: 20.0, open: true, ink: ui.Plain }) }
+fn try(s: Str) -> marks.Box { set(math.parse(s), Style { fonts: fonts.load(), size: 20.0, open: true, code: true, ink: ui.Plain }) }
 
 test "a fraction is taller than its parts" {
     let (x, f) = (try("x"), try("\\frac\{x}\{y}"))
@@ -480,7 +515,7 @@ test "signs grow with what they hold" {
 }
 
 test "limits go over and under on a line of their own" {
-    let inline = |s: Str| set(math.parse(s), Style { fonts: fonts.load(), size: 20.0, open: false, ink: ui.Plain })
+    let inline = |s: Str| set(math.parse(s), Style { fonts: fonts.load(), size: 20.0, open: false, code: true, ink: ui.Plain })
     assert(try("\\sum_\{i=1}^n").width < inline("\\sum_\{i=1}^n").width * 1.2)
     assert(try("\\sum_\{i=1}^n").down > inline("\\sum_\{i=1}^n").down)
     assert(try("\\overbrace\{a+b}^\{n}").up > try("a+b").up + 10.0)

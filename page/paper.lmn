@@ -1,0 +1,613 @@
+// A document of LaTeX as a page: a paper as one long sheet, and Beamer's
+// slides one under the other, each at its last step.
+use draw
+use md/blocks
+use md/math
+use page/fonts
+use page/formula
+use page/layout
+use page/marks
+use tex/inks
+use tex/reader
+use ui
+
+// What blocks are laid out with.
+struct Set {
+    paper: layout.Paper,
+    size: Float,
+    ink: ui.Ink,
+    bold: Bool,
+    // how tall a line is to its letters, and the room between blocks
+    lead: Float,
+    gap: Float,
+    // for slides
+    theme: Option[reader.Theme],
+    // how tall a page is to a line's width, for pictures as tall as a part of it
+    tall: Float,
+    depth: Int,
+}
+
+fn rgb(c: inks.Rgb) -> ui.Ink { ui.Rgb(c.0, c.1, c.2) }
+
+// A colour that is said, on the page itself, whose ground may be dark: the
+// window's own that is nearest, which can be read on it.
+fn shade(c: inks.Rgb) -> ui.Ink {
+    let (r, g, b) = c
+    let (most, least) = (r.max(g).max(b), r.min(g).min(b))
+    if most - least < 40 {
+        return if most < 70 { ui.Plain } else { ui.Faint }
+    }
+    let turn = (match most {
+        m if m == r => (g - b).to_float() / (most - least).to_float(),
+        m if m == g => 2.0 + (b - r).to_float() / (most - least).to_float(),
+        _ => 4.0 + (r - g).to_float() / (most - least).to_float(),
+    }) * 60.0
+    match turn {
+        t if t < -45.0 => ui.Pink,
+        t if t < 16.0 => ui.Red,
+        t if t < 45.0 => ui.Orange,
+        t if t < 70.0 => ui.Yellow,
+        t if t < 160.0 => ui.Green,
+        t if t < 195.0 => ui.Teal,
+        t if t < 250.0 => ui.Blue,
+        t if t < 290.0 => ui.Purple,
+        _ => ui.Pink,
+    }
+}
+
+// The ink of text on a ground of its own.
+fn on(ground: inks.Rgb) -> ui.Ink {
+    if inks.dark(ground) { ui.Rgb(255, 255, 255) } else { ui.Rgb(20, 20, 20) }
+}
+
+// A point of paper in points of the page.
+fn point(st: Set) -> Float { st.size / 10.0 }
+
+fn pen(st: Set, f: reader.Face) -> layout.Pen {
+    let look = marks.Look { bold: f.bold || st.bold, italic: f.italic, code: f.typed }
+    let to = if f.to == "" { None } else if f.to.starts_with("#") { Some(layout.Note("", f.to.slice(1, f.to.len()))) } else { Some(layout.Web(f.to)) }
+    let ink = match f.ink {
+        // where the ground is known, it is as it is said
+        Some(c) => if st.theme.is_some() || st.ink != ui.Plain || f.ground.is_some() { rgb(c) } else { shade(c) },
+        None => if let Some(c) = f.ground { on(c) } else if to.is_some() { ui.Blue } else { st.ink },
+    }
+    { layout.pen(st.paper) with look: look, size: st.size * f.size * (if f.typed { 0.9 } else { 1.0 }), ink: ink, struck: f.struck, under: f.under, ground: f.ground.map(|c| rgb(c)), to: to }
+}
+
+// How wide the spaces are that have a width of their own, in ems.
+fn room(c: Str) -> Option[Float] {
+    match c {
+        " " => Some(1.0),
+        " " => Some(0.5),
+        " " => Some(0.18),
+        _ => None,
+    }
+}
+
+fn words(st: Set, s: Str, f: reader.Face, width: Float, mut out: List[layout.Bit]) {
+    let at = pen(st, f)
+    let from = out.len()
+    let mut held = ""
+    if s.contains("\u{2003}") || s.contains("\u{2002}") || s.contains("\u{202f}") {
+        for c in s.chars() {
+            if let Some(w) = room(c) {
+                if held != "" { layout.text(st.paper, held, at, width, mut out) }
+                held = ""
+                out.push(layout.Piece(marks.space(w * at.size), at))
+            } else {
+                held = held + c
+            }
+        }
+    } else {
+        held = s
+    }
+    if held != "" { layout.text(st.paper, held, at, width, mut out) }
+    if f.up == 0.0 { return }
+    let by = f.up * at.size
+    for i in from..<out.len() {
+        if let layout.Piece(b, x) = out[i] { out[i] = layout.Piece({ b with up: b.up + by, down: marks.larger(b.down - by, 0.0), marks: b.marks.map(|m| marks.moved(m, 0.0, -by)) }, x) }
+    }
+}
+
+// A picture as wide as is asked, but no wider than there is room.
+fn sight(st: Set, i: reader.Image, width: Float) -> marks.Box {
+    let found = i.names.flat_map(|n| match st.paper.photos.get(n) {
+        Some(p) if p.width > 0.0 && p.height > 0.0 => [p],
+        _ => [],
+    })
+    let Some(p) = found.first() else { return layout.chip(st.paper, i.names[0], st.size * 0.9) }
+    let ratio = p.height / p.width
+    let asked = |w: reader.Wide, whole: Float| match w {
+        reader.Part(x) => Some(x * whole),
+        reader.Points(x) => Some(x * point(st)),
+        reader.Own => None,
+    }
+    let (w, h) = (asked(i.wide, width), asked(i.tall, width * st.tall))
+    let mut wide = match (w, h) {
+        (Some(w), Some(h)) => marks.smaller(w, h / ratio),
+        (Some(w), None) => w,
+        (None, Some(h)) => h / ratio,
+        (None, None) => p.width * i.scale * point(st),
+    }
+    wide = marks.larger(marks.smaller(wide, width), 1.0)
+    marks.Box { width: wide, up: wide * ratio, down: 0.0, marks: [marks.Shot(0.0, -wide * ratio, wide, wide * ratio, p)] }
+}
+
+fn style(st: Set, size: Float, open: Bool, ink: ui.Ink) -> formula.Style { formula.Style { fonts: st.paper.fonts, size, open, code: false, ink } }
+
+fn bits(st: Set, xs: List[reader.Bit], width: Float) -> List[layout.Bit] {
+    let mut out: List[layout.Bit] = []
+    for x in xs {
+        match x {
+            reader.Run(s, f) => words(st, s, f, width, mut out),
+            reader.Maths(s, f) => {
+                let at = pen(st, f)
+                let how = style(st, at.size, false, at.ink)
+                for (i, b) in formula.pieces(math.parse(s), how).with_index() {
+                    if i > 0 { out.push(layout.Gap(0.0, at)) }
+                    out.push(layout.Piece(b, at))
+                }
+            },
+            reader.Sight(i) => out.push(layout.Piece(sight(st, i, width), layout.pen(st.paper))),
+            reader.Fill => out.push(layout.Stretch),
+            reader.End => out.push(layout.End),
+        }
+    }
+    out
+}
+
+fn side(s: reader.Side) -> blocks.Side {
+    match s {
+        reader.Full | reader.Left => blocks.Left,
+        reader.Middle => blocks.Middle,
+        reader.Right => blocks.Right,
+    }
+}
+
+fn para(st: Set, xs: List[reader.Bit], at: reader.Side, width: Float) -> layout.Flow {
+    // lines are as far apart as their letters are tall
+    let mut most = 0.0
+    for x in xs {
+        if let reader.Run(_, f) | reader.Maths(_, f) = x { most = marks.larger(most, f.size) }
+    }
+    let size = st.size * (if most == 0.0 { 1.0 } else { most })
+    layout.wrapped(st.paper, bits(st, xs, width), width, side(at), size, st.lead, at == reader.Full)
+}
+
+fn heading(level: Int) -> Float { [1.9, 1.75, 1.35, 1.15, 1.0].get(level) ?? 1.0 }
+
+// ---------- blocks ----------
+
+fn column(st: Set, bs: List[reader.Block], width: Float) -> layout.Flow {
+    let mut out = layout.nothing()
+    let mut gap = 0.0
+    for b in bs {
+        if let reader.Room(h) = b {
+            out.height = out.height + h * st.size
+            continue
+        }
+        let one = block(st, b, width)
+        if out.first == 0.0 { out.first = out.height + gap + one.first }
+        layout.add(mut out, one, 0.0, out.height + gap)
+        out.height = out.height + gap + one.height
+        gap = st.gap * st.size
+    }
+    out
+}
+
+fn structure(st: Set) -> ui.Ink {
+    match st.theme {
+        Some(t) => rgb(t.structure),
+        None => ui.Faint,
+    }
+}
+
+fn block(st: Set, b: reader.Block, width: Float) -> layout.Flow {
+    let size = st.size
+    match b {
+        reader.Para(xs, at) => para(st, xs, at, width),
+        reader.Head(n, xs) => para({ st with size: size * heading(n), bold: true, lead: 1.3 }, xs, reader.Left, width),
+        reader.Display(s, numbers) => display(st, s, numbers, width),
+        reader.Items(items) => list(st, items, width),
+        reader.Code(lang, s) => layout.code(st.paper, s, lang, size * 0.85, width),
+        reader.Table(g, at) => table(st, g, at, width),
+        reader.Inset(inner) => {
+            let pad = marks.smaller(size * 1.8, width * 0.08)
+            let one = column(st, inner, width - pad * 2.0)
+            let mut out = { layout.nothing() with height: one.height, first: one.first }
+            layout.add(mut out, one, pad, 0.0)
+            out
+        },
+        reader.Card(title, inner, ink) => card(st, title, inner, ink, width),
+        reader.Columns(cols) => columns(st, cols, width),
+        reader.Line(n, xs) => {
+            let pad = size * 1.5 * n.to_float()
+            let one = para({ st with lead: 1.3 }, xs, reader.Left, width - pad)
+            let mut out = { layout.nothing() with height: one.height, first: one.first }
+            layout.add(mut out, one, pad, 0.0)
+            out
+        },
+        reader.Rule => { layout.nothing() with height: size * 0.6, first: size * 0.3, marks: [marks.Patch(0.0, size * 0.3, width, 1.0, layout.hair())] },
+        reader.Room(h) => { layout.nothing() with height: h * size },
+        reader.Chip(s) => layout.wrapped(st.paper, [layout.Piece(layout.chip(st.paper, s, size * 0.9), layout.pen(st.paper))], width, blocks.Middle, size),
+        reader.Frame(s) => match st.theme {
+            Some(t) => slide(st, t, s, ("", "", ""), width),
+            None => column(st, s.blocks, width),
+        },
+        reader.Cut(_) | reader.Mark(_) => layout.nothing(),
+    }
+}
+
+fn display(st: Set, s: Str, numbers: List[Str], width: Float) -> layout.Flow {
+    let tree = math.parse(s)
+    let look = marks.plain()
+    let own = numbers.map(|n| st.paper.fonts.width(n, st.size, look)).fold(0.0, |a, b| marks.larger(a, b))
+    let free = width - (if own > 0.0 { own + st.size } else { 0.0 })
+    let mut how = style(st, st.size, true, st.ink)
+    let mut b = formula.set(tree, how)
+    // one wider than the page is made to fit
+    if b.width > free {
+        how = style(st, marks.larger(st.size * free / b.width, st.size * 0.45), true, st.ink)
+        b = formula.set(tree, how)
+    }
+    let pad = st.size * (if st.theme.is_some() { 0.2 } else { 0.3 })
+    let base = pad + marks.larger(b.up, st.size * 0.7)
+    // in the middle of the page, if its number leaves it that
+    let middle = (width - b.width) / 2.0
+    let x = marks.larger(if middle + b.width > free { free - b.width } else { middle }, 0.0)
+    let mut out = { layout.nothing() with height: base + b.down + pad, first: base }
+    for m in b.marks { out.marks.push(marks.moved(m, x, base)) }
+    let stands = if numbers.len() > 1 { formula.stands(tree, how) } else { [0.0] }
+    for (i, n) in numbers.with_index() {
+        if n == "" { continue }
+        out.marks.push(marks.Glyphs(width - st.paper.fonts.width(n, st.size, look), base + (stands.get(i) ?? 0.0), n, st.size, look, st.ink))
+    }
+    out
+}
+
+fn list(st: Set, items: List[reader.Item], width: Float) -> layout.Flow {
+    let size = st.size
+    let labels = items.map(|i| match i.label {
+        reader.Said(xs) => layout.wrapped(st.paper, bits(st, xs, width), width, blocks.Left, size, st.lead),
+        _ => layout.nothing(),
+    })
+    let wide = |xs: List[reader.Bit]| layout.wants(bits(st, xs, width)).0
+    let widths = items.map(|i| match i.label {
+        reader.Said(xs) => wide(xs),
+        _ => 0.0,
+    })
+    let most = widths.fold(0.0, |a, b| marks.larger(a, b))
+    let pad = marks.smaller(marks.larger(size * 1.7, most + size * 0.9), width * 0.4)
+    let mut out = layout.nothing()
+    for (i, item) in items.with_index() {
+        if i > 0 {
+            out.height = out.height + size * (if st.theme.is_some() { 0.35 } else { 0.2 })
+        }
+        let body = column({ st with gap: st.gap * 0.6, depth: st.depth + 1 }, item.blocks, width - pad)
+        let first = if body.first > 0.0 { body.first } else { size }
+        if i == 0 { out.first = first }
+        let y = out.height + first
+        match item.label {
+            reader.Dot(n) => {
+                let (x, dot) = (pad - size * 0.85, y - size * 0.28)
+                let ink = structure(st)
+                match n % 3 {
+                    // on slides, those further in are smaller
+                    1 if st.theme.is_some() => out.marks.push(marks.Dot(x, dot, size * 0.12, ink)),
+                    0 => out.marks.push(marks.Dot(x, dot, size * 0.17, ink)),
+                    1 => out.marks.push(marks.Circle(x, dot, size * 0.15, 1.0, ink)),
+                    _ => out.marks.push(marks.Patch(x - size * 0.13, dot - size * 0.13, size * 0.26, size * 0.26, ink)),
+                }
+            },
+            reader.Said(_) => layout.add(mut out, labels[i], marks.larger(pad - size * 0.45 - widths[i], 0.0), y - labels[i].first),
+            reader.Bare => {},
+        }
+        layout.add(mut out, body, pad, out.height)
+        out.height = out.height + marks.larger(body.height, size * st.lead)
+    }
+    out
+}
+
+fn card(st: Set, title: List[reader.Bit], inner: List[reader.Block], ink: Option[inks.Rgb], width: Float) -> layout.Flow {
+    let size = st.size
+    let own = match (ink, st.theme) {
+        (Some(c), _) => c,
+        (None, Some(t)) => t.structure,
+        (None, None) => (90, 100, 120),
+    }
+    let filled = st.theme.map(|t| t.boxes) ?? true
+    let pad = if filled { size * 0.7 } else { 0.0 }
+    let body = column(st, inner, width - pad * 2.0)
+    let mut out = layout.nothing()
+    let mut y = 0.0
+    if !title.is_empty() {
+        let head = para({ st with size: size * 1.08, ink: if filled { ui.Rgb(255, 255, 255) } else { rgb(own) }, bold: st.theme.is_none() }, title, reader.Left, width - pad * 2.0)
+        let h = head.height + pad * 0.5
+        if filled { out.marks.push(marks.Patch(0.0, 0.0, width, h, rgb(own))) }
+        layout.add(mut out, head, pad, pad * 0.25)
+        out.first = head.first + pad * 0.25
+        y = h
+    } else {
+        out.first = body.first + pad * 0.6
+    }
+    let h = body.height + pad * 1.2
+    if filled {
+        out.marks.push(marks.Patch(0.0, y, width, h, ui.Sheer(rgb(own), 0.1)))
+        if title.is_empty() { out.marks.push(marks.Line([(0.5, 0.5), (width - 0.5, 0.5), (width - 0.5, h - 0.5), (0.5, h - 0.5), (0.5, 0.5)], 1.0, ui.Sheer(rgb(own), 0.6))) }
+    }
+    layout.add(mut out, body, pad, y + pad * 0.6)
+    out.height = y + h
+    out
+}
+
+fn columns(st: Set, cols: List[(Float, List[reader.Block])], width: Float) -> layout.Flow {
+    let n = cols.len().to_float()
+    let least = st.size * 1.0
+    let sum = cols.fold(0.0, |a, c| a + c.0)
+    let room = width - least * (n - 1.0)
+    // no wider together than the page
+    let k = if sum * width > room { room / (sum * width) } else { 1.0 }
+    let gap = if cols.len() > 1 { (width - sum * width * k) / (n - 1.0) } else { 0.0 }
+    // what is not wide enough to fill the page stands in its middle
+    let wide = gap > width * 0.12
+    let gap = if wide { width * 0.05 } else { gap }
+    let used = sum * width * k + gap * (n - 1.0)
+    let mut x = if wide || cols.len() == 1 { marks.larger((width - used) / 2.0, 0.0) } else { 0.0 }
+    let all = cols.map(|c| column(st, c.1, c.0 * width * k))
+    let height = all.fold(0.0, |h, c| marks.larger(h, c.height))
+    let mut out = { layout.nothing() with height: height }
+    for (i, one) in all.with_index() {
+        let y = if st.theme.is_some() { (height - one.height) / 2.0 } else { 0.0 }
+        if i == 0 { out.first = y + one.first }
+        layout.add(mut out, one, x, y)
+        x = x + cols[i].0 * width * k + gap
+    }
+    out
+}
+
+// ---------- tables ----------
+
+fn table(st: Set, g: reader.Grid, at: reader.Side, width: Float) -> layout.Flow {
+    let size = st.size
+    let pad = size * 0.55
+    let n = g.cols.len()
+    let whole = marks.larger(width - pad * 2.0 * n.to_float(), size * n.to_float())
+    let fixed = g.cols.map(|c| match c.wide {
+        reader.Part(x) if x > 0.0 => Some(x * width),
+        reader.Points(x) => Some(x * point(st)),
+        _ => None,
+    })
+    let free = g.cols.map(|c| c.wide == reader.Part(0.0))
+    let own = g.rows.map(|r| r.map(|c| layout.wants(bits(st, c.bits, whole))))
+    let mut most = fixed.map(|f| f ?? (size * 0.5))
+    let mut least = fixed.map(|f| f ?? (size * 0.5))
+    for spans in [false, true] {
+        for (i, r) in g.rows.with_index() {
+            let mut c = 0
+            for (k, cell) in r.with_index() {
+                let to = (c + cell.span).min(n)
+                if (cell.span > 1) == spans && c < n {
+                    let had = (c..<to).map(|x| most[x]).fold(0.0, |a, b| a + b) + pad * 2.0 * (to - c - 1).to_float()
+                    let more = own[i][k].0 - had
+                    // the last that is not said to be so wide has what is missing
+                    if more > 0.0 && let Some(x) = (c..<to).map(|x| x).reverse().find(|x| fixed[x].is_none()) {
+                        most[x] = most[x] + more
+                        if !spans { least[x] = marks.larger(least[x], own[i][k].1) }
+                    }
+                }
+                c = c + cell.span
+            }
+        }
+    }
+    let sum = |xs: List[Float]| xs.fold(0.0, |a, b| a + b)
+    // columns that share what is left
+    let shares = free.count(|f| f)
+    if shares > 0 {
+        let rest = whole - sum(most.with_index().filter(|m| !free[m.0]).map(|m| m.1))
+        for c in 0..<n {
+            if free[c] { most[c] = marks.larger(rest / shares.to_float(), size * 2.0) }
+        }
+    }
+    let all = sum(most)
+    if all > whole * 1.001 {
+        // a little too wide, it is made smaller; more than that, its cells have more lines
+        let k = width / (all + pad * 2.0 * n.to_float())
+        if k > 0.72 && st.depth < 100 { return table({ st with size: size * k * 0.99, depth: 100 }, g, at, width) }
+        let floor = sum(least)
+        most = if floor >= whole { least.map(|w| w * whole / floor) } else { most.zip(least).map(|w| w.1 + (w.0 - w.1) * (whole - floor) / (all - floor)) }
+    }
+    let total = sum(most) + pad * 2.0 * n.to_float()
+    let left = match at {
+        reader.Middle => marks.larger((width - total) / 2.0, 0.0),
+        reader.Right => marks.larger(width - total, 0.0),
+        _ => 0.0,
+    }
+    let mut starts = [left]
+    for w in most { starts.push(starts[starts.len() - 1] + w + pad * 2.0) }
+    let mut out = layout.nothing()
+    let mut tops = [size * 0.1]
+    for r in g.rows {
+        let top = tops[tops.len() - 1]
+        let mut c = 0
+        let mut cells: List[(Int, Int, layout.Flow, reader.Cell)] = []
+        for cell in r {
+            if c >= n { break }
+            let to = (c + cell.span).min(n)
+            let w = starts[to] - starts[c] - pad * 2.0
+            let own = if let Some(g) = cell.ground { { st with ink: on(g) } } else { st }
+            cells.push((c, to, layout.wrapped(st.paper, bits(own, cell.bits, w), w + 0.5, side(cell.side ?? g.cols[c].side), size, 1.3), cell))
+            c = to
+        }
+        let first = cells.fold(size, |a, c| marks.larger(a, c.2.first))
+        let height = cells.fold(size * 1.3, |a, c| marks.larger(a, c.2.height + first - c.2.first)) + size * 0.25
+        for (from, to, one, cell) in cells {
+            if let Some(c) = cell.ground { out.marks.push(marks.Patch(starts[from], top, starts[to] - starts[from], height, rgb(c))) }
+            layout.add(mut out, one, starts[from] + pad, top + size * 0.12 + first - one.first)
+        }
+        if tops.len() == 1 { out.first = top + size * 0.12 + first }
+        for b in g.bars {
+            // not through a cell of many columns
+            if b <= n && !cells.any(|c| c.0 < b && b < c.1) { out.marks.push(marks.Patch(starts[b] - 0.5, top, 1.0, height, st.ink)) }
+        }
+        tops.push(top + height)
+    }
+    for (row, from, to, thick) in g.rules {
+        let (a, b) = (from.max(0).min(n), to.min(n))
+        if a >= b { continue }
+        // one that is not all the way leaves its neighbour some room
+        let trim = if from == 0 && to >= n { 0.0 } else { pad * 0.4 }
+        out.marks.push(marks.Patch(starts[a] + trim, tops[row.min(tops.len() - 1)] - thick / 2.0, starts[b] - starts[a] - trim * 2.0, thick, st.ink))
+    }
+    out.height = tops[tops.len() - 1] + size * 0.15
+    out
+}
+
+// ---------- slides ----------
+
+// What is drawn on a slide has that slide's colours, not the window's.
+fn fixed(m: marks.Mark, t: reader.Theme) -> marks.Mark {
+    let own = |i: ui.Ink| match i {
+        ui.Plain => rgb(t.text),
+        ui.Faint => rgb(inks.mix(t.text, t.ground, 55.0)),
+        ui.Paper => rgb(t.ground),
+        ui.Blue => ui.Rgb(20, 80, 200),
+        _ => i,
+    }
+    match m {
+        marks.Glyphs(x, y, s, size, look, i) => marks.Glyphs(x, y, s, size, look, own(i)),
+        marks.Line(p, w, i) => marks.Line(p, w, own(i)),
+        marks.Patch(x, y, w, h, i) => marks.Patch(x, y, w, h, own(i)),
+        marks.Dot(x, y, r, i) => marks.Dot(x, y, r, own(i)),
+        marks.Circle(x, y, r, w, i) => marks.Circle(x, y, r, w, own(i)),
+        marks.Area(p, i) => marks.Area(p, own(i)),
+        _ => m,
+    }
+}
+
+fn slide(st: Set, t: reader.Theme, s: reader.Slide, foot: (Str, Str, Str), width: Float) -> layout.Flow {
+    // the paper is 12.8 cm wide, or 16 if it is a wide one
+    let point = width / (if t.ratio > 1.45 { 455.0 } else { 364.0 })
+    let height = width / t.ratio
+    let t = if s.loud { { t with ground: t.structure, text: (255, 255, 255), title: (255, 255, 255), bar: None } } else { t }
+    let edge = 24.0 * point
+    let base = Set { paper: st.paper, size: 10.4 * point, ink: ui.Plain, bold: false, lead: 1.3, gap: 0.6, theme: Some(t), tall: 1.0 / t.ratio * 0.95, depth: 0 }
+    let mut out = { layout.nothing() with height: height }
+    let mut top = 14.0 * point
+    let mut bottom = height - 12.0 * point
+    if !s.title.is_empty() {
+        let head = para({ base with size: 14.0 * point, ink: rgb(t.title), bold: t.bold, lead: 1.2 }, s.title, reader.Left, width - edge)
+        let sub = if s.subtitle.is_empty() { layout.nothing() } else { para({ base with ink: rgb(t.title), size: 10.0 * point }, s.subtitle, reader.Left, width - edge) }
+        let pad = if t.bar.is_some() { 5.0 * point } else { 8.0 * point }
+        let h = head.height + sub.height + pad * 2.0
+        if let Some(c) = t.bar { out.marks.push(marks.Patch(0.0, 0.0, width, h, rgb(c))) }
+        layout.add(mut out, head, edge / 2.0, pad)
+        layout.add(mut out, sub, edge / 2.0, pad + head.height)
+        top = h + 4.0 * point
+    }
+    let small = base.size * 0.62
+    let says = |x: Float, text: Str, ink: ui.Ink| {
+        let w = st.paper.fonts.width(text, small, marks.plain())
+        marks.Glyphs(x - w / 2.0, height - 3.8 * point, text, small, marks.plain(), ink)
+    }
+    if t.foot && !s.plain {
+        let h = 11.0 * point
+        let third = width / 3.0
+        let dark = inks.mix(t.structure, (0, 0, 0), 60.0)
+        for (i, c) in [dark, inks.mix(t.structure, (0, 0, 0), 80.0), t.structure].with_index() { out.marks.push(marks.Patch(third * i.to_float(), height - h, third + 0.5, h, rgb(c))) }
+        let fits = |text: Str| {
+            let mut cs = text.chars()
+            if st.paper.fonts.width(text, small, marks.plain()) < third * 0.94 { return text }
+            while !cs.is_empty() && st.paper.fonts.width(cs.join("") + "…", small, marks.plain()) > third * 0.94 { cs = cs.take(cs.len() - 1) }
+            cs.join("") + "…"
+        }
+        let white = ui.Rgb(255, 255, 255)
+        out.marks.push(says(third * 0.5, fits(foot.0), white))
+        out.marks.push(says(third * 1.5, fits(foot.1), white))
+        out.marks.push(says(third * 2.5, fits((if foot.2 == "" { "" } else { foot.2 + "   " }) + "{s.number} / {s.of}"), white))
+        bottom = height - h - 4.0 * point
+    } else if !s.plain && !s.loud {
+        out.marks.push(says(width - 14.0 * point, "{s.number}", ui.Faint))
+    }
+    // what is too much for the slide is made to fit
+    let free = bottom - top
+    let mut own = base
+    if s.loud { own = { own with size: base.size * 1.3, bold: true } }
+    let blocks = if s.loud {
+        s.blocks.map(|b| if let reader.Para(x, _) = b { reader.Para(x, reader.Middle) } else { b })
+    } else { s.blocks }
+    let mut body = column(own, blocks, width - edge * 2.0)
+    let mut turns = 0
+    while body.height > free && turns < 6 {
+        let k = free / body.height
+        // words that are smaller also take fewer lines
+        own = { own with size: own.size * (if k > 0.94 { 0.96 } else { marks.larger(k.sqrt(), 0.6) }) }
+        body = column(own, blocks, width - edge * 2.0)
+        turns = turns + 1
+    }
+    let y = if s.top || body.height > free { top } else { top + (free - body.height) / 2.0 }
+    out.first = y + body.first
+    layout.add(mut out, body, edge, y)
+    out.marks = [marks.Patch(0.0, 0.0, width, height, ui.Paper)] + out.marks
+    out.marks = out.marks.map(|m| fixed(m, t))
+    out.marks.push(marks.Line([(0.0, 0.0), (width, 0.0), (width, height), (0.0, height), (0.0, 0.0)], 1.0, ui.Sheer(ui.Grey, 0.5)))
+    out
+}
+
+// ---------- the page ----------
+
+pub fn page(p: layout.Paper, doc: reader.Doc, width: Float, before: layout.Page) -> layout.Page {
+    let st = Set { paper: p, size: p.size, ink: ui.Plain, bold: false, lead: 1.5, gap: 0.6, theme: if doc.slides { Some(doc.theme) } else { None }, tall: 1.45, depth: 0 }
+    let look = "{doc.theme}{doc.foot}"
+    layout.stack(p, doc.chunks.map(|c| (c.line, c.end, match c.block {
+        reader.Frame(_) => "{c.block}{look}",
+        _ => "{c.block}",
+    })), width, before, |i: Int| {
+        let b = doc.chunks[i].block
+        let one = match b {
+            reader.Frame(s) => slide(st, doc.theme, s, doc.foot, width),
+            _ => block(st, b, width),
+        }
+        let (above, below) = match b {
+            reader.Head(n, _) => (if i == 0 { 0.0 } else if n < 3 { 1.0 } else { 0.55 }, 0.4),
+            reader.Frame(_) => (0.0, 1.1),
+            reader.Line(..) => (0.0, 0.05),
+            reader.Room(_) => (0.0, 0.0),
+            reader.Table(..) | reader.Card(..) | reader.Code(..) => (0.15, 0.75),
+            _ => (0.0, 0.6),
+        }
+        layout.framed(one, width, p.size * above, p.size * below)
+    })
+}
+
+fn shown(s: Str, width: Float) -> layout.Page { page(layout.Paper { fonts: fonts.load(), size: 14.0, refs: map(), photos: map() }, reader.read(s, map()), width, layout.blank()) }
+
+test "slides are as tall as their paper says" {
+    let s = |o: Str| shown("\\documentclass[{o}]\{beamer}\\usetheme\{Madrid}\\begin\{document}\\begin\{frame}\{T}\n" + (0..<40).map(|i| "Many words {i} that fill it.\n\n").join("") + "\\end\{frame}\\end\{document}", 640.0)
+    let wide = s("aspectratio=169")
+    assert_eq(wide.slabs.len(), 1)
+    assert_eq(wide.height, 360.0 + 14.0 * 1.1)
+    assert_eq(s("11pt").height, 480.0 + 14.0 * 1.1)
+}
+
+test "colours can be read on a dark page" {
+    assert_eq([shade((0, 0, 255)), shade((0, 0, 0)), shade((128, 0, 0)), shade((0, 100, 0)), shade((0, 128, 128)), shade((255, 0, 255))], [ui.Blue, ui.Plain, ui.Red, ui.Green, ui.Teal, ui.Pink])
+    // the letter is as dark as a page of paper has it, 20 of each colour
+    assert("{shown("\\begin\{tabular}\{l}\\rowcolor\{black!10} a\\end\{tabular}", 400.0).slabs}".contains(" 1315860 1.0 1 a "))
+}
+
+test "tables fit" {
+    let long = (0..<30).map(|_| "word").join(" ")
+    let p = shown("\\begin\{tabular}\{|l|p\{3cm}|r|}\\hline a & {long} & b \\\\ \\hline \\multicolumn\{2}\{c}\{{long}} & c \\\\ \\hline\\end\{tabular}", 400.0)
+    assert(p.height > 60.0 && p.height < 600.0)
+}
+
+test "no text breaks it" for all (s: Str, n: Int) {
+    let parts = ["\\begin\{tabular}\{l|c}", "a & b \\\\", "\\hline", "\\end\{tabular}", "\\begin\{itemize}", "\\item", "\\end\{itemize}", "\\section\{", "}", "\{", "$x_", "$", "\\begin\{align}", "\\end\{align}", "\\textbf", "\\footnote\{", "\n\n", "\\frac", "[", "\\begin\{columns}", "\\column\{", "\\begin\{frame}", "\\end\{frame}", "\\multicolumn\{3}", "\\verb|", "\\only<2>", "%", "\\\\", s]
+    let mut text = if n % 2 == 0 { "\\documentclass\{beamer}\\begin\{document}" } else { "" }
+    let mut k = n.abs() % 1000003
+    for _ in 0..<14 {
+        text = text + parts[k % parts.len()]
+        k = (k * 7919 + 13) % 1000003
+    }
+    let _ = shown(text, 300.0)
+}

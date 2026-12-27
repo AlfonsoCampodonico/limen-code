@@ -564,11 +564,27 @@ fn pick(desk: Ui, path: Str, mut held: ground.Ground, inbox: Chan[app.Msg], why:
     false
 }
 
-// A picture that a Markdown file has, from beside that file or, as notes often
-// say it, from the top of the folder. None if there is none that can be shown.
+// A picture that a file has, from beside that file or, as notes often say it,
+// from the top of the folder. None if there is none that can be shown.
 fn picture(desk: Ui, fs: Fs, path: Str, name: Str) -> Option[ui.Photo] {
+    // LaTeX leaves the ending out
+    let ends = if path.ends_with(".md") { [""] } else { ["", ".png", ".jpg", ".jpeg", ".pdf", ".PNG", ".JPG"] }
     for p in [sheet.beside(path, name), sheet.beside("", name)] {
-        if let Some(p) = p && let Ok(data) = fs.read(p) { return ui.photo(desk, data.to_bytes()).ok() }
+        for e in ends {
+            if let Some(p) = p && let Ok(data) = fs.read(p + e) { return ui.photo(desk, data.to_bytes()).ok() }
+        }
+    }
+    None
+}
+
+// A text that a file of LaTeX takes in. It is called from beside the file that
+// is made, which can be in a folder over this one.
+fn lent(fs: Fs, path: Str, name: Str) -> Option[Str] {
+    let mut dir = path
+    while true {
+        if let Some(p) = sheet.beside(dir, name) && let Ok(s) = fs.read(p) { return Some(s) }
+        let Some(i) = dir.last_index_of("/") else { return None }
+        dir = dir.slice(0, i)
     }
     None
 }
@@ -670,6 +686,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             if d.repo.is_none() { d.told = None }
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
+            return Ok(())
+        },
+        Texts(path, names) => {
+            inbox.send(app.Msg.Lent(path, names.map(|n| (n, lent(d.fs, path, n)))))
             return Ok(())
         },
         Follow(list, one, anew) => {

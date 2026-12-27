@@ -1,0 +1,122 @@
+\documentclass[11pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amsthm,booktabs,graphicx,xcolor,hyperref}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\todo}[2][red]{\textcolor{#1}{[#2]}}
+\DeclareMathOperator{\prox}{prox}
+\definecolor{sea}{HTML}{006D77}
+
+\title{Fast Diffs in Linear Space}
+\author{Ada Lovelace\thanks{Supported by a grant.}\\University of London \and Eug\`ene W. Myers\\Arizona}
+\date{March 1986}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Comparing two texts is an old problem. We show that the greedy method finds
+the shortest edit script in $O(ND)$ time, where $D$ is its size, and that it
+needs only linear space.
+\end{abstract}
+
+\tableofcontents
+
+\section{Introduction}\label{sec:intro}
+% a comment that nobody sees
+Texts are compared line by line~\cite{myers}, and ``words'' come after that ---
+as others did before \cite{knuth,hunt}. It works in 95\% of all cases\footnote{The
+others are \emph{very} rare.} and costs 5\,\$.
+
+The rest of this paper is as follows: Section~\ref{sec:method} has the method, with
+the bound in \eqref{eq:bound}, and Table~\ref{tab:times} has the times. See
+\href{https://example.com/a_b}{the site} or \url{https://example.com/x_y}.
+\input{parts/more}
+
+\section{Method}\label{sec:method}
+\subsection{The edit graph}
+Let $A = a_1 a_2 \dots a_N$ and $B = b_1 \dots b_M$ be two texts, $x \in \R^n$.
+
+\begin{definition}[Edit graph]
+The \emph{edit graph} has a vertex at each point $(x,y)$ with $0 \le x \le N$.
+\end{definition}
+
+\begin{theorem}[Bound]\label{thm:bound}
+A $D$-path has its end on a diagonal $k \in \{-D, -D+2, \dots, D\}$, so that
+\begin{equation}\label{eq:bound}
+  T(N, D) \le \sum_{d=0}^{D} \sum_{k=-d}^{d} \left( 1 + \frac{\norm{x}_2}{\sqrt{2\pi}} \right) = O(ND).
+\end{equation}
+\end{theorem}
+\begin{proof}
+By induction on $D$. For $D=0$ see Lemma~\ref{lem:snake}.
+\end{proof}
+\begin{lemma}\label{lem:snake}
+Every snake ends where it must.
+\end{lemma}
+
+\begin{align}
+  f(x) &= \int_0^\infty e^{-t} t^{x-1}\,dt \label{eq:gamma}\\
+       &= (x-1)! \nonumber \\
+  g(x) &= \begin{cases} 1 & \text{if $x > 0$}\\ 0 & \text{otherwise} \end{cases}
+\end{align}
+
+\subsection{What it costs}
+\begin{itemize}
+  \item Time: $O(ND)$ in the worst case, and much less when the texts are nearly
+        the same, which is what happens most of the time.
+  \item Space:
+  \begin{enumerate}
+    \item the vector $V$,
+    \item \textbf{nothing} else, see \texttt{diff --minimal}.
+  \end{enumerate}
+\end{itemize}
+\begin{description}
+  \item[Greedy] takes what is there.
+  \item[Lazy] waits.
+\end{description}
+
+\begin{table}[ht]
+  \centering
+  \caption{Times in milliseconds, for \textcolor{sea}{three} kinds of files.}
+  \label{tab:times}
+  \begin{tabular}{l|rr@{\hskip 4pt}r}
+    \toprule
+    & \multicolumn{2}{c}{Lines} & \\
+    \cmidrule(lr){2-3}
+    File & Old & New & Time \\
+    \midrule
+    Small & 100 & 120 & 0.3 \\
+    \rowcolor{black!8} Middle & 10\,000 & 9\,800 & 7.0 \\
+    Large & 1\,000\,000 & 1\,000\,120 & 310.5 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}
+  \begin{minipage}{0.45\textwidth}
+    \centering\includegraphics[width=\textwidth]{graph}
+    \caption{One side.}\label{fig:one}
+  \end{minipage}\hfill
+  \begin{minipage}{0.45\textwidth}
+    \centering\includegraphics[width=0.6\textwidth]{graph}
+    \caption{The other.}
+  \end{minipage}
+\end{figure}
+
+\begin{verbatim}
+for (int d = 0; d <= max; d++) {  // \not a command
+\end{verbatim}
+\begin{lstlisting}[language=Python,caption={A loop}]
+def f(x):
+    return x + 1  # one more
+\end{lstlisting}
+\todo[blue]{measure again} \unknown{is shown}
+\begin{quote}\small\itshape Said by someone.\end{quote}
+
+\bibliographystyle{plain}
+\bibliography{refs}
+\end{document}
