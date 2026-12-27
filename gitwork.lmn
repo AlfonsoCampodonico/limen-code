@@ -67,7 +67,11 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
         },
         // what changed goes aside, new files too, and comes back
         "stash" => done(run(exec, at, ["stash", "push", "--include-untracked"])?),
-        "unstash" => done(run(exec, at, ["stash", "pop"])?),
+        // what was staged is staged again, unless something else is by now
+        "unstash" => {
+            let r = run(exec, at, ["stash", "pop", "--index"])?
+            done(if !r.good && r.said.contains("without --index") { run(exec, at, ["stash", "pop"])? } else { r })
+        },
         "continue" | "abort" => {
             let of = text(ask, "of")
             if !["merge", "rebase", "cherry-pick", "revert"].contains(of) { return Err("`{of}` is not known here") }

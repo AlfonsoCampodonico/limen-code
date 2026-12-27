@@ -1374,7 +1374,7 @@ fn main_deed(a: App) -> ui.Tool[Msg] {
     if a.helped && a.remotes.len() > 0 && a.head.branch != "" && a.head.commit != "" {
         if let Some(u) = a.up && !u.gone {
             if u.ahead + u.behind > 0 {
-                let words = "Sync Changes{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}"
+                let words = "Sync{if u.behind > 0 && u.ahead > 0 { "" } else { " Changes" }}{if u.behind > 0 { " ↓{u.behind}" } else { "" }}{if u.ahead > 0 { " ↑{u.ahead}" } else { "" }}"
                 return if idle { ui.Action(ui.Reload, words, SyncAll) } else { ui.NoAction(ui.Reload, words) }
             }
         } else {
@@ -6242,7 +6242,7 @@ test "a commit is pushed, and what git does with branches and the stash" {
     t.state.over = None
     // with nothing to commit, the button does what comes next
     t.tell(Found({ s with changed: [], up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
-    assert(!t.click("Commit") && t.click("Sync Changes ↓1 ↑2"))
+    assert(!t.click("Commit") && t.click("Sync ↓1 ↑2"))
     t.tell(Worked("pull"))
     t.tell(Worked("push"))
     t.tell(Found({ s with changed: [], up: None }))
