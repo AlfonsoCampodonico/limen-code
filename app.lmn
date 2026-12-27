@@ -1315,20 +1315,19 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Canvas({ ui.board(board(a)) with edit: field(a), controls: controls(a) }, "Diff", menu, |i| In(i))
     }
     let sided = if a.hidden { page } else {
-        ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
+        let sides = [(ui.Folder, "Explorer", Explorer), (ui.Lens, "Search", Side.Search), (ui.Web, "Source Control", Source), (ui.Terminal, "Agents", Side.Agents)]
+        let on = sides.with_index().find(|p| p.1.2 == a.side).map(|p| p.0) ?? 0
+        // one that is on already stays
+        ui.Switched(sides.map(|s| (s.0, s.1)), on, |i| if i == on { All([]) } else { Show(sides[i].2) }, ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
             Explorer => "Filter files",
             Search => "Search",
             Source => "Filter changes",
             Agents => "Filter agents",
-        }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page)))))
+        }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page))))))
     }
     let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
     ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar([
-        ui.Mode(ui.Folder, "Explorer", a.side == Explorer && !a.hidden, Show(Explorer)),
-        ui.Mode(ui.Lens, "Search", a.side == Side.Search && !a.hidden, Show(Side.Search)),
-        ui.Mode(ui.Web, "Source Control", a.side == Source && !a.hidden, Show(Source)),
-        ui.Mode(ui.Terminal, "Agents", a.side == Side.Agents && !a.hidden, Show(Side.Agents)),
         if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") },
         ui.Space,
         changes_or_file(a),
