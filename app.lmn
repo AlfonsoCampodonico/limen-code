@@ -1496,6 +1496,7 @@ fn status(a: App) -> Str {
     let i = if t.sections.is_empty() { 0 } else { section_of(a, t) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if let Some(c) = caret_commit(a) { return c.map(|c| "{c.author}, {day(c)}: {c.title}") ?? "This line is not committed yet" }
+    if shelf_of(a).is_some() { return s.path }
     if s.mark == "" {
         let n = s.new.lines.len()
         let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
@@ -1781,8 +1782,12 @@ fn shelve(mut a: App, path: Str, stamp: Str, all: Result[List[(Float, Float)], S
         Err(_) if was.map(|s| s.leaves.len() > 0) == Some(true) => { return },
         Err(e) => shelf.new(stamp, [], e),
     }
+    let mut now = now
     if let Some(s) = was {
         if s.stamp == stamp { return }
+        for i in 0..<a.tabs.len() {
+            if a.tabs[i].of == Plain(path) { a.tabs[i].read = now.follow(s, a.tabs[i].read) }
+        }
         a.asks.push(Forget(s.pictures()))
     }
     a.shelves[path] = now
@@ -4002,9 +4007,10 @@ fn hear(mut a: App, what: ui.Input) {
     if in_tree(a) { return tree_hears(mut a, what) }
     if box_hears(mut a, what) { return }
     if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
-    if shelf_of(a).is_some() {
+    if let Some((path, _)) = shelf_of(a) {
         match what {
-            ui.Wheel(_, dy) => { a.tabs[a.at].read = a.tabs[a.at].read + dy },
+            // a trackpad is never quite straight
+            ui.Wheel(dx, dy) => if dx.abs() > dy.abs() { a.shelves[path].slide(dx) } else { a.tabs[a.at].read = a.tabs[a.at].read + dy },
             ui.Pressed(k, held) => page_key(mut a, k, held),
             _ => {},
         }
@@ -5983,6 +5989,7 @@ test "a PDF shows its pages" {
     assert(bar_parts(t.state).any(|p| p.2 == "Page 11 of 20"))
     hears(mut t, ui.Pressed("Home", no_keys()))
     assert(says(t.state))
+    assert_eq(status(t.state), "a.pdf")
     // written again, and in between it is no PDF
     t.tell(Shelved("a.pdf", "two", Err("No page was found in this PDF")))
     assert(says(t.state))

@@ -19,6 +19,8 @@ pub struct Shelf {
     // the canvas and how large all is on it, as it was last fitted
     area: (Float, Float),
     zoom: Float,
+    // how far to the right of its middle it is seen, when it is wider than the canvas
+    aside: Float,
 }
 
 // Between two pages, and around them.
@@ -38,14 +40,17 @@ pub fn new(stamp: Str, leaves: List[(Float, Float)], trouble: Str) -> Shelf {
         tops.push(tops[tops.len() - 1] + h)
         if w > wide { wide = w }
     }
-    Shelf { stamp: stamp, leaves: leaves, trouble: trouble, tops: tops, wide: wide, photos: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0 }
+    Shelf { stamp: stamp, leaves: leaves, trouble: trouble, tops: tops, wide: wide, photos: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0, aside: 0.0 }
 }
 
 // How large a point of the file is on the canvas.
 pub fn scale(self: Shelf) -> Float {
     let room = self.area.0 - gap() * 2.0 - 8.0
     let want = widest() * self.zoom
-    let wide = if want < room { want } else { room }
+    // made larger than usual, it can be wider than the canvas
+    let wide = if want < room { want } else if self.zoom <= 1.0 { room } else {
+        (if widest() < room { widest() } else { room }) * self.zoom
+    }
     if wide < 40.0 { 40.0 / self.wide } else { wide / self.wide }
 }
 
@@ -86,9 +91,26 @@ pub fn fit(mut self: Shelf, read: Float, area: (Float, Float), zoom: Float) -> F
         self.area = area
         self.zoom = zoom
         if let Some(p) = p { read = self.put(p) }
+        self.slide(0.0)
     }
     let end = self.most()
     if read < 0.0 { 0.0 } else if read > end { end } else { read }
+}
+
+// Moves it to the side, as far as there is something.
+pub fn slide(mut self: Shelf, by: Float) {
+    let over = (self.wide * self.scale() + gap() * 2.0 + 8.0 - self.area.0) / 2.0
+    let most = if over > 0.0 { over } else { 0.0 }
+    let to = self.aside + by
+    self.aside = if to > most { most } else if to < -most { -most } else { to }
+}
+
+// Takes the place of an earlier reading, and gives how far down the same place is.
+pub fn follow(mut self: Shelf, was: Shelf, read: Float) -> Float {
+    self.area = was.area
+    self.zoom = was.zoom
+    self.aside = was.aside
+    if was.area.0 > 0.0 && read > 0.0 && was.leaves.len() > 0 { self.put(was.at(read)) } else { read }
 }
 
 // The page that one reads: the one that has the middle of what is seen.
@@ -146,7 +168,7 @@ pub fn draw(self: Shelf, top: Float, mut out: List[ui.Shape]) {
         let (a, b) = self.seen(top)
         for i in a..<b + 1 {
             let (pw, ph) = (self.leaves[i].0 * by, self.leaves[i].1 * by)
-            let (x, y) = ((w - pw) / 2.0, self.down(i, by) - top)
+            let (x, y) = ((w - pw) / 2.0 - self.aside, self.down(i, by) - top)
             inside.push(ui.Box(x - 1.0, y - 1.0, pw + 2.0, ph + 2.0, ui.Sheer(ui.Grey, 0.3)))
             inside.push(ui.Box(x, y, pw, ph, native.white()))
             match self.photos.get(i) {
@@ -161,6 +183,22 @@ pub fn draw(self: Shelf, top: Float, mut out: List[ui.Shape]) {
         inside.push(native.round(w - 8.0, top / end * (h - tall), 6.0, tall, 3.0, ui.Sheer(ui.Grey, 0.6)))
     }
     out.push(ui.Within(0.0, 0.0, w, h, inside))
+}
+
+test "larger than the canvas, and written again" {
+    let mut s = new("a", (0..<7).map(|i| if i == 1 { (842.0, 595.0) } else { (595.0, 842.0) }), "")
+    let _ = s.fit(0.0, (886.0, 600.0), 1.0)
+    let one = s.scale()
+    let _ = s.fit(0.0, (886.0, 600.0), 1.5)
+    assert_eq(s.scale(), one * 1.5)
+    s.slide(1.0e9)
+    assert(s.aside > 0.0)
+    let _ = s.fit(0.0, (886.0, 600.0), 1.0)
+    assert_eq(s.aside, 0.0)
+    // the third page stays the third, though the pages are of another size
+    let mut b = new("b", (0..<5).map(|_| (595.0, 842.0)), "")
+    let at = b.follow(s, s.place(2))
+    assert_eq(b.current(at), 2)
 }
 
 test "pages under each other, and those in sight" {
