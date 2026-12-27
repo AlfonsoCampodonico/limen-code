@@ -2157,7 +2157,7 @@ pub fn controls(a: App) -> List[ui.Control] {
         for r in 0..<in_sight(a.area.1, o) {
             let i = o.top + r
             if let Some(c) = o.list.get(i) && c.does.is_some() {
-                out.push(ui.control(picks() + its_part(o.title) + i, if i == o.at { ui.Main } else { ui.Push }, left + 12.0, top + 38.0 + r.to_float() * pick_tall(), wide - 24.0, pick_tall() - 2.0, c.text))
+                out.push(ui.control(picks() + its_part(o.title) + i, if i == o.at { ui.Main } else { ui.Push }, left + 12.0, top + 38.0 + pick_top(o, r), wide - 24.0, 24.0, c.text))
             }
         }
     } else if !o.picks {
@@ -2462,12 +2462,21 @@ fn tree_row(a: App, r: graph.Row, y: Float, more: Float, picked: Bool, mut out: 
 
 fn pick_tall() -> Float { 24.0 }
 
+// How far down row r of those in sight is: a question's answers are buttons,
+// with room between them, and come before what a program said.
+fn pick_top(o: Over, r: Int) -> Float {
+    let buttons = if o.title == "" { 0 } else { o.list.skip(o.top).take(r).filter(|c| c.does.is_some()).len() }
+    r.to_float() * pick_tall() + buttons.to_float() * 6.0
+}
+
 // Where it is: its left, top, width and height.
 fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
     let (w, h) = a.area
     if o.picks {
-        let wide = lesser(w - 24.0, 640.0)
-        ((w - wide) / 2.0, 6.0, wide, 42.0 + in_sight(h, o).to_float() * pick_tall())
+        // a question is no wider than its words
+        let words = o.list.map(|c| if c.does.is_some() { across(a, c.text, 13.0) + 24.0 } else { 640.0 }).fold(across(a, o.title, 13.0) * 1.1, greater)
+        let wide = lesser(w - 24.0, if o.title == "" { 640.0 } else { lesser(greater(words + 24.0, 320.0), 640.0) })
+        ((w - wide) / 2.0, 6.0, wide, 42.0 + pick_top(o, in_sight(h, o)))
     } else {
         let wide = lesser(w - draw.strip() - 12.0, 420.0)
         (w - draw.strip() - 6.0 - wide, 6.0, wide, 40.0)
@@ -2476,7 +2485,7 @@ fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
 
 // How many picks there is room for.
 fn in_sight(h: Float, o: Over) -> Int {
-    ((h - 60.0) / pick_tall()).to_int().max(1).min(12).min(o.list.len())
+    ((h - 60.0) / (pick_tall() + if o.title == "" { 0.0 } else { 6.0 })).to_int().max(1).min(12).min(o.list.len())
 }
 
 fn field(a: App) -> Option[ui.Edit] {
@@ -2493,7 +2502,11 @@ fn field(a: App) -> Option[ui.Edit] {
 fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     let (x, y, wide, tall) = over_box(a, o)
     // a line around it, and a ground a little off the text's
-    for by in [6.0, 4.0, 2.0] { out.push(native.round(x - by, y - by + 3.0, wide + by * 2.0, tall + by * 2.0, 10.0 + by, ui.Sheer(ui.Rgb(0, 0, 0), 0.06))) }
+    // many faint ones, so that no step is seen where one ends
+    for i in 0..<10 {
+        let by = i.to_float() + 1.0
+        out.push(native.round(x - by, y - by + 3.0, wide + by * 2.0, tall + by * 2.0, 10.0 + by, ui.Sheer(ui.Rgb(0, 0, 0), 0.014)))
+    }
     out.push(native.round(x, y, wide, tall, 10.0, ui.Paper))
     out.push(native.round(x, y, wide, tall, 10.0, ui.Sheer(ui.Grey, 0.12)))
     out.push(native.edge(x, y, wide, tall, 10.0, 1.0, ui.Sheer(ui.Grey, 0.45)))
@@ -2515,7 +2528,7 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
     let letter = 7.5
     for r in 0..<in_sight(a.area.1, o) {
         let Some(c) = o.list.get(o.top + r) else { break }
-        let top = y + 38.0 + r.to_float() * pick_tall()
+        let top = y + 38.0 + pick_top(o, r)
         let middle = top + pick_tall() / 2.0
         let here = o.top + r == o.at && c.does.is_some()
         // an answer is a button of the system's
