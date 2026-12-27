@@ -1260,7 +1260,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
     }
     // a window that shows a drawing alone starts large, and has it to its edges
     let page = if a.name == "" && a.tabs.is_empty() {
-        ui.Canvas(ui.board(start(a)), "Start", [], |i| In(i))
+        ui.Canvas({ ui.board(start(a)) with controls: controls(a) }, "Start", [], |i| In(i))
     } else {
         let menu = if line_here(a).is_some() {
             pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
@@ -1278,7 +1278,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
                 ui.Item("Command Palette…", "shift+P", Quick(">")),
             ]
         } else { [] }
-        ui.Canvas({ ui.board(board(a)) with edit: field(a) }, "Diff", menu, |i| In(i))
+        ui.Canvas({ ui.board(board(a)) with edit: field(a), controls: controls(a) }, "Diff", menu, |i| In(i))
     }
     let sided = if a.hidden { page } else {
         ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
@@ -1455,7 +1455,7 @@ fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)
 
 // Where the button of the start page is.
 fn button(a: App) -> (Float, Float, Float, Float) {
-    let (wide, tall) = (130.0, 30.0)
+    let (wide, tall) = (130.0, 28.0)
     ((a.area.0 - wide) / 2.0, a.area.1 * 0.4 + 40.0, wide, tall)
 }
 
@@ -1463,7 +1463,7 @@ fn start(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
     let middle = w / 2.0
     let top = h * 0.4
-    let (x, y, wide, tall) = button(a)
+    let (_, y, _, tall) = button(a)
     let line = |at: Float, text: Str, ink: ui.Ink| ui.Words(middle, at, text, 13.0, ui.Around, ink)
     let mut out = [
         ui.Box(0.0, 0.0, w, h, ui.Paper),
@@ -1471,7 +1471,6 @@ fn start(a: App) -> List[ui.Shape] {
         line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
         line(y + tall + 34.0, "It only writes what you save, commit or make. What you type in its terminal runs as you.", ui.Faint),
     ]
-    native.button(x, y, wide, tall, "Open Folder…", true, mut out)
     if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
     out
 }
@@ -2199,10 +2198,10 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let mut x = a.area.0 - 8.0
     let mut out: List[(Float, Float, Str, Msg)] = []
     for (text, does) in words.reverse() {
-        let wide = across(a, text, 11.0) + 14.0
+        let wide = across(a, text, 11.0) + 18.0
         x = x - wide
         out.push((x, wide, text, does))
-        x = x - 4.0
+        x = x - 2.0
     }
     out
 }
@@ -2253,12 +2252,13 @@ fn unsure(a: App) -> Option[Str] {
 fn bar_begins(a: App) -> List[(Float, Float, Str, Option[Msg])] {
     let name = branch_name(a)
     if name == "" { return [] }
-    let wide = across(a, name, 11.0) + 14.0
+    // and the sign of a branch before it
+    let wide = across(a, name, 11.0) + 36.0
     let mut out = [(8.0, wide, name, Some(if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) }))]
     let far = standing(a)
     let can = a.helped && a.doing == ""
     if far != "" {
-        out.push((12.0 + wide, across(a, far, 11.0) + 14.0, far, if can { Some(ToSync) } else { None }))
+        out.push((10.0 + wide, across(a, far, 11.0) + 18.0, far, if can { Some(ToSync) } else { None }))
     }
     out
 }
@@ -2269,22 +2269,122 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
     out.push(ui.Box(0.0, y, w, bar(), ui.Paper))
     out.push(ui.Box(0.0, y, w, bar(), ui.Sheer(ui.Grey, 0.12)))
     out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.3)))
-    let mut end = w
-    let part = |x: Float, wide: Float, text: Str, mut out: List[ui.Shape]| {
-        out.push(native.round(x, y + 3.5, wide, bar() - 6.0, 5.0, ui.Sheer(ui.Grey, 0.18)))
-        out.push(ui.Words(x + wide / 2.0, middle + 0.5, text, 11.0, ui.Around, ui.Plain))
-    }
-    for (x, wide, text, _) in bar_parts(a) {
-        part(x, wide, text, mut out)
-        end = x
-    }
-    let mut from = 12.0
-    for (x, wide, text, does) in bar_begins(a) {
-        if does.is_some() { part(x, wide, text, mut out) } else { out.push(ui.Words(x + 7.0, middle + 0.5, text, 11.0, ui.Beside, ui.Faint)) }
-        from = x + wide + 8.0
-    }
+    // between its buttons, which are the system's
+    let end = bar_parts(a).last().map(|p| p.0) ?? w
+    let from = bar_begins(a).last().map(|p| p.0 + p.1 + 8.0) ?? 12.0
     let ink = if a.trouble != "" { ui.Red } else { ui.Faint }
     out.push(ui.Within(from, y, greater(end - 6.0 - from, 0.0), bar(), [ui.Words(from, middle + 0.5, status(a), 11.0, ui.Beside, ink)]))
+}
+
+// The system's own buttons, tabs and fields on the canvas, each by a number
+// that stays the same while it is there.
+pub fn controls(a: App) -> List[ui.Control] {
+    if a.name == "" && a.tabs.is_empty() {
+        let (x, y, wide, tall) = button(a)
+        return [ui.control(opens(), ui.Main, x, y, wide, tall, "Open Folder…")]
+    }
+    let quiet = |id: Int, x: Float, y: Float, wide: Float, tall: Float, text: Str| ui.control(id, ui.Quiet, x, y, wide, tall, text)
+    let mut out = shell_controls(a) + box_controls(a)
+    let y = a.room.1 + 3.0
+    for (i, (x, wide, text, does)) in bar_begins(a).with_index() {
+        let c = quiet(begins() + i, x, y, wide, bar() - 5.0, text)
+        out.push({ c with icon: if i == 0 { Some(ui.Web) } else { None }, both: i == 0, off: does.is_none() })
+    }
+    for (i, (x, wide, text, _)) in bar_parts(a).with_index() { out.push(quiet(ends() + i, x, y, wide, bar() - 5.0, text)) }
+    let Some(o) = a.over else { return out }
+    // what stands over the text hides what is under it
+    let (left, top, wide, tall) = over_box(a, o)
+    out = out.filter(|c| c.x >= left + wide || c.x + c.width <= left || c.y >= top + tall || c.y + c.height <= top)
+    if o.title != "" {
+        for r in 0..<in_sight(a.area.1, o) {
+            let i = o.top + r
+            if let Some(c) = o.list.get(i) && c.does.is_some() {
+                out.push(ui.control(picks() + its_part(o.title) + i, if i == o.at { ui.Main } else { ui.Push }, left + 12.0, top + 38.0 + r.to_float() * pick_tall(), wide - 24.0, pick_tall() - 2.0, c.text))
+            }
+        }
+    } else if !o.picks {
+        if !o.typing { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - 186.0, 24.0, o.text) with hint: "Find" }) }
+        for (i, (icon, text)) in [(ui.Icon.Up, "Previous Match"), (ui.Icon.Down, "Next Match"), (ui.Cross, "Close")].with_index() {
+            out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon) })
+        }
+    }
+    out
+}
+
+// What a picture of the window shows, with stand-ins for the system's.
+pub fn picture(a: App) -> List[ui.Shape] {
+    let mut out = if a.name == "" && a.tabs.is_empty() { start(a) } else { board(a) }
+    for c in controls(a) { native.stand_in(c, mut out) }
+    if let Some(e) = field(a) { native.stand_in_edit(e, mut out) }
+    out
+}
+
+// Where the numbers of each kind begin.
+fn opens() -> Int { 1 }
+
+fn begins() -> Int { 10 }
+
+fn ends() -> Int { 20 }
+
+fn finds() -> Int { 40 }
+
+fn talks() -> Int { 50 }
+
+fn adds() -> Int { 60 }
+
+fn shells() -> Int { 1000 }
+
+fn picks() -> Int { 100_000_000 }
+
+fn replies() -> Int { 1_000_000_000 }
+
+// A question's own part of the numbers of its answers, so that a press meant
+// for one is not taken for the next.
+fn its_part(s: Str) -> Int {
+    let mut n = 7
+    for b in s.to_bytes().to_list() { n = (n * 31 + b) % 700_000 }
+    n * 100
+}
+
+fn pressed(mut a: App, id: Int) {
+    if id == opens() {
+        a.asks.push(AskFolder)
+        return
+    }
+    // it may be gone since
+    if !controls(a).any(|c| c.id == id && !c.off) { return }
+    if id >= replies() {
+        if let Some(c) = shown_chat(a) { allow(mut a, c.id, id % 100) }
+    } else if id >= picks() {
+        if let Some(o) = a.over { choose(mut a, o, id % 100) }
+    } else if id >= shells() {
+        if let Some(i) = shell_at(a, id - shells()) {
+            a.over = None
+            act_on(mut a, ShowTerminal(i))
+        }
+    } else if id == adds() {
+        a.over = None
+        new_shell(mut a)
+    } else if id > adds() {
+        turn_to_shell(mut a, false)
+        a.low = false
+    } else if id == talks() {
+        turn_to_shell(mut a, false)
+        a.over = None
+    } else if id >= finds() {
+        let Some(o) = a.over else { return }
+        match id - finds() {
+            0 => {
+                turn_to_shell(mut a, false)
+                a.over = Some({ o with typing: true })
+            },
+            1 => to_match(mut a, -1),
+            2 => to_match(mut a, 1),
+            _ => { a.over = None },
+        }
+    } else if id >= ends() {
+        if let Some(p) = bar_parts(a).get(id - ends()) { act_on(mut a, p.3) }
+    } else if let Some(p) = bar_begins(a).get(id - begins()) && let Some(does) = p.3 { act_on(mut a, does) }
 }
 
 // Everything on the canvas while a folder is open.
@@ -2534,8 +2634,9 @@ fn field(a: App) -> Option[ui.Edit] {
     let o = a.over?
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
-    let room = if o.picks { wide - 20.0 } else { wide - 190.0 }
-    Some({ ui.edit(x + 10.0, y + 9.0, room, 22.0, o.text, o.from, o.to) with takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
+    let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else { "" }
+    Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
 fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
@@ -2550,14 +2651,9 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
         draw_picks(a, o, mut out)
         return
     }
-    native.field(x + 8.0, y + 8.0, if o.picks { wide - 16.0 } else { wide - 186.0 }, 24.0, o.typing, mut out)
     if !o.picks {
-        if !o.typing { out.push(ui.Within(x + 10.0, y, wide - 190.0, tall, [ui.Words(x + 12.0, y + 20.0, o.text, 13.0, ui.Beside, ui.Plain)])) }
         let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
         out.push(ui.Words(x + wide - 166.0, y + 20.0, words, 12.0, ui.Beside, if words == "No results" { ui.Red } else { ui.Plain }))
-        for (i, sign) in [native.Sign.Up, native.Sign.Down, native.Sign.Cross].with_index() {
-            native.sign_button(sign, x + wide - 66.0 + i.to_float() * 24.0, y + 20.0, mut out)
-        }
         return
     }
     draw_picks(a, o, mut out)
@@ -2571,11 +2667,8 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         let top = y + 38.0 + r.to_float() * pick_tall()
         let middle = top + pick_tall() / 2.0
         let here = o.top + r == o.at && c.does.is_some()
-        if o.title != "" && c.does.is_some() {
-            // an answer is a button
-            native.button(x + 12.0, top + 1.0, wide - 24.0, pick_tall() - 3.0, c.text, here, mut out)
-            continue
-        }
+        // an answer is a button of the system's
+        if o.title != "" && c.does.is_some() { continue }
         if here { out.push(native.round(x + 6.0, top, wide - 12.0, pick_tall(), 6.0, ui.Sheer(ui.Accent, 0.28))) }
         let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
         let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
@@ -2878,19 +2971,10 @@ fn over_down(mut a: App, o: Over, x: Float, y: Float) -> Bool {
     }
     if o.picks {
         let r = (y - top - 38.0) / pick_tall()
-        if r >= 0.0 { choose(mut a, o, o.top + r.to_int()) }
+        if r >= 0.0 && o.title == "" { choose(mut a, o, o.top + r.to_int()) }
         return true
     }
-    let from_end = left + wide - x
-    if from_end > 78.0 {
-        a.over = Some({ o with typing: true })
-    } else if from_end > 54.0 {
-        to_match(mut a, -1)
-    } else if from_end > 30.0 {
-        to_match(mut a, 1)
-    } else {
-        a.over = None
-    }
+    a.over = Some({ o with typing: true })
     true
 }
 
@@ -4031,13 +4115,12 @@ fn hear(mut a: App, what: ui.Input) {
         fit(mut a)
         return
     }
-    if a.name == "" && a.tabs.is_empty() {
-        let (left, top, wide, tall) = button(a)
-        if let ui.Down(x, y, _, _) = what && x >= left && x < left + wide && y >= top && y < top + tall {
-            a.asks.push(AskFolder)
-        }
+    if let ui.Clicked(id) = what { return pressed(mut a, id) }
+    if let ui.Closed(id) = what {
+        if let Some(i) = shell_at(a, id - shells()) { act_on(mut a, CloseTerminal(i)) }
         return
     }
+    if a.name == "" && a.tabs.is_empty() { return }
     if shell_hears(mut a, what) { return }
     if let Some(o) = a.over {
         match what {
@@ -4060,16 +4143,7 @@ fn hear(mut a: App, what: ui.Input) {
             _ => {},
         }
     }
-    if let ui.Down(x, y, _, _) = what && y >= a.room.1 {
-        if let Some(p) = bar_begins(a).find(|p| x >= p.0 && x < p.0 + p.1) {
-            if let Some(does) = p.3 { act_on(mut a, does) }
-            return
-        }
-        if let Some(p) = bar_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
-            act_on(mut a, p.3)
-        }
-        return
-    }
+    if let ui.Down(_, y, _, _) = what && y >= a.room.1 { return }
     if a.at >= a.tabs.len() { return }
     if in_tree(a) { return tree_hears(mut a, what) }
     if box_hears(mut a, what) { return }
@@ -5156,24 +5230,35 @@ fn draw_box(a: App, mut out: List[ui.Shape]) {
         out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Lettered(16.0, row(y), l, 13.0, true, false, ui.Beside, ui.Plain)]))
         y = y + box_row()
     }
-    for (i, l) in answers.with_index() {
-        native.button(16.0, y + 2.0, answer_wide(a, i, l), answer_row() - 4.0, "{i + 1}.  {l}", i == c.pick, mut out)
-        y = y + answer_row()
-    }
+    // its answers and the field are the system's
+    y = y + answers.len().to_float() * answer_row()
     for l in over {
         out.push(ui.Within(0.0, y + 6.0, w - 10.0, box_row(), [ui.Words(18.0, row(y + 6.0), l, 13.0, ui.Beside, ui.Plain)]))
         y = y + box_row()
     }
-    let has_keys = box_field(a).is_some() && !types_in_shell(a) && a.over.is_none()
-    native.field(11.0, y + 8.0, w - 22.0, 28.0, has_keys, mut out)
-    if c.typed() == "" { out.push(ui.Words(18.0, y + 22.0, "Message Claude Code", 13.0, ui.Beside, ui.Sheer(ui.Grey, 0.8))) }
-    if !has_keys { out.push(ui.Within(11.0, y + 9.0, w - 22.0, 26.0, [ui.Words(18.0, y + 22.0, c.text, 13.0, ui.Beside, ui.Plain)])) }
 }
+
+fn box_controls(a: App) -> List[ui.Control] {
+    let Some(c) = shown_chat(a) else { return [] }
+    let (asked, answers, _) = box_parts(a, c)
+    let top = a.area.1 + 6.0 + asked.len().to_float() * box_row()
+    let mine = replies() + its_part(c.wishes.first().map(|w| w.key()) ?? "")
+    let mut out = answers.with_index().map(|p| {
+        let (i, text) = p
+        ui.control(mine + i, if i == c.pick { ui.Main } else { ui.Push }, 16.0, top + i.to_float() * answer_row() + 2.0, answer_wide(a, i, text), answer_row() - 4.0, "{i + 1}.  {text}")
+    })
+    if types_in_shell(a) || a.over.is_some() {
+        out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0, a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
+    }
+    out
+}
+
+fn talk_hint() -> Str { "Message Claude Code" }
 
 fn box_field(a: App) -> Option[ui.Edit] {
     let c = shown_chat(a)?
     let takes = ["Enter", "Escape", "Tab", "Up", "Down", "PageUp", "PageDown"] + if c.over.len() > 0 && c.from == 0 && c.to == 0 { ["Backspace"] } else { [] }
-    Some({ ui.edit(16.0, a.area.1 + box_tall(a) - 34.0, a.room.0 - 32.0, 24.0, c.text, c.from, c.to) with takes: takes })
+    Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0, a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { talk_hint() } else { "" }, takes: takes })
 }
 
 // Takes what is for the field and the answers; false for anything else.
@@ -5205,16 +5290,7 @@ fn box_hears(mut a: App, what: ui.Input) -> Bool {
             true
         },
         ui.Pressed(k, held) => box_key(mut a, c, k, held),
-        ui.Down(x, y, times, _) => {
-            if y < a.area.1 || y >= floor(a) { return false }
-            // the second of two quick ones could be on the next question
-            if times > 1 { return true }
-            let (asked, answers, _) = box_parts(a, c)
-            let top = a.area.1 + 6.0 + asked.len().to_float() * box_row()
-            let i = ((y - top) / answer_row()).to_int()
-            if asked.len() > 0 && y >= top && i < answers.len() && x >= 16.0 && x < 16.0 + answer_wide(a, i, answers[i]) { allow(mut a, c.id, i) }
-            true
-        },
+        ui.Down(_, y, _, _) => y >= a.area.1 && y < floor(a),
         _ => false,
     }
 }
@@ -5369,29 +5445,28 @@ fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
     let wide = lesser((a.room.0 - 84.0) / greater(a.shells.len().to_float(), 1.0) - 4.0, 220.0)
     for (i, s) in a.shells.with_index() {
         let whole = if s.term.title == "" { base(s.at) } else { s.term.title }
-        out.push((x, wide, shortened(a, whole, 12.0, wide - 48.0), i))
+        out.push((x, wide, whole, i))
         x = x + wide + 4.0
     }
     out
 }
 
+fn shell_controls(a: App) -> List[ui.Control] {
+    if !a.low { return [] }
+    let (w, y) = (a.room.0, floor(a))
+    let quiet = |id: Int, x: Float, icon: ui.Icon, text: Str| { ui.control(id, ui.Quiet, x, y + 5.0, 24.0, 22.0, text) with icon: Some(icon) }
+    lid_parts(a).map(|p| { ui.control(shells() + a.shells[p.3].id, ui.Tab, p.0, y + 3.0, p.1, lid() - 5.0, p.2) with on: p.3 == a.shell }) + [
+        quiet(adds(), w - 60.0, ui.Plus, "New Terminal"),
+        quiet(adds() + 1, w - 32.0, ui.Icon.Down, "Hide Terminal"),
+    ]
+}
+
 fn draw_shells(a: App, mut out: List[ui.Shape]) {
     if !a.low { return }
     let (w, y) = (a.room.0, floor(a))
-    let middle = y + lid() / 2.0 + 0.5
     out.push(ui.Box(0.0, y, w, low(a), ui.Paper))
     out.push(ui.Box(0.0, y, w, lid(), ui.Sheer(ui.Grey, 0.08)))
     out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
-    for (x, wide, name, i) in lid_parts(a) {
-        let on = i == a.shell
-        if on {
-            out.push(native.round(x, y + 4.0, wide, lid() - 7.0, 7.0, ui.Sheer(ui.Grey, if a.typing { 0.32 } else { 0.2 })))
-        }
-        out.push(ui.Within(x, y, wide, lid(), [ui.Words(x + wide / 2.0, middle, name, 12.0, ui.Around, if on { ui.Plain } else { ui.Faint })]))
-        native.sign(native.Sign.Cross, x + 13.0, middle, 3.0, ui.Faint, mut out)
-    }
-    native.sign_button(native.Sign.Plus, w - 46.0, middle, mut out)
-    native.sign_button(native.Sign.Down, w - 20.0, middle, mut out)
     let Some(s) = a.shells.get(a.shell) else { return }
     let mut inside: List[ui.Shape] = []
     s.draw(inset(), y + lid() + 2.0, types_in_shell(a), mut inside)
@@ -5513,16 +5588,8 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
                 return false
             }
             if a.over.is_some() { a.over = None }
-            if y < top + lid() {
-                if x >= a.room.0 - 33.0 {
-                    turn_to_shell(mut a, false)
-                    a.low = false
-                } else if x >= a.room.0 - 60.0 { new_shell(mut a) } else if let Some((left, _, _, i)) = lid_parts(a).find(|p| x >= p.0 && x < p.0 + p.1) {
-                    act_on(mut a, if x < left + 24.0 { CloseTerminal(i) } else { ShowTerminal(i) })
-                } else { turn_to_shell(mut a, true) }
-                return true
-            }
             turn_to_shell(mut a, true)
+            if y < top + lid() { return true }
             if a.shell >= a.shells.len() { return true }
             let (column, row) = cell_at(a, x, y)
             let s = a.shells[a.shell]
@@ -5649,10 +5716,8 @@ fn no_keys() -> ui.Held { ui.held(false, false, false) }
 test "a folder opens on its files, and shows what changed when asked" {
     let mut empty = ui.start(first(), view, step)
     assert(empty.hear("Start", ui.Sized(800.0, 600.0)))
-    let (x, y, _, _) = button(empty.state)
-    assert(empty.hear("Start", ui.Down(x - 5.0, y + 5.0, 1, no_keys())))
     assert_eq(empty.state.asks, [])
-    assert(empty.hear("Start", ui.Down(x + 5.0, y + 5.0, 1, no_keys())))
+    assert(empty.click("Open Folder…"))
     assert_eq(empty.state.asks, [AskFolder])
     let mut t = opened()
     assert(lists(t.state, "src"))
@@ -6903,9 +6968,9 @@ test "a session of Claude Code is held here" {
     // a click on the last answer, and one more there that comes too late
     t.tell(Heard(1, wants("r2", "rm") + "\n" + wants("r3", "mv")))
     let n = t.state.asks.len()
-    let y = t.state.area.1 + 6.0 + 2.5 * box_row()
-    hears(mut t, ui.Down(60.0, y, 1, no_keys()))
-    hears(mut t, ui.Down(60.0, y, 2, no_keys()))
+    let last = box_controls(t.state).last().map(|c| c.id) ?? 0
+    hears(mut t, ui.Clicked(last))
+    hears(mut t, ui.Clicked(last))
     assert_eq(sent(t, n).len(), 1)
     assert(match sent(t, n).last() {
         Some(Session(1, Tell_(s))) => s.contains(`"request_id":"r2"`) && s.contains(`"behavior":"deny"`),
