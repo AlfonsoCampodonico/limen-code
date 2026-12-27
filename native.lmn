@@ -59,10 +59,40 @@ pub fn sign(what: Sign, x: Float, y: Float, by: Float, ink: ui.Ink, mut out: Lis
     }
 }
 
-// The same as a button, with its middle there.
-pub fn sign_button(what: Sign, x: Float, y: Float, mut out: List[ui.Shape]) {
-    out.push(round(x - 11.0, y - 11.0, 22.0, 22.0, 6.0, ui.Sheer(ui.Grey, 0.2)))
-    sign(what, x, y, 4.0, ui.Plain, mut out)
+// The system's own controls as they are in a picture of the window, which has
+// none: only like them.
+pub fn stand_in(c: ui.Control, mut out: List[ui.Shape]) {
+    let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0)
+    match c.style {
+        ui.Push => button(c.x, c.y, c.width, c.height, c.text, false, mut out),
+        ui.Main => button(c.x, c.y, c.width, c.height, c.text, true, mut out),
+        ui.Unfocused => {
+            field(c.x, c.y, c.width, c.height, false, mut out)
+            typed(c.x, c.y, c.width, c.height, c.text, c.hint, mut out)
+        },
+        _ => {
+            if c.on { out.push(round(c.x, c.y, c.width, c.height, 7.0, ui.Sheer(ui.Grey, 0.2))) }
+            let ink = if c.on { ui.Plain } else { ui.Faint }
+            match c.icon {
+                Some(ui.Plus) => sign(Plus, x, y, 4.5, ink, mut out),
+                Some(ui.Icon.Down) => sign(Down, x, y, 4.5, ink, mut out),
+                Some(ui.Icon.Up) => sign(Up, x, y, 4.5, ink, mut out),
+                Some(ui.Cross) => sign(Cross, x, y, 4.0, ink, mut out),
+                _ => out.push(ui.Within(c.x, c.y, c.width, c.height, [ui.Words(x, y, c.text, if c.style == ui.Tab { 12.0 } else { 11.0 }, ui.Around, ink)])),
+            }
+        },
+    }
+}
+
+pub fn stand_in_edit(e: ui.Edit, mut out: List[ui.Shape]) {
+    if !e.bezel { return }
+    field(e.x, e.y, e.width, e.height, true, mut out)
+    typed(e.x, e.y, e.width, e.height, e.text, e.hint, mut out)
+}
+
+fn typed(x: Float, y: Float, wide: Float, tall: Float, text: Str, hint: Str, mut out: List[ui.Shape]) {
+    let (words, ink) = if text == "" { (hint, ui.Faint) } else { (text, ui.Plain) }
+    out.push(ui.Within(x, y, wide - 6.0, tall, [ui.Words(x + 7.0, y + tall / 2.0, words, 13.0, ui.Beside, ink)]))
 }
 
 test "corners are no rounder than there is room for" {

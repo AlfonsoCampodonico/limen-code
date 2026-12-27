@@ -23,6 +23,9 @@ pub struct Wish {
     given: List[(Str, Str)],
 }
 
+// What no other question has.
+pub fn key(self: Wish) -> Str { "{self.id} {self.given.len()} {self.title}" }
+
 pub enum Answer {
     Yes,
     // and from now on what these say, as Claude Code offers it

@@ -73,7 +73,7 @@ fn main(root: Root) -> Result[(), Str] {
         root.stderr.print("{s}: {ms(there - start)} ms, and the answers {ms(root.clock.now_ns() - there)}")
     }
     for (i, p) in app.lines(a).with_index().take(60) { root.stderr.print("{i} {p}") }
-    root.stdout.print("{ui.picture(w, h, app.board(a))}")
+    root.stdout.print("{ui.picture(w, h, app.picture(a))}")
     Ok(())
 }
 
