@@ -1634,7 +1634,7 @@ fn status(a: App) -> Str {
         return if x.both.is_some() { "{s.path}, {x.summary()}" } else { s.path }
     }
     if let Some(x) = s.torn {
-        return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "To be staged once it is as it should be" }
+        return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "No conflicts left. ⌥⌘K stages the file" }
     }
     if let Made(id) = t.of && let Some(c) = commit_of(a, id) { return "{c.author}, {day(c)}, {c.id.slice(0, 7)}" }
     // the name of the file and how much changed stand over its text
@@ -2443,7 +2443,10 @@ pub fn controls(a: App) -> List[ui.Control] {
     let Some(o) = a.over else { return out }
     // what stands over the text hides what is under it
     let (left, top, wide, tall) = over_box(a, o)
+    let both = out.count(|c| c.id == acts() || c.id == acts() + 1) == 2
     out = out.filter(|c| c.x >= left + wide || c.x + c.width <= left || c.y >= top + tall || c.y + c.height <= top)
+    // Stage and Discard are there together or not at all
+    if both && out.count(|c| c.id == acts() || c.id == acts() + 1) == 1 { out = out.filter(|c| c.id != acts() && c.id != acts() + 1) }
     if o.title != "" {
         for r in 0..<in_sight(a.area.1, o) {
             let i = o.top + r

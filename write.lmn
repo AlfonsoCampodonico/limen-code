@@ -686,7 +686,7 @@ pub fn tree(mut self: Stage) -> Result[Bytes, Str] {
         if f.stage_of(w) != 0 && !torn.contains(f.path) { torn.push(f.path) }
         if torn.len() == 5 { break }
     }
-    if !torn.is_empty() { return Err("there are conflicts to resolve first: {torn.join(", ")}") }
+    if !torn.is_empty() { return Err("settle the conflicts and stage the file first: {torn.join(", ")}") }
     let known = self.trees
     let mut made: List[(Bytes, Bytes)] = []
     let (_, id, _) = self.folder("", 0, mut made)
