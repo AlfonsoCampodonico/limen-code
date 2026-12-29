@@ -12,6 +12,7 @@ use git
 use graph
 use page/fonts
 use page/layout
+use page/marks
 use json
 use native
 use paint
@@ -1315,7 +1316,7 @@ fn title(a: App, t: Target) -> Str {
 fn icon(t: Target) -> ui.Icon {
     match t {
         Made(_) => ui.Clock,
-        Tree => ui.Link,
+        Tree => ui.Branch,
         Talk(..) => ui.Terminal,
         Chat(_) => ui.Compose,
         Pull(_) => ui.Web,
@@ -1381,7 +1382,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split)]
-    } + [ui.Space, if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") }], titled))
+    } + [ui.Space, if a.is_repo { ui.Action(ui.Branch, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Branch, "Git Graph") }], titled))
 }
 
 // Over the changes, the message for a commit, and what is done with it.
@@ -2340,6 +2341,13 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
 }
 
 // How wide a text is in the system's letters.
+fn bold_across(a: App, text: Str, size: Float) -> Float {
+    match a.fonts {
+        Some(f) => f.width(text, size, { marks.plain() with bold: true }),
+        None => text.chars().len().to_float() * size * 0.6,
+    }
+}
+
 fn across(a: App, text: Str, size: Float) -> Float {
     match a.fonts {
         Some(f) => native.across(f, text, size),
@@ -2783,7 +2791,9 @@ fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
         ((w - wide) / 2.0, 6.0, wide, 42.0 + pick_top(o, in_sight(h, o)))
     } else {
         let wide = lesser(w - draw.strip() - 12.0, 420.0)
-        (w - draw.strip() - 6.0 - wide, 6.0, wide, 40.0)
+        // under a file's name and counts
+        let head = a.tabs.get(a.at).map(|t| if t.loaded && !in_tree(a) { frame(a, t).tall } else { 0.0 }) ?? 0.0
+        (w - draw.strip() - 6.0 - wide, head + 6.0, wide, 40.0)
     }
 }
 
@@ -2829,7 +2839,6 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
 
 fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
     let (x, y, wide, _) = over_box(a, o)
-    let letter = 7.5
     for r in 0..<in_sight(a.area.1, o) {
         let Some(c) = o.list.get(o.top + r) else { break }
         let top = y + 38.0 + pick_top(o, r)
@@ -2839,19 +2848,20 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         if o.title != "" && c.does.is_some() { continue }
         if here { out.push(native.round(x + 6.0, top, wide - 12.0, pick_tall(), 6.0, ui.Sheer(ui.Accent, 0.28))) }
         let ink = if c.does.is_some() { ui.Plain } else { ui.Faint }
-        let room = wide - 24.0 - (c.note.chars().len().to_float() * 6.6)
+        let room = wide - 24.0 - (if c.note == "" { 0.0 } else { across(a, c.note, 12.0) + 12.0 })
         // a path's folder is fainter than its name
         // a question's answers are no paths
         let name = if o.title != "" { 0 } else { (c.text.last_index_of("/") ?? -1) + 1 }
         let mut words: List[ui.Shape] = []
         let left = x + 12.0
-        words.push(ui.Coded(left, middle, c.text.slice(0, name), 12.5, false, false, ui.Beside, ui.Faint))
-        words.push(ui.Coded(left + doc.column(c.text, name).to_float() * letter, middle, c.text.slice(name, c.text.len()), 12.5, false, false, ui.Beside, ink))
+        words.push(ui.Words(left, middle, c.text.slice(0, name), 13.0, ui.Beside, ui.Faint))
+        words.push(ui.Words(left + across(a, c.text.slice(0, name), 13.0), middle, c.text.slice(name, c.text.len()), 13.0, ui.Beside, ink))
         for i in c.marked {
-            words.push(ui.Box(left + doc.column(c.text, i).to_float() * letter, middle + 8.0, letter, 1.5, ui.Accent))
+            let from = across(a, c.text.slice(0, i), 13.0)
+            words.push(ui.Box(left + from, middle + 8.0, across(a, c.text.slice(0, i + (c.text.slice(i, c.text.len()).chars().first() ?? "").len()), 13.0) - from, 1.5, ui.Accent))
         }
         out.push(ui.Within(x, top, greater(room, 0.0), pick_tall(), words))
-        if c.note != "" { out.push(ui.Coded(x + wide - 12.0, middle, c.note, 11.0, false, false, ui.Before, ui.Faint)) }
+        if c.note != "" { out.push(ui.Words(x + wide - 12.0, middle, c.note, 12.0, ui.Before, ui.Faint)) }
     }
 }
 
@@ -3348,7 +3358,14 @@ fn near_match(mut a: App, row: Int, go: Bool) {
     let Some(t) = a.tabs.get(a.at) else { return }
     let Some(o) = a.over else { return }
     // the rows go up as the matches do, but for those that are folded away
-    let at = a.matches.with_index().find(|p| (row_of(t, p.1.section, p.1.old, p.1.line) ?? -1) >= row).map(|p| p.0) ?? 0
+    let place = |m: Match| row_of(t, m.section, m.old, m.line) ?? -1
+    let at = a.matches.with_index().find(|p| place(p.1) >= row).map(|p| {
+        // of a change that has it on both sides, the side the caret is on
+        let old = t.selected.map(|s| s.old) ?? false
+        if p.1.old == old { return p.0 }
+        let end = t.rows.blocks.find(|b| b.to > place(p.1)).map(|b| b.to) ?? 0
+        a.matches.with_index().find(|q| q.0 > p.0 && q.1.old == old && place(q.1) < end).map(|q| q.0) ?? p.0
+    }) ?? 0
     a.over = Some({ o with at: at })
     if go { show_match(mut a, at) }
 }
@@ -3449,7 +3466,7 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
         let next = (t.rows.heads.get(i + 1) ?? (t.rows.rows.len() + 2)).to_float() * f.tall - t.top
         let y = if next < f.tall { next - f.tall } else { 0.0 }
         let mut name = [ui.Box(0.0, y, f.width - draw.strip(), f.tall, ui.Paper)]
-        draw.head(f, t.sections[i], y, mut name)
+        draw.head(f, t.sections[i], y, |s| bold_across(a, s, a.size), mut name)
         inside.push(ui.Placed(0.0, 0.0, ui.picture(f.width - draw.strip(), f.tall, name)))
     }
     out.push(ui.Within(0.0, 0.0, f.width, f.height, inside))
@@ -3569,7 +3586,7 @@ fn prepare(mut a: App) {
     }
     for k in first..<last + 1 {
         if !a.tabs[a.at].pictures.contains(k) {
-            a.tabs[a.at].pictures[k] = draw.rows(f, t.sections, t.rows, k * draw.batch(), |line| name_of(a, t, line))
+            a.tabs[a.at].pictures[k] = draw.rows(f, t.sections, t.rows, k * draw.batch(), |line| name_of(a, t, line), |s| bold_across(a, s, a.size))
         }
     }
     if a.tabs[a.at].strip.is_none() {

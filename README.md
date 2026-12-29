@@ -178,7 +178,7 @@ session open: such a window does not show the reply.
 On a Mac with Apple's command line tools (`xcode-select --install`):
 
 ```sh
-brew install AlfonsoCampodonico/limen/limen   # 0.9.27 or later; `brew upgrade limen`
+brew install AlfonsoCampodonico/limen/limen   # 0.9.28 or later; `brew upgrade limen`
 sh dev/mac_app.sh        # makes build/Limen Code.app
 open "build/Limen Code.app"
 ```

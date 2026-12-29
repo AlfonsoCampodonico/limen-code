@@ -101,11 +101,11 @@ pub fn foot(self: Frame) -> Float { self.letter * 12.0 }
 pub fn batch() -> Int { 32 }
 
 // The picture of rows `from` and on.
-pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int, name: fn(Int) -> Option[Name]) -> ui.Picture {
+pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int, name: fn(Int) -> Option[Name], bold: fn(Str) -> Float) -> ui.Picture {
     let to = (from + batch()).min(l.rows.len())
     let mut out: List[ui.Shape] = []
     for r in from..<to {
-        row(f, sections, l, r, (r - from).to_float() * f.tall, mut out)
+        row(f, sections, l, r, (r - from).to_float() * f.tall, bold, mut out)
     }
     if f.names > 0 {
         for r in from..<to {
@@ -152,11 +152,11 @@ fn named(f: Frame, n: Name, y: Float, mut out: List[ui.Shape]) {
     out.push(ui.Words(end, middle, n.when, f.size - 1.5, ui.Before, ui.Faint))
 }
 
-fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, mut out: List[ui.Shape]) {
+fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, bold: fn(Str) -> Float, mut out: List[ui.Shape]) {
     let middle = y + f.tall / 2.0
     match l.rows[r] {
         Blank => {},
-        Head(i) => head(f, sections[i], y, mut out),
+        Head(i) => head(f, sections[i], y, bold, mut out),
         Say(i) => out.push(ui.Words(f.letter * 2.0, middle, sections[i].note, f.size, ui.Beside, ui.Faint)),
         Gap(_, _, n) => {
             out.push(ui.Words(f.pane(true).0, middle, "{n:,} unchanged lines", f.size - 0.5, ui.Beside, ui.Faint))
@@ -274,7 +274,8 @@ fn number(f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: Li
 }
 
 // A file's name over its lines, the folder it is in, and how many came and went.
-pub fn head(f: Frame, s: doc.Section, y: Float, mut out: List[ui.Shape]) {
+// `bold` says how wide a text is in bold letters.
+pub fn head(f: Frame, s: doc.Section, y: Float, bold: fn(Str) -> Float, mut out: List[ui.Shape]) {
     let middle = y + f.tall / 2.0
     out.push(ui.Box(0.0, y + f.tall - 1.0, f.body(), 1.0, line()))
     let cut = (s.path.last_index_of("/") ?? -1) + 1
@@ -283,8 +284,8 @@ pub fn head(f: Frame, s: doc.Section, y: Float, mut out: List[ui.Shape]) {
     let x = f.letter * 1.5
     let counts = f.letter * 14.0
     out.push(ui.Within(x, y, f.body() - x - counts, f.tall, [
-        ui.Coded(x, middle, name, f.size, true, false, ui.Beside, ui.Plain),
-        ui.Words(x + (doc.column(name, name.len()) + 1).to_float() * f.letter, middle, folder, f.size, ui.Beside, ui.Faint),
+        ui.Lettered(x, middle, name, f.size, true, false, ui.Beside, ui.Plain),
+        ui.Words(x + bold(name) + f.letter, middle, folder, f.size, ui.Beside, ui.Faint),
     ]))
     if s.came + s.gone > 0 {
         let gone = "−{s.gone}"
