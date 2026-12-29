@@ -2454,7 +2454,7 @@ pub fn controls(a: App) -> List[ui.Control] {
     } else if !o.picks {
         if !o.typing { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - 186.0, 24.0, o.text) with hint: "Find" }) }
         for (i, (icon, text)) in [(ui.Icon.Up, "Previous Match"), (ui.Icon.Down, "Next Match"), (ui.Cross, "Close")].with_index() {
-            out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon), glass: true })
+            out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon) })
         }
     }
     out
