@@ -35,6 +35,8 @@ pub struct App {
     message: Str,
     up: Option[git.Up],
     remotes: List[Str],
+    // the remote that was last fetched or tried, and why it was not reached
+    checked: Option[(Str, Str)],
     // what there is to switch to, as it was when it was last asked for
     branches: List[git.Ref],
     // what git itself does now
@@ -643,6 +645,8 @@ pub enum Msg {
     Nameless(Commit),
     // programs it would have to run
     Hooked(Commit, Str),
+    // a remote was fetched, or not, and why
+    Checked(Str, Str),
     // git did what it was asked to, or did not, and what it said
     Worked(Str),
     Halted(Str, Str),
@@ -668,6 +672,7 @@ pub fn first() -> App {
         message: "",
         up: None,
         remotes: [],
+        checked: None,
         branches: [],
         doing: "",
         near: [],
@@ -2186,14 +2191,39 @@ fn shortened(a: App, text: Str, size: Float, room: Float) -> Str {
     "{all.take(n).join("")}…"
 }
 
+// How the branch stands to the one it goes with elsewhere, in a few words.
+fn standing(a: App) -> Str {
+    if a.head.branch == "" || a.head.commit == "" || a.remotes.is_empty() { return "" }
+    let Some(u) = a.up else { return "No upstream" }
+    if u.gone { return "{u.name} not found" }
+    let far = [if u.behind > 0 { "↓{u.behind}" } else { "" }, if u.ahead > 0 { "↑{u.ahead}" } else { "" }].filter(|w| w != "").join(" ")
+    match unsure(a) {
+        Some("") => if far != "" { far } else if a.helped { "Checking…" } else { "Not checked" },
+        Some(_) => if far != "" { "{far}, not checked" } else { "Not checked" },
+        None => if far != "" { far } else { "✓ Up to date" },
+    }
+}
+
+// Why that may be otherwise by now: "" when the remote was not asked yet, None
+// when it was a moment ago.
+fn unsure(a: App) -> Option[Str] {
+    let remote = git.remote_of(a.up, a.remotes)
+    // a branch that is here too is always seen as it is
+    if remote == "" { return None }
+    match a.checked {
+        Some((of, why)) if of == remote => if why == "" { None } else { Some(why) },
+        _ => Some(""),
+    }
+}
+
 // What is at its left end: the branch, and how far it is from its other one.
 fn bar_begins(a: App) -> List[(Float, Float, Str, Option[Msg])] {
     let name = branch_name(a)
     if name == "" { return [] }
     let wide = across(a, name, 11.0) + 14.0
     let mut out = [(8.0, wide, name, Some(if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) }))]
-    let far = a.up.map(|u| [if u.behind > 0 { "↓{u.behind}" } else { "" }, if u.ahead > 0 { "↑{u.ahead}" } else { "" }].filter(|w| w != "").join(" ")) ?? ""
-    let can = a.helped && a.doing == "" && a.up.map(|u| !u.gone) == Some(true)
+    let far = standing(a)
+    let can = a.helped && a.doing == ""
     if far != "" {
         out.push((12.0 + wide, across(a, far, 11.0) + 14.0, far, if can { Some(ToSync) } else { None }))
     }
@@ -4419,10 +4449,19 @@ fn act_on(mut a: App, m: Msg) {
             }
             a.over = Some(question("Where to publish {a.head.branch}?", a.remotes.map(|r| (r, Do("push", r)))))
         },
-        ToSync => if let Some(u) = a.up {
+        Checked(remote, why) => { a.checked = Some((remote, why)) },
+        ToSync => if a.up.map(|u| !u.gone) != Some(true) {
+            let title = match a.up {
+                Some(u) => "{u.name} was not found when it was last fetched",
+                None => "{a.head.branch} follows no branch of a remote, so there is nothing to compare it with",
+            }
+            a.over = Some(question(title, [("Publish Branch", ToPush), ("Fetch", Do("fetch", "")), ("Cancel", All([]))]))
+        } else if let Some(u) = a.up {
             let pull = ("Pull {many(u.behind, "commit")}", Do("pull", ""))
             let push = ("Push {many(u.ahead, "commit")}", Do("push", ""))
-            a.over = Some(question("{a.head.branch} and {u.name}", (if u.behind > 0 { [pull] } else { [] }) + (if u.ahead > 0 { [push] } else { [] }) + [("Fetch", Do("fetch", "")), ("Cancel", All([]))]))
+            let why = unsure(a)
+            let title = if let Some(w) = why && w != "" { "{u.name} was not checked, so this can be old" } else if u.ahead + u.behind == 0 && why.is_none() { "{a.head.branch} is up to date with {u.name}" } else { "{a.head.branch} and {u.name}" }
+            a.over = Some(told(title, (if u.behind > 0 { [pull] } else { [] }) + (if u.ahead > 0 { [push] } else { [] }) + [("Fetch", Do("fetch", "")), ("Cancel", All([]))], why ?? ""))
         },
         Worked(what) => {
             a.doing = ""
@@ -4662,6 +4701,7 @@ fn act_on(mut a: App, m: Msg) {
         Found(s) => found(mut a, s),
         FoundFiles(files) => {
             a.files = files
+            if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
             resume(mut a)
             reveal(mut a)
         },
@@ -6159,6 +6199,26 @@ test "what git does with other computers" {
     assert_eq(status(t.state), "Pushed main to origin/main")
     t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
     assert_eq(bar_begins(t.state).map(|p| p.2), ["main", "↓1 ↑2"])
+    // whether that is so now takes a look there
+    t.tell(Checked("origin", "ssh: no route"))
+    assert_eq(standing(t.state), "↓1 ↑2, not checked")
+    t.tell(ToSync)
+    assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Pull 1 commit", "Push 2 commits", "Fetch", "Cancel", "ssh: no route"]))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    let level = { s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }
+    t.tell(Found(level))
+    assert_eq(standing(t.state), "Not checked")
+    t.tell(Checked("origin", ""))
+    assert_eq(standing(t.state), "✓ Up to date")
+    t.tell(ToSync)
+    assert_eq(t.state.over.map(|o| o.title), Some("main is up to date with origin/main"))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    // another remote is another thing
+    t.tell(Found({ level with remotes: ["fork", "origin"], up: Some(git.Up { name: "fork/main", ahead: 0, behind: 0, gone: false }) }))
+    assert_eq(standing(t.state), "Checking…")
+    t.tell(Found(s))
+    assert_eq(standing(t.state), "No upstream")
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
     assert(t.menu("Pull"))
     t.tell(Halted("pull", "hint: a\n\nfatal: b"))
     assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Close", "Merge origin/main into main", "Rebase main on origin/main", "fatal: b"]))

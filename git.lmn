@@ -1195,6 +1195,13 @@ pub fn up(mut self: Repo, head: Head) -> Option[Up] {
     Some(Up { name: name, ahead: self.counted.2, behind: self.counted.3, gone: false })
 }
 
+// The remote that a branch elsewhere is on, "" for one that is here too, or none.
+pub fn remote_of(up: Option[Up], remotes: List[Str]) -> Str {
+    let name = up.map(|u| u.name) ?? ""
+    // a remote's name can have a slash, and begin as another's does
+    remotes.filter(|r| name.starts_with("{r}/")).sort_by(|r| r.len()).last() ?? ""
+}
+
 // How many commits lead to one and not to the other, each way.
 pub fn apart(mut self: Repo, a: Str, b: Str) -> (Int, Int) {
     if a == b { return (0, 0) }
@@ -1686,6 +1693,13 @@ test "which folder to ask for" {
     assert_eq(asked("/r/main/.git/modules/a/b"), "/r/main")
     assert_eq(asked("/r/x.git/worktrees/x"), "/r/x.git")
     assert_eq(asked("/r/hub/.bare/worktrees/x"), "/r/hub")
+}
+
+test "which remote a branch is on" {
+    let up = |name: Str| Some(Up { name: name, ahead: 0, behind: 0, gone: false })
+    assert_eq(remote_of(up("team/a/topic/x"), ["origin", "team", "team/a"]), "team/a")
+    assert_eq(remote_of(up("main"), ["origin"]), "")
+    assert_eq(remote_of(None, ["origin"]), "")
 }
 
 test "a delta copies and adds" {

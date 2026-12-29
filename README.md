@@ -44,8 +44,12 @@ Apple silicon comes first.
 - **Stage, discard and commit**, from Source Control, the status bar and the
   Git menu: a file, a folder or all of it, also to amend the last commit or
   end a merge. What git has no copy of is only thrown away after a yes.
-- **Ahead and behind**: the status bar says how many commits the branch has that
-  its remote one had not when it was last fetched, and the other way round.
+- **Up to date or not**: beside the branch, the status bar says *✓ Up to date*, or how
+  many commits only its remote one has (↓) and only yours (↑). To know that, the app has
+  git fetch the branch's remote when a folder opens and then every three minutes,
+  which changes none of your files or branches. *Not checked* means that the last try
+  failed, and a press says why. `git config --global limencode.autofetch false` turns
+  it off, and *Fetch* still does it when you ask.
 - **Branches**: a press on the branch in the status bar (⌥⌘B) goes to another one,
   also one that only a remote has, or makes a new one. The Git menu renames and
   deletes them too. A switch that would lose something names the files and
@@ -92,7 +96,8 @@ Apple silicon comes first.
   with the app.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
-- It follows the folder: a file you save elsewhere is compared again.
+- It follows the folder: a file that is made, saved or deleted elsewhere shows within
+  seconds, also in a folder without git.
 
 It has no extensions.
 

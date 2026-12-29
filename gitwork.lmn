@@ -33,6 +33,8 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
             say("Fetching…")
             done(run(exec, at, ["fetch", "--all"])?)
         },
+        // what the window asks for by itself, to know how the branch stands
+        "check" => check(exec, at, text(ask, "remote")),
         // a pull request's commits, and where its branch left its base
         "bring" => bring(exec, at, ask, say),
         // a pull request's branch, to work on
@@ -70,6 +72,33 @@ pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn
 
 fn done(r: Ran) -> Result[json.Value, Str] {
     if r.good { Ok(json.Value.Str(r.said)) } else { Err(r.said) }
+}
+
+// Fetches one remote with nobody there to answer: what would ask fails instead,
+// and what git keeps for the user, as FETCH_HEAD, stays as it was.
+fn check(exec: Exec, at: Str, remote: Str) -> Result[json.Value, Str] {
+    if remote == "" || remote.starts_with("-") { return Err("`{remote}` is no remote") }
+    let into = run(exec, at, ["config", "--get-all", "remote.{remote}.fetch"])?
+    // in a mirror a fetch writes over the branches themselves
+    if !only_seen(into.out) { return Err("Fetching {remote} writes over branches here, so it is left to you") }
+    let own = run(exec, at, ["config", "--get", "core.sshCommand"])?
+    let ssh = quiet_ssh(if own.good { own.out.trim() } else { "ssh" })
+    done(run(exec, at, ["-c", "credential.interactive=false", "-c", "core.sshCommand={ssh}", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=20", "fetch", "--quiet", "--no-write-fetch-head", "--no-recurse-submodules", "--no-auto-gc", remote])?)
+}
+
+// Whether all that a remote's settings fetch goes to where its branches are
+// only looked at.
+fn only_seen(specs: Str) -> Bool {
+    specs.lines().filter(|l| l.trim() != "" && !l.starts_with("^")).all(|l| match l.index_of(":") {
+        Some(i) => l.slice(i + 1, l.len()).starts_with("refs/remotes/"),
+        None => true,
+    })
+}
+
+// ssh so that it asks nothing. Another program may not know how to be told.
+fn quiet_ssh(command: Str) -> Str {
+    let first = command.split(" ")[0]
+    if first == "ssh" || first.ends_with("/ssh") { "{command} -o BatchMode=yes -o ConnectTimeout=10" } else { command }
 }
 
 // The commits of a pull request are kept without a name, as they are only looked at.
@@ -200,6 +229,13 @@ test "settings as git lists them" {
         ("global", "core", "bare", "true"),
     ])
     assert_eq(entries(""), [])
+}
+
+test "a fetch that nobody asked for" {
+    assert(only_seen("+refs/heads/*:refs/remotes/origin/*\n^refs/heads/tmp\n") && only_seen(""))
+    assert(!only_seen("+refs/heads/*:refs/remotes/origin/*\n+refs/*:refs/*\n"))
+    assert_eq(quiet_ssh("/usr/bin/ssh -i key"), "/usr/bin/ssh -i key -o BatchMode=yes -o ConnectTimeout=10")
+    assert_eq(quiet_ssh("plink"), "plink")
 }
 
 test "text for a terminal" {

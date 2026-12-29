@@ -45,6 +45,9 @@ pub struct Desk {
     whose: Option[(whose.Work, Int)],
     // the PDF that was read last
     book: Option[Held],
+    // the files that were read in a folder without a repository, and when each
+    // was written: in one with it git's status says what is another by now
+    seen: Map[Str, Str],
 }
 
 // A PDF, and when it was written and how large it was.
@@ -76,6 +79,8 @@ enum Task {
     Commit(app.Commit),
     // "fetch", "pull", "push", "continue" or "abort", and how or where
     Other(Str, Str),
+    // a fetch from this remote that nobody asked for
+    Check(Str),
     // to a branch, and what it is made from if it is new
     Turn(Str, Str),
     // something of GitHub, about the pull request with this number
@@ -101,6 +106,7 @@ pub fn sent(j: Job) -> json.Value {
             "pull" => "how",
             _ => "of",
         }, how)],
+        Check(remote) => [s("what", "check"), s("remote", remote)],
         Turn(name, from) => [s("what", "switch"), s("to", name), s("from", from)],
         Ask(what, n, more) => [s("what", what), json.field("number", json.Value.Int(n))] + more.map(|f| json.field(f.0, f.1)),
         Part(w) => [s("what", "part"), json.field("number", json.Value.Int(w.pull.number)), s("remote", w.remote), s("head", w.pull.head), b("same", w.pull.from == w.repo)],
@@ -128,6 +134,8 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
         }
         // what is so now comes before what is said about it
         if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+        // these say how the branch stands there, too
+        if came.is_ok() && ["fetch", "pull", "push"].contains(what) && let Some(s) = d.told { inbox.send(app.Msg.Checked(git.remote_of(s.up, s.remotes), "")) }
         inbox.send(match came {
             Ok(_) => app.Msg.Worked(what),
             Err(e) => app.Msg.Halted(what, e),
@@ -136,6 +144,16 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
     }
     match j.what {
         Other(..) | Turn(..) => {},
+        // what it brought shows first, with the look below
+        Check(remote) => if d.at == j.at {
+            let looked = answer(mut d, app.Ask.Look, inbox)
+            inbox.send(app.Msg.Checked(remote, match came {
+                Ok(_) => "",
+                Err(e) => if e.trim() == "" { "Git did not say why" } else { e },
+            }))
+            if let Err(e) = looked { inbox.send(app.Msg.Trouble(e)) }
+            return
+        } else { return },
         Ask(what, n, _) => { return told_by_hub(mut d, j, what, n, came, inbox) },
         Part(_) => {
             if d.at == j.at {
@@ -354,6 +372,78 @@ pub fn meet(mut e: Ears, kind: agents.Kind, path: Str, fs: Fs, now: Int, inbox: 
     }
 }
 
+// When a branch's remote is fetched without being asked for: every three
+// minutes, and after it failed in one, two, four and so on up to an hour.
+struct Rounds {
+    // the folder and the remote it is about
+    of: (Str, Str),
+    next: Int,
+    failed: Int,
+    // since when one is under way, and how many other jobs of git's
+    since: Option[Int],
+    others: Int,
+    // what waits for it, as two that fetch at once can trip over each other
+    held: List[Job],
+}
+
+fn rounds() -> Rounds { Rounds { of: ("", ""), next: 0, failed: 0, since: None, others: 0, held: [] } }
+
+// What to send now of what is to be done.
+fn due(mut self: Rounds, d: Desk, now: Int, inbox: Chan[app.Msg]) -> List[Job] {
+    let mut out: List[Job] = []
+    let mut wait: List[Job] = []
+    // one that hangs is not waited for
+    let clear = self.since.map(|t| now - t > 30000) ?? true
+    for j in self.held + d.jobs {
+        if by(j) != "git" || j.what == Learn { out.push(j) } else if clear {
+            out.push(j)
+            self.others = self.others + 1
+        } else { wait.push(j) }
+    }
+    self.held = wait
+    // the settings can say that it is not to be done
+    let Some(r) = d.repo else { return out }
+    let Some(s) = d.told else { return out }
+    if !d.helped || r.own().is_none() || self.since.is_some() || self.others > 0 { return out }
+    let remote = git.remote_of(s.up, s.remotes)
+    if remote == "" { return out }
+    if self.of != (d.at, remote) {
+        self.of = (d.at, remote)
+        self.next = 0
+        self.failed = 0
+    }
+    if now < self.next { return out }
+    if ["false", "no", "off", "0"].contains((r.set("limencode", "autofetch") ?? "").to_lower()) {
+        self.next = now + 180000
+        inbox.send(app.Msg.Checked(remote, "Git's setting limencode.autofetch is off"))
+        return out
+    }
+    self.since = Some(now)
+    out.push(Job { at: d.at, what: Check(remote) })
+    out
+}
+
+// Takes that a job is done.
+fn over(mut self: Rounds, j: Job, good: Bool, now: Int) {
+    match j.what {
+        Check(remote) => {
+            self.since = None
+            if self.of != (j.at, remote) { return }
+            self.failed = if good { 0 } else { self.failed + 1 }
+            self.next = now + if good { 180000 } else { (60000 << (self.failed - 1).min(6)).min(3600000) }
+        },
+        Learn => {},
+        _ => if by(j) == "git" {
+            self.others = self.others - 1
+            // it was just seen
+            if good && self.of.0 == j.at && let Other(what, _) = j.what && ["fetch", "pull", "push"].contains(what) {
+                self.failed = 0
+                self.next = now + 180000
+            }
+        },
+    }
+}
+
 // Answers the window until `asks` is closed. `here` is a folder to begin
 // with, for a program started in one. Between questions it looks at the
 // files again, so what the window shows is never old for long.
@@ -370,6 +460,9 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     // whether other programs can be started, and what came of git's jobs
     let mut helped = false
     let came: Chan[(Job, Result[json.Value, Str])] = channel(256)
+    let mut rounds = rounds()
+    // when it looks again, however much is asked until then
+    let mut next = clock.now_ms() + pause
     while true {
         if helped != (with.ready)() {
             helped = !helped
@@ -382,7 +475,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 d.learn()
             }
             d.helped = helped
-            for j in d.jobs {
+            for j in rounds.due(d, clock.now_ms().value(), inbox) {
                 let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }
                 let _ = (with.send)(by(j), fields, |_| (), |r| came.send((j, r)))
             }
@@ -397,6 +490,8 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             digs = look_back(mut d, inbox)
             on = Some(d)
         }
+        let left = next - clock.now_ms()
+        if waiting.is_empty() && left <= 0ms { waiting.push(app.Ask.Look) }
         if waiting.is_empty() {
             let ask = select {
                 a = asks.recv() => match a {
@@ -404,14 +499,17 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                     None => { return },
                 },
                 x = came.recv() => {
-                    if let Some((j, r)) = x && let Some(d) = on {
-                        let mut d = d
-                        did(mut d, j, r, inbox)
-                        on = Some(d)
+                    if let Some((j, r)) = x {
+                        rounds.over(j, r.is_ok(), clock.now_ms().value())
+                        if let Some(d) = on {
+                            let mut d = d
+                            did(mut d, j, r, inbox)
+                            on = Some(d)
+                        }
                     }
                     continue
                 },
-                clock.after(if digs { 0ms } else { pause }) => {
+                clock.after(if digs { 0ms } else { left }) => {
                     if digs { continue }
                     app.Ask.Look
                 },
@@ -510,9 +608,14 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 }
             },
         }
+        // the window knows nothing yet of a folder that was opened, also again
+        if opens(ask) { rounds.of = ("", "") }
         if ask == app.Ask.Look { listen(mut ears, clock.now_ms().value(), inbox) }
         // a large repository is not looked at all the time
-        if ask == app.Ask.Look { pause = 1500ms.max((clock.now_ms() - start) * 15) }
+        if ask == app.Ask.Look {
+            pause = 1500ms.max((clock.now_ms() - start) * 15)
+            next = clock.now_ms() + pause
+        }
     }
 }
 
@@ -648,6 +751,13 @@ fn is_search(a: app.Ask) -> Bool {
     if let Search(_) = a { true } else { false }
 }
 
+fn opens(a: app.Ask) -> Bool {
+    match a {
+        AskFolder | Enter(_) | Allow(_) | EnterTop(_) | AddTree(..) => true,
+        _ => false,
+    }
+}
+
 // So many lines are found at most: nobody reads more of them.
 fn enough_lines() -> Int { 5000 }
 
@@ -690,7 +800,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map() }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -734,11 +844,11 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         Save(path, text, base, version) => {
             save(d, path, text, base, version, inbox)?
             // what changed is another thing now
+            if d.seen.contains(path) { d.seen[path] = stamp(d.fs, path) }
             return if d.repo.is_some() { answer(mut d, app.Ask.Look, inbox) } else { Ok(()) }
         },
         Create(path) => {
             create(d, path)?
-            if d.repo.is_none() { d.told = None }
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
             return Ok(())
@@ -789,12 +899,22 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     }
     let Some(r) = d.repo else {
         match ask {
-            Look => if d.told.is_none() {
-                d.files = git.files(d.fs)
-                inbox.send(app.Msg.FoundFiles(d.files))
-                d.told = Some(git.nothing())
+            Look => {
+                let files = git.files(d.fs)
+                if d.told.is_none() || files != d.files {
+                    d.files = files
+                    inbox.send(app.Msg.FoundFiles(files))
+                    d.told = Some(git.nothing())
+                }
+                for (path, was) in d.seen.entries() {
+                    let now = stamp(d.fs, path)
+                    if now == was { continue }
+                    d.seen[path] = now
+                    if now != "" { inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])) }
+                }
             },
             Read(path) => {
+                d.seen[path] = stamp(d.fs, path)
                 inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)]))
                 shelve(mut d, path, inbox)
             },
@@ -1069,6 +1189,77 @@ test "a file is made and saved, but not over another's change" (fs: virtual Fs, 
     assert_eq(fs.read("a/b/new.txt"), Ok("mine"))
 }
 
+test "a folder without git is followed" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    assert(fs.write("a.txt", "one").is_ok())
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    assert_eq(heard(inbox).last(), Some(app.Msg.FoundFiles(["a.txt"])))
+    assert_eq(answer(mut d, app.Ask.Read("a.txt"), inbox), Ok(()))
+    let _ = heard(inbox)
+    // nothing is said while nothing changes
+    assert_eq(answer(mut d, app.Ask.Look, inbox), Ok(()))
+    assert_eq(heard(inbox), [])
+    assert(fs.write("b.txt", "new").is_ok())
+    assert_eq(answer(mut d, app.Ask.Look, inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.FoundFiles(["a.txt", "b.txt"])])
+    // what is open is read again, and a file that is gone leaves the list
+    assert(fs.write("a.txt", "one and two").is_ok() && fs.remove("b.txt").is_ok())
+    assert_eq(answer(mut d, app.Ask.Look, inbox), Ok(()))
+    let said = heard(inbox)
+    assert_eq(said[0], app.Msg.FoundFiles(["a.txt"]))
+    let Loaded(Plain("a.txt"), _, [s]) = said[1] else { panic("not read again") }
+    assert_eq(s.new.lines.len(), 1)
+    assert_eq(said.len(), 2)
+}
+
+test "when a remote is looked at, and what waits for it" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for p in [".git", ".git/objects", ".git/refs", ".git/refs/heads"] { assert(fs.make_dir(p).is_ok()) }
+    assert(fs.write(".git/HEAD", "ref: refs/heads/main\n").is_ok())
+    assert(fs.write(".git/config", "[remote \"origin\"]\n\turl = x\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n").is_ok())
+    let Some(d) = open(fs, "/r", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let mut w = rounds()
+    let check = Job { at: "/r", what: Check("origin") }
+    let pull = Job { at: "/r", what: Other("pull", "") }
+    // not before the user's settings are known
+    d.helped = true
+    assert(w.due(d, 0, inbox).is_empty())
+    let Some(r) = d.repo else { panic("no repository") }
+    let mut r = r
+    r.learn(git.Own { settings: [], ignore: "", attributes: "" })
+    d.repo = Some(r)
+    assert(w.due(d, 0, inbox) == [check])
+    // a pull waits until it is done, but not for ever
+    d.jobs = [pull]
+    assert(w.due(d, 10, inbox).is_empty())
+    d.jobs = []
+    assert(w.due(d, 20, inbox).is_empty())
+    w.over(check, true, 30)
+    assert(w.due(d, 40, inbox) == [pull])
+    // nor is one begun beside it
+    assert(w.due(d, 999999, inbox).is_empty())
+    w.over(pull, true, 1000000)
+    assert(w.due(d, 1179999, inbox).is_empty() && w.due(d, 1180000, inbox) == [check])
+    d.jobs = [pull]
+    assert(w.due(d, 1211000, inbox) == [pull])
+    d.jobs = []
+    w.over(pull, false, 1211000)
+    // it is tried again later and later
+    w.over(check, false, 2000000)
+    assert(w.due(d, 2059999, inbox).is_empty() && w.due(d, 2060000, inbox) == [check])
+    w.over(check, false, 3000000)
+    assert(w.due(d, 3119999, inbox).is_empty() && w.due(d, 3120000, inbox) == [check])
+    w.over(check, true, 4000000)
+    // and not at all where that is turned off
+    r.learn(git.Own { settings: [("limencode", "autofetch", "false")], ignore: "", attributes: "" })
+    d.repo = Some(r)
+    let _ = heard(inbox)
+    assert(w.due(d, 9000000, inbox).is_empty())
+    assert_eq(heard(inbox), [app.Msg.Checked("origin", "Git's setting limencode.autofetch is off")])
+}
+
 test "a conversation is sent again when it goes on" (fs: virtual Fs) {
     let inbox: Chan[app.Msg] = channel(100)
     let rows = |n: Int| (0..<n).map(|i| "\{\"type\":\"user\",\"cwd\":\"/w/app\",\"message\":\{\"content\":\"say {i}\"}}\n").join("")
@@ -1105,7 +1296,7 @@ test "the repository a folder is in" (fs: virtual Fs) {
 test "all that is asked of the runner gets there whole" {
     let w = pulls.Whole { pull: pulls.made_up(7, "Faster", "ana", "topic"), me: "ana", repo: "a/b", remote: "origin", body: "", commits: 1, came: 1, gone: 1, state: "clean", tip: "", ways: [], talk: [], reviews: [], threads: [], runs: [] }
     let c = app.Commit { message: "One", all: false, amend: true, who: "Ann <ann@example.com>", anyway: false }
-    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
+    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Check("origin"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
     for what in asks {
         let j = Job { at: "/r", what: what }
         let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }
