@@ -22,7 +22,8 @@ Apple silicon comes first.
   type. The old side is only to read. A file that was changed elsewhere
   meanwhile is not written over without asking.
 - **Git graph**: every branch, tag and merge as a tree. A press on a commit
-  unfolds its message and files.
+  unfolds its message and files. It opens beside the code, and a second press on
+  its button goes back.
 - **Explorer**, which a folder opens on, with every file in git's colours. A
   file shows marks beside the lines that changed, and a press on one opens the
   diff. **Source Control** (⌥⌘G) lists what changed, each file with its
