@@ -405,8 +405,11 @@ pub enum Ask {
     // pictures, as a Markdown file calls them
     Photos(Str, List[Str]),
     Forget(List[ui.Photo]),
-    // pages of a PDF to draw, and which reading of it they are of
-    Leaves(Str, Str, List[Int]),
+    // pages of a PDF to draw, which reading of it they are of, and how long
+    // their longer side is to be
+    Leaves(Str, Str, Int, List[Int]),
+    // the same for the two sides of a change
+    Halves(Target, List[git.Change], Str, Int, List[Int]),
     // texts, as a file of LaTeX calls them
     Texts(Str, List[Str]),
     // a text to find in all files
@@ -634,6 +637,8 @@ pub enum Msg {
     Shown(Str, Str, Option[ui.Photo]),
     // how large the pages of a PDF are, by which reading of it, and one of them
     Shelved(Str, Str, Result[List[(Float, Float)], Str]),
+    // the same for the two sides of a change
+    Paired(Target, Str, shelf.Both),
     Drawn(Str, Str, Int, Option[ui.Photo]),
     // the texts that a file of LaTeX takes in, as far as they are there
     Lent(Str, List[(Str, Option[Str])]),
@@ -1501,7 +1506,9 @@ fn status(a: App) -> Str {
     let i = if t.sections.is_empty() { 0 } else { section_of(a, t) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
     if let Some(c) = caret_commit(a) { return c.map(|c| "{c.author}, {day(c)}: {c.title}") ?? "This line is not committed yet" }
-    if shelf_of(a).is_some() { return s.path }
+    if let Some((_, x)) = shelf_of(a) {
+        return if x.both.is_some() { "{s.path}, {x.summary()}" } else { s.path }
+    }
     if s.mark == "" {
         let n = s.new.lines.len()
         let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
@@ -1770,10 +1777,20 @@ fn only_page(a: App) -> Bool { paged(a) == Page && reads(a) || shelf_of(a).is_so
 
 // ---------- PDFs ----------
 
+// By what a tab's PDF is known, "" for a tab that can have none.
+pub fn shelf_key(of: Target) -> Str {
+    match of {
+        Plain(path) => path,
+        // no path has these
+        Work(..) | PartOf(..) => "\0{of}",
+        _ => "",
+    }
+}
+
 // The PDF that is in sight, once its pages are known.
 fn shelf_of(a: App) -> Option[(Str, shelf.Shelf)] {
-    let Some(Plain(path)) = a.tabs.get(a.at).map(|t| t.of) else { return None }
-    a.shelves.get(path).map(|s| (path, s))
+    let key = shelf_key(a.tabs.get(a.at)?.of?)
+    a.shelves.get(key).map(|s| (key, s))
 }
 
 fn zoom(a: App) -> Float { a.size / 12.5 }
@@ -1787,15 +1804,26 @@ fn shelve(mut a: App, path: Str, stamp: Str, all: Result[List[(Float, Float)], S
         Err(_) if was.map(|s| s.leaves.len() > 0) == Some(true) => { return },
         Err(e) => shelf.new(stamp, [], e),
     }
+    put_shelf(mut a, path, now)
+}
+
+// In place of the one there was, at the same page.
+fn put_shelf(mut a: App, key: Str, now: shelf.Shelf) {
     let mut now = now
-    if let Some(s) = was {
-        if s.stamp == stamp { return }
+    if let Some(s) = a.shelves.get(key) {
+        if s.stamp == now.stamp { return }
         for i in 0..<a.tabs.len() {
-            if a.tabs[i].of == Plain(path) { a.tabs[i].read = now.follow(s, a.tabs[i].read) }
+            if shelf_key(a.tabs[i].of) == key { a.tabs[i].read = now.follow(s, a.tabs[i].read) }
         }
         a.asks.push(Forget(s.pictures()))
     }
-    a.shelves[path] = now
+    a.shelves[key] = now
+}
+
+fn drop_shelf(mut a: App, key: Str) {
+    let Some(s) = a.shelves.get(key) else { return }
+    a.asks.push(Forget(s.pictures()))
+    a.shelves.remove(key)
 }
 
 // Asks for the pages in sight, and lets go of those that are not.
@@ -1803,9 +1831,14 @@ fn prepare_shelf(mut a: App, path: Str) {
     let mut s = a.shelves[path]
     a.shelves.remove(path)
     let read = s.fit(a.tabs[a.at].read, a.area, zoom(a))
+    let read = s.unfold(a.whole, read)
+    let read = s.fit(read, a.area, zoom(a))
     a.tabs[a.at].read = read
     let (asks, gone) = s.turn(read)
-    if asks.len() > 0 { a.asks.push(Leaves(path, s.stamp, asks)) }
+    let t = a.tabs[a.at]
+    if asks.len() > 0 {
+        a.asks.push(if s.both.is_some() { Halves(t.of, t.from, s.stamp, s.sharpness(), asks) } else { Leaves(path, s.stamp, s.sharpness(), asks) })
+    }
     if gone.len() > 0 { a.asks.push(Forget(gone)) }
     a.shelves[path] = s
 }
@@ -1816,10 +1849,8 @@ fn to_leaf(mut a: App, s: shelf.Shelf, i: Int) {
 
 // Lets go of the PDFs that no tab is of.
 fn clear_shelves(mut a: App) {
-    for (path, s) in a.shelves.entries() {
-        if a.tabs.any(|t| t.of == Plain(path)) { continue }
-        a.asks.push(Forget(s.pictures()))
-        a.shelves.remove(path)
+    for path in a.shelves.keys() {
+        if !a.tabs.any(|t| shelf_key(t.of) == path) { drop_shelf(mut a, path) }
     }
 }
 
@@ -2027,7 +2058,7 @@ fn tick_box(mut a: App, line: Int) {
 
 fn page_key(mut a: App, k: Str, held: ui.Held) {
     if let Some((_, s)) = shelf_of(a) && (k == "Left" || k == "Right") {
-        return to_leaf(mut a, s, s.current(a.tabs[a.at].read) + if k == "Left" { -1 } else { 1 })
+        return to_leaf(mut a, s, s.first(a.tabs[a.at].read) + if k == "Left" { -1 } else { 1 })
     }
     let screen = a.area.1 - 40.0
     let by = match k {
@@ -2043,6 +2074,8 @@ fn page_key(mut a: App, k: Str, held: ui.Held) {
         },
         "]" => { return next_file(mut a, 1) },
         "[" => { return next_file(mut a, -1) },
+        "n" => { return next_change(mut a, 1) },
+        "p" => { return next_change(mut a, -1) },
         "Escape" => {
             a.over = None
             return
@@ -2137,7 +2170,7 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
     if in_tree(a) { return [] }
     let mut words = [if let Some((_, s)) = shelf_of(a) {
-        (if s.leaves.is_empty() { "PDF" } else { "Page {s.current(t.read) + 1} of {s.leaves.len()}" }, Quick(":"))
+        (s.label(t.read), Quick(":"))
     } else if reads(a) {
         (match paged(a) {
             Text => "Text",
@@ -3669,6 +3702,10 @@ fn scroll(mut a: App, dx: Float, dy: Float) {
 // Puts the caret at the next change, or the one before.
 fn next_change(mut a: App, by: Int) {
     let Some(t) = a.tabs.get(a.at) else { return }
+    if let Some((_, s)) = shelf_of(a) {
+        if let Some(i) = s.change(t.read, by) { to_leaf(mut a, s, i) }
+        return
+    }
     let f = frame(a, t)
     let top = (t.top / f.tall).to_int()
     // from the caret, or when that is out of sight from what is in sight
@@ -4041,6 +4078,10 @@ fn hear(mut a: App, what: ui.Input) {
         match what {
             // a trackpad is never quite straight
             ui.Wheel(dx, dy) => if dx.abs() > dy.abs() { a.shelves[path].slide(dx) } else { a.tabs[a.at].read = a.tabs[a.at].read + dy },
+            ui.Down(_, y, _, _) => {
+                let read = a.shelves[path].press(y, a.tabs[a.at].read)
+                a.tabs[a.at].read = read
+            },
             ui.Pressed(k, held) => page_key(mut a, k, held),
             _ => {},
         }
@@ -4173,6 +4214,8 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
         a.tabs[i].look.shut = map()
     }
     a.tabs[i].loaded = true
+    // changed back to what it was, it has no two sides
+    if sections.is_empty() { drop_shelf(mut a, shelf_key(of)) }
     a.tabs[i].from = if let Plain(path) = of { a.changed.filter(|c| c.path == path) } else { from }
     // a conversation is read from its end, and goes on there
     let ended = is_talk(of) && (!anew || i == a.at && a.tabs[i].read >= sheet_most(a) - 40.0)
@@ -4311,7 +4354,7 @@ fn act_on(mut a: App, m: Msg) {
         Find => find_here(mut a),
         FindNext => to_match(mut a, 1),
         FindBefore => to_match(mut a, -1),
-        ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, n.min(s.leaves.len() - 1)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
+        ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, s.row_of(n)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
             Made(id) if id.starts_with("#") => go_to(mut a, of),
@@ -4547,9 +4590,11 @@ fn act_on(mut a: App, m: Msg) {
             for (path, names) in a.texts.keys().group_by(|k| k.0).entries() { a.asks.push(Texts(path, names.map(|k| k.1))) }
         },
         Shown(path, name, photo) => { a.photos[(path, name)] = photo },
+        Paired(of, stamp, both) => put_shelf(mut a, shelf_key(of), shelf.pair(stamp, both, a.whole)),
         Shelved(path, stamp, all) => shelve(mut a, path, stamp, all),
         Drawn(path, stamp, i, photo) => if a.shelves.get(path).map(|s| s.stamp) == Some(stamp) {
-            a.shelves[path].has(i, photo)
+            let was = a.shelves[path].has(i, photo)
+            if was.len() > 0 { a.asks.push(Forget(was)) }
         } else if let Some(p) = photo { a.asks.push(Forget([p])) },
         Lent(path, all) => {
             for (name, one) in all { a.texts[(path, name)] = one }
@@ -6011,7 +6056,7 @@ test "a PDF shows its pages" {
     t.tell(Loaded(Plain("a.pdf"), [], [doc.said("a.pdf", "a.pdf", "", "Binary file, 2 KB")]))
     let sizes = (0..<20).map(|_| (400.0, 600.0))
     t.tell(Shelved("a.pdf", "one", Ok(sizes)))
-    assert_eq(t.state.asks.last(), Some(Leaves("a.pdf", "one", [0, 1])))
+    assert_eq(t.state.asks.last(), Some(Leaves("a.pdf", "one", 2560, [0, 1])))
     t.tell(Drawn("a.pdf", "one", 0, Some(ui.no_photo(9.0, 9.0))))
     assert("{board(t.state)}".contains("Shot("))
     let says = |a: App| bar_parts(a).any(|p| p.2 == "Page 1 of 20")
@@ -6045,6 +6090,38 @@ test "a PDF shows its pages" {
     assert(t.state.over.is_none() && t.state.drafts.is_empty())
     // the pictures go with the tab
     t.tell(CloseTab(0))
+    assert(t.state.shelves.is_empty())
+}
+
+test "a PDF that changed has its old pages beside the new ones" {
+    let mut t = opened()
+    let c = changed("a.pdf", Modified)
+    t.tell(Found({ git.nothing() with head: t.state.head, changed: [c], files: ["a.pdf", "b.yaml"] }))
+    hears(mut t, ui.Sized(1000.0, 600.0))
+    let of = Work("a.pdf", false)
+    t.tell(Reveal(of))
+    assert_eq(t.state.asks.last(), Some(Load(of, [c])))
+    t.tell(Loaded(of, [c], [doc.said("a.pdf", "a.pdf", "M", "Binary file, 2 KB before and 3 KB now")]))
+    let pages = (0..<9).map(|_| (400.0, 600.0))
+    let run = |same: Bool, a: Int, n: Int| diff.Run { same: same, a: a, b: a, n: n, m: n }
+    let both = shelf.Both { old: pages, new: pages, runs: [run(true, 0, 4), run(false, 4, 1), run(true, 5, 3), run(false, 8, 1)] }
+    t.tell(Paired(of, "one", both))
+    assert_eq(status(t.state), "a.pdf, 2 pages changed")
+    let Some(Halves(_, from, "one", sharp, keys)) = t.state.asks.last() else { panic("no pages") }
+    assert_eq((from, keys), ([c], [9, 8]))
+    assert(sharp < 2560)
+    t.tell(Drawn(shelf_key(of), "one", 8, Some(ui.no_photo(9.0, 9.0))))
+    assert("{board(t.state)}".contains("Shot("))
+    // from one change to the next, and to a page that is folded
+    t.tell(Next)
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 5 of 9"))
+    hears(mut t, ui.Pressed("n", no_keys()))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 9 of 9"))
+    let folded = t.state.shelves[shelf_key(of)].leaves.len()
+    assert(t.menu("Whole Files"))
+    assert_eq((folded, t.state.shelves[shelf_key(of)].leaves.len()), (4, 9))
+    // changed back, there is nothing to hold against each other
+    t.tell(Loaded(of, [], []))
     assert(t.state.shelves.is_empty())
 }
 

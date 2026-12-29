@@ -1,13 +1,24 @@
 // The pages of a PDF, one under the other: how large each is, where it is, and
 // the pictures of those in sight. Places in it are in points of the file, from
-// the top of the first page.
+// the top of the first page. Of a PDF that changed the old pages are at the
+// left and the new ones at the right, and those that are the same are folded.
+use diff
 use native
 use ui
 
 pub struct Shelf {
     // which reading of the file it is of
     pub stamp: Str,
+    // how large each row is, and what is in it
     pub leaves: List[(Float, Float)],
+    rows: List[Row],
+    // the two that are beside each other, and what of them is unfolded
+    pub both: Option[Both],
+    whole: Bool,
+    open: Map[Int, Bool],
+    // how many pages there are, and how wide it is at most
+    pub count: Int,
+    room: Float,
     // why there are none, or not all
     pub trouble: Str,
     // where each page begins, and the end of the last
@@ -15,6 +26,8 @@ pub struct Shelf {
     wide: Float,
     // those that were asked for, None until they are there
     photos: Map[Int, Option[ui.Photo]],
+    // how long the longer side of each is to be
+    sharp: Map[Int, Int],
     lost: Map[Int, Bool],
     // the canvas and how large all is on it, as it was last fitted
     area: (Float, Float),
@@ -23,34 +36,191 @@ pub struct Shelf {
     aside: Float,
 }
 
+// How large the pages of two readings are, and which of them are the same.
+pub struct Both {
+    pub old: List[(Float, Float)],
+    pub new: List[(Float, Float)],
+    pub runs: List[diff.Run],
+}
+
+// A page, or an old one and its new one, or some that are the same. Which old
+// and new pages it is of, from one to before another.
+struct Row {
+    cells: List[Cell],
+    old: (Int, Int),
+    new: (Int, Int),
+    changed: Bool,
+    // which run it stands for, when it is folded, and what it says then
+    folds: Option[Int],
+    words: Str,
+}
+
+// A page in its row: which it is, where from the row's left, and how large. The
+// pages of an old reading have the odd numbers when there are two.
+struct Cell {
+    key: Int,
+    x: Float,
+    wide: Float,
+    tall: Float,
+    ink: Option[ui.Ink],
+}
+
 // Between two pages, and around them.
 fn gap() -> Float { 14.0 }
 
 // As wide as a page is at most while the letters have their usual size.
 fn widest() -> Float { 900.0 }
 
-// The longer side of a page's picture: the most that the platform makes, which
-// is a point of a fine screen for each when a sheet of paper is `widest`.
-pub fn long() -> Float { 2560.0 }
+// The longer side of a page's picture at most: more the platform does not make.
+pub fn long() -> Int { 2560 }
 
 pub fn new(stamp: Str, leaves: List[(Float, Float)], trouble: Str) -> Shelf {
+    let rows = leaves.with_index().map(|p| Row { cells: [Cell { key: p.0, x: 0.0, wide: p.1.0, tall: p.1.1, ink: None }], old: (0, 0), new: (p.0, p.0 + 1), changed: false, folds: None, words: "" })
+    let mut s = Shelf { stamp: stamp, leaves: [], rows: [], both: None, whole: false, open: map(), count: leaves.len(), room: widest(), trouble: trouble, tops: [], wide: 1.0, photos: map(), sharp: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0, aside: 0.0 }
+    s.lay(rows, leaves)
+    s
+}
+
+fn lay(mut self: Shelf, rows: List[Row], leaves: List[(Float, Float)]) {
     let mut tops = [0.0]
     let mut wide = 1.0
     for (w, h) in leaves {
         tops.push(tops[tops.len() - 1] + h)
         if w > wide { wide = w }
     }
-    Shelf { stamp: stamp, leaves: leaves, trouble: trouble, tops: tops, wide: wide, photos: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0, aside: 0.0 }
+    self.rows = rows
+    self.leaves = leaves
+    self.tops = tops
+    self.wide = wide
+}
+
+// The old and the new pages beside each other; one that has no other side is
+// shown alone.
+pub fn pair(stamp: Str, both: Both, whole: Bool) -> Shelf {
+    let mut s = new(stamp, [], "This PDF has no pages")
+    s.both = Some(both)
+    s.whole = whole
+    s.count = both.new.len()
+    let alone = both.old.is_empty() || both.new.is_empty()
+    s.room = if alone { widest() } else { widest() * 2.0 }
+    s.arrange()
+    s
+}
+
+fn arrange(mut self: Shelf) {
+    let Some(b) = self.both else { return }
+    let mut wide = 1.0
+    for (w, _) in b.old + b.new {
+        if w > wide { wide = w }
+    }
+    let alone = b.old.is_empty() || b.new.is_empty()
+    let between = if alone { 0.0 } else { wide * 0.03 }
+    let all = if alone { wide } else { wide * 2.0 + between }
+    // when nothing else is to be seen, all is shown
+    let folds = !self.whole && b.runs.any(|r| !r.same)
+    let mut rows: List[Row] = []
+    let mut leaves: List[(Float, Float)] = []
+    for (n, r) in b.runs.with_index() {
+        if r.same && folds && !self.open.contains(n) {
+            let (from, to) = (r.b + 1, r.b + r.m)
+            let words = if r.m == 1 { "Page {from} is the same" } else { "Pages {from} to {to} are the same" }
+            rows.push(Row { cells: [], old: (r.a, r.a + r.n), new: (r.b, r.b + r.m), changed: false, folds: Some(n), words: words })
+            leaves.push((all, all * 0.03))
+            continue
+        }
+        for k in 0..<r.n.max(r.m) {
+            let mut cells: List[Cell] = []
+            let mut tall = 1.0
+            let mut add = |w: Float, h: Float, key: Int, x: Float, ink: ui.Ink, mut cells: List[Cell]| {
+                cells.push(Cell { key: key, x: x + (wide - w) / 2.0, wide: w, tall: h, ink: if r.same || alone { None } else { Some(ink) } })
+            }
+            if k < r.n {
+                let (w, h) = b.old[r.a + k]
+                add(w, h, (r.a + k) * 2 + 1, 0.0, ui.Red, mut cells)
+                if h > tall { tall = h }
+            }
+            if k < r.m {
+                let (w, h) = b.new[r.b + k]
+                add(w, h, (r.b + k) * 2, if alone { 0.0 } else { wide + between }, ui.Green, mut cells)
+                if h > tall { tall = h }
+            }
+            let (i, j) = (r.a + k.min(r.n), r.b + k.min(r.m))
+            rows.push(Row { cells: cells, old: (i, (i + 1).min(r.a + r.n)), new: (j, (j + 1).min(r.b + r.m)), changed: !r.same, folds: None, words: "" })
+            leaves.push((all, tall))
+        }
+    }
+    self.lay(rows, leaves)
+}
+
+// Shows the pages that are the same too, or folds them, and gives how far down
+// the page that was read is then.
+pub fn unfold(mut self: Shelf, whole: Bool, read: Float) -> Float {
+    if self.both.is_none() || self.whole == whole { return read }
+    self.whole = whole
+    self.open = map()
+    self.again(read)
+}
+
+fn again(mut self: Shelf, read: Float) -> Float {
+    let (i, part) = self.at(read + gap())
+    let was = self.rows.get(i)
+    self.arrange()
+    let Some(r) = was else { return 0.0 }
+    if read <= 0.0 { return 0.0 }
+    let now = self.rows.with_index().find(|p| if r.new.1 > r.new.0 { p.1.new.0 <= r.new.0 && p.1.new.1 > r.new.0 } else { p.1.old.0 <= r.old.0 && p.1.old.1 > r.old.0 })
+    let Some((n, x)) = now else { return 0.0 }
+    self.put((n, if x.folds == r.folds { part } else { 0.0 }))
+}
+
+// A press: what is folded there is shown.
+pub fn press(mut self: Shelf, y: Float, read: Float) -> Float {
+    let Some(r) = self.rows.get(self.at(read + y).0) else { return read }
+    let Some(n) = r.folds else { return read }
+    self.open[n] = true
+    self.arrange()
+    read
+}
+
+// The row that has a new page.
+pub fn row_of(self: Shelf, page: Int) -> Int {
+    self.rows.with_index().find(|p| p.1.new.0 <= page && p.1.new.1 > page).map(|p| p.0) ?? (self.rows.len() - 1)
+}
+
+// The row that the top of the canvas is at.
+pub fn first(self: Shelf, top: Float) -> Int { self.at(top + gap() + 1.0).0 }
+
+// The next row with pages that differ, or the one before.
+pub fn change(self: Shelf, top: Float, by: Int) -> Option[Int] {
+    let now = self.first(top)
+    let all = self.rows.with_index().filter(|p| p.1.changed).map(|p| p.0)
+    if by > 0 {
+        // one that is at the top is there already, but not one further down
+        all.find(|i| i > now)
+    } else { all.reverse().find(|i| i < now) }
+}
+
+// Where one is, for the bar.
+pub fn label(self: Shelf, top: Float) -> Str {
+    let Some(r) = self.rows.get(self.current(top)) else { return "PDF" }
+    if r.new.1 <= r.new.0 { "Old Page {r.old.0 + 1}" } else { "Page {r.new.0 + 1} of {self.count}" }
+}
+
+// What there is to say about two of them.
+pub fn summary(self: Shelf) -> Str {
+    let Some(b) = self.both else { return "" }
+    let some = b.runs.filter(|r| !r.same)
+    if some.is_empty() { return "no page looks different" }
+    let pages = |n: Int, what: Str| if n == 0 { [] } else { ["{n} {if n == 1 { "page" } else { "pages" }} {what}"] }
+    let other = some.sum_by(|r| r.n.min(r.m))
+    (pages(other, "changed") + pages(some.sum_by(|r| r.m) - other, "added") + pages(some.sum_by(|r| r.n) - other, "removed")).join(", ")
 }
 
 // How large a point of the file is on the canvas.
 pub fn scale(self: Shelf) -> Float {
     let room = self.area.0 - gap() * 2.0 - 8.0
-    let want = widest() * self.zoom
-    // made larger than usual, it can be wider than the canvas
-    let wide = if want < room { want } else if self.zoom <= 1.0 { room } else {
-        (if widest() < room { widest() } else { room }) * self.zoom
-    }
+    // as wide as there is room for, and larger or smaller from there: made
+    // larger than usual, it can be wider than the canvas
+    let wide = (if self.room < room { self.room } else { room }) * self.zoom
     if wide < 40.0 { 40.0 / self.wide } else { wide / self.wide }
 }
 
@@ -122,33 +292,68 @@ pub fn current(self: Shelf, top: Float) -> Int {
 // The first page in sight and the last.
 fn seen(self: Shelf, top: Float) -> (Int, Int) { (self.at(top).0, self.at(top + self.area.1).0) }
 
+// How long the longer side of a page's picture is to be: two for each point it
+// has on the canvas, as a fine screen shows them, and no more, as a picture
+// takes four bytes for each. In steps, so that it is not made again each time
+// that the window is a bit larger.
+pub fn sharpness(self: Shelf) -> Int {
+    let mut most = 1.0
+    for r in self.rows {
+        for c in r.cells {
+            if c.wide > most { most = c.wide }
+            if c.tall > most { most = c.tall }
+        }
+    }
+    let want = (most * self.scale() * 2.0).to_int()
+    ((want + 255) / 256 * 256).max(512).min(long())
+}
+
 // Which pages to ask for now, those in sight first, and the pictures that are
 // far away and of no use.
 pub fn turn(mut self: Shelf, top: Float) -> (List[Int], List[ui.Photo]) {
-    if self.leaves.is_empty() { return ([], []) }
+    if self.rows.is_empty() { return ([], []) }
     let (a, b) = self.seen(top)
+    let sharp = self.sharpness()
     let mut asks: List[Int] = []
+    let mut near: Map[Int, Bool] = map()
     for i in (a..<b + 1) + [b + 1, a - 1] {
-        if i < 0 || i >= self.leaves.len() || self.photos.contains(i) || self.lost.contains(i) { continue }
-        self.photos[i] = None
-        asks.push(i)
+        let Some(r) = self.rows.get(i) else { continue }
+        for c in r.cells {
+            near[c.key] = true
+            if self.lost.contains(c.key) { continue }
+            // one that is there stays until the sharper one is
+            if self.photos.contains(c.key) && (i < a || i > b || (self.sharp.get(c.key) ?? 0) >= sharp) { continue }
+            if !self.photos.contains(c.key) { self.photos[c.key] = None }
+            self.sharp[c.key] = sharp
+            asks.push(c.key)
+        }
     }
     let mut out: List[ui.Photo] = []
-    for (i, p) in self.photos.entries() {
+    for (key, p) in self.photos.entries() {
         // one that is on its way is let go of when it is here
-        if (i < a - 2 || i > b + 2) && let Some(p) = p {
+        if !near.contains(key) && let Some(p) = p {
             out.push(p)
-            self.photos.remove(i)
+            self.photos.remove(key)
         }
     }
     (asks, out)
 }
 
-pub fn has(mut self: Shelf, i: Int, p: Option[ui.Photo]) {
-    if p.is_some() { self.photos[i] = p } else {
-        self.photos.remove(i)
-        self.lost[i] = true
+// A picture that was asked for, and the one that it takes the place of.
+pub fn has(mut self: Shelf, key: Int, p: Option[ui.Photo]) -> List[ui.Photo] {
+    let was = match self.photos.get(key) {
+        Some(Some(old)) => [old],
+        _ => [],
     }
+    if p.is_some() {
+        self.photos[key] = p
+        return was
+    }
+    if was.is_empty() {
+        self.photos.remove(key)
+        self.lost[key] = true
+    }
+    []
 }
 
 pub fn pictures(self: Shelf) -> List[ui.Photo] {
@@ -167,13 +372,28 @@ pub fn draw(self: Shelf, top: Float, mut out: List[ui.Shape]) {
         let by = self.scale()
         let (a, b) = self.seen(top)
         for i in a..<b + 1 {
-            let (pw, ph) = (self.leaves[i].0 * by, self.leaves[i].1 * by)
-            let (x, y) = ((w - pw) / 2.0 - self.aside, self.down(i, by) - top)
-            inside.push(ui.Box(x - 1.0, y - 1.0, pw + 2.0, ph + 2.0, ui.Sheer(ui.Grey, 0.3)))
-            inside.push(ui.Box(x, y, pw, ph, native.white()))
-            match self.photos.get(i) {
-                Some(Some(p)) => inside.push(ui.Shot(x, y, pw, ph, p)),
-                _ => if self.lost.contains(i) { inside.push(ui.Words(w / 2.0, y + ph / 2.0, "Page {i + 1} can't be drawn here", 13.0, ui.Around, ui.Rgb(130, 130, 130))) },
+            let r = self.rows[i]
+            let (left, y) = ((w - self.leaves[i].0 * by) / 2.0 - self.aside, self.down(i, by) - top)
+            if r.folds.is_some() {
+                let (fw, fh) = (self.leaves[i].0 * by, self.leaves[i].1 * by)
+                inside.push(native.round(left, y, fw, fh, 6.0, ui.Sheer(ui.Grey, 0.18)))
+                inside.push(ui.Words(left + fw / 2.0, y + fh / 2.0, r.words, 12.0, ui.Around, ui.Faint))
+            }
+            for c in r.cells {
+                let (x, pw, ph) = (left + c.x * by, c.wide * by, c.tall * by)
+                let (edge, ink) = match c.ink {
+                    Some(ink) => (3.0, ink),
+                    None => (1.0, ui.Sheer(ui.Grey, 0.3)),
+                }
+                inside.push(ui.Box(x - edge, y - edge, pw + edge * 2.0, ph + edge * 2.0, ink))
+                inside.push(ui.Box(x, y, pw, ph, native.white()))
+                match self.photos.get(c.key) {
+                    Some(Some(p)) => inside.push(ui.Shot(x, y, pw, ph, p)),
+                    _ => if self.lost.contains(c.key) {
+                        let page = if self.both.is_some() { c.key / 2 } else { c.key }
+                        inside.push(ui.Words(x + pw / 2.0, y + ph / 2.0, "Page {page + 1} can't be drawn here", 13.0, ui.Around, ui.Rgb(130, 130, 130)))
+                    },
+                }
             }
         }
     }
@@ -214,13 +434,13 @@ test "pages under each other, and those in sight" {
     // the same place in a smaller size, and no further than there is something
     let there = s.put((4, 0.25))
     let here = s.fit(there, area, 0.5)
-    assert_eq(s.scale(), 450.0 / 800.0)
+    assert_eq(s.scale(), 0.5)
     assert_eq(s.at(here + 0.001).0, 4)
     assert_eq(s.fit(1.0e9, area, 1.0), s.most())
     assert_eq(s.turn(0.0), ([0, 1], []))
     assert_eq(s.turn(0.0), ([], []))
-    s.has(0, Some(ui.no_photo(1.0, 1.0)))
-    s.has(1, None)
+    assert_eq(s.has(0, Some(ui.no_photo(1.0, 1.0))), [])
+    assert_eq(s.has(1, None), [])
     // far down the first is let go of, and is asked for again after that
     let (asks, gone) = s.turn(s.most())
     assert_eq((asks, gone.len()), ([9, 8], 1))
@@ -233,4 +453,56 @@ test "pages under each other, and those in sight" {
     assert_eq(none.fit(9.0, area, 1.0), 0.0)
     none.draw(0.0, mut out)
     assert("{out}".contains("This is not a PDF"))
+}
+
+test "two readings beside each other" {
+    let page = (600.0, 800.0)
+    let run = |same: Bool, a: Int, b: Int, n: Int, m: Int| diff.Run { same: same, a: a, b: b, n: n, m: m }
+    // one changed, one came after it, and one of the last went
+    let runs = [run(true, 0, 0, 3, 3), run(false, 3, 3, 1, 2), run(true, 4, 5, 4, 4), run(false, 8, 9, 1, 0)]
+    let both = Both { old: (0..<9).map(|_| page), new: (0..<9).map(|_| page), runs: runs }
+    let mut s = pair("a", both, false)
+    let _ = s.fit(0.0, (1000.0, 700.0), 1.0)
+    assert_eq(s.summary(), "1 page changed, 1 page added, 1 page removed")
+    assert_eq(s.rows.map(|r| r.words), ["Pages 1 to 3 are the same", "", "", "Pages 6 to 9 are the same", ""])
+    // the old third page and the new one, and then a new one alone
+    assert_eq(s.turn(0.0).0, [7, 6, 8])
+    assert_eq((s.change(0.0, 1), s.change(s.place(1), 1), s.change(s.place(2), 1), s.change(s.place(2), -1)), (Some(1), Some(2), Some(4), Some(1)))
+    assert_eq((s.row_of(1), s.row_of(4), s.row_of(8)), (0, 2, 3))
+    assert_eq((s.label(s.place(2)), s.label(s.most())), ("Page 5 of 9", "Old Page 9"))
+    let mut out: List[ui.Shape] = []
+    s.draw(s.place(1), mut out)
+    assert("{out}".contains("Red") && "{out}".contains("Green"))
+    // a press shows what is folded, and so does the whole of it, where one was
+    let mut one = s
+    let _ = one.press(20.0, 0.0)
+    assert_eq(one.rows.len(), 7)
+    let read = s.unfold(true, s.place(2))
+    assert_eq((s.rows.len(), s.first(read)), (10, 4))
+    let read = s.unfold(false, read)
+    assert_eq((s.rows.len(), s.first(read)), (5, 2))
+    // pictures are as sharp as they are seen, and made again when that is not enough
+    let small = s.sharpness()
+    assert(small < long() / 2 + 256)
+    let mut s = pair("a", both, false)
+    let _ = s.fit(0.0, (1000.0, 700.0), 1.0)
+    let _ = s.turn(0.0)
+    let old = ui.no_photo(1.0, 1.0)
+    assert_eq(s.has(6, Some(old)), [])
+    let read = s.fit(0.0, (1900.0, 700.0), 1.0)
+    assert(s.sharpness() > small)
+    assert(s.turn(read).0.contains(6))
+    assert_eq(s.turn(read).0, [])
+    assert_eq(s.has(6, Some(ui.no_photo(2.0, 2.0))), [old])
+    // a step smaller is smaller, also where two pages had no room for their usual size
+    let mut z = pair("a", both, false)
+    let _ = z.fit(0.0, (886.0, 600.0), 1.0)
+    let usual = z.scale()
+    let _ = z.fit(0.0, (886.0, 600.0), 0.92)
+    assert(z.scale() < usual)
+    // one that is new has no other side, and nothing is folded
+    let fresh = pair("a", Both { old: [], new: [page, page], runs: [run(false, 0, 0, 0, 2)] }, false)
+    assert_eq((fresh.leaves, fresh.summary()), ([page, page], "2 pages added"))
+    let same = pair("a", Both { old: [page], new: [page], runs: [run(true, 0, 0, 1, 1)] }, false)
+    assert_eq((same.leaves.len(), same.summary()), (1, "no page looks different"))
 }

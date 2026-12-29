@@ -35,6 +35,9 @@ Apple silicon comes first.
   or a press on the page's number in the status bar go to another page,
   and ⌘+ makes them larger. A PDF that is written again, as LaTeX does, shows again
   at the same place.
+- **A changed PDF** has its old pages at the left and the new ones at the right, each
+  that differs with a red or a green edge. Those that are the same are folded, until
+  a press or *Whole Files*, and the keys for changes go from one to the next.
 - **Worktrees and submodules**, also of a bare repository, are listed in Source
   Control with their branches. A press, or *Switch Worktree…*, goes to one, at
   the same file. *New Worktree…* makes one for a branch, beside the main folder,
@@ -226,6 +229,10 @@ previous change, `]` and `[` to files, and space scrolls.
 - A PDF can't be searched, its text can't be selected, and its links do nothing.
   One that is encrypted, also without a password, is coarse or does not open.
   On Linux nothing draws the pages.
+- What differs within a page of a PDF is not marked, only that something does. It goes by
+  what the page draws with, not by how it looks: a program that numbers its letters
+  anew can make a page count as changed that looks the same, and a font that alone
+  changed is not seen. Of all files at once, a PDF still shows only its size.
 - LaTeX is read by the app itself, not by TeX: it looks like the document, but
   lines and pages end elsewhere, and the letters are the system's. TikZ and
   other drawings show as their name, what packages define is unknown unless it

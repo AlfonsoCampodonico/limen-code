@@ -3,6 +3,7 @@
 use agents
 use app
 use base64
+use compress
 use diff
 use doc
 use errands
@@ -48,6 +49,16 @@ pub struct Desk {
     // the files that were read in a folder without a repository, and when each
     // was written: in one with it git's status says what is another by now
     seen: Map[Str, Str],
+    // and the two sides of the change in one
+    pair: Option[Pair],
+}
+
+struct Pair {
+    of: app.Target,
+    stamp: Str,
+    // None for a side that is not there
+    old: Option[pdf.Book],
+    new: Option[pdf.Book],
 }
 
 // A PDF, and when it was written and how large it was.
@@ -582,10 +593,16 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             Photos(path, names) => if let Some(d) = on {
                 for name in names { inbox.send(app.Msg.Shown(path, name, picture(desk, d.fs, path, name))) }
             },
-            Leaves(path, stamp, which) => if let Some(d) = on {
+            Halves(of, changes, stamp, long, which) => if let Some(d) = on {
                 let mut d = d
                 on = None
-                for i in which { inbox.send(app.Msg.Drawn(path, stamp, i, leaf(mut d, desk, path, stamp, i, inbox))) }
+                for i in which { inbox.send(app.Msg.Drawn(app.shelf_key(of), stamp, i, half(mut d, desk, of, changes, stamp, long, i, inbox))) }
+                on = Some(d)
+            },
+            Leaves(path, stamp, long, which) => if let Some(d) = on {
+                let mut d = d
+                on = None
+                for i in which { inbox.send(app.Msg.Drawn(path, stamp, i, leaf(mut d, desk, path, stamp, long, i, inbox))) }
                 on = Some(d)
             },
             Forget(photos) => {
@@ -696,7 +713,7 @@ fn picture(desk: Ui, fs: Fs, path: Str, name: Str) -> Option[ui.Photo] {
                     // as large as the file says, and not as it is drawn
                     let mut b = b
                     let of = b.leaves[0]
-                    return ui.photo(desk, b.only(0, shelf.long())).ok().map(|p| { p with width: of.width, height: of.height })
+                    return ui.photo(desk, b.only(0, shelf.long().to_float())).ok().map(|p| { p with width: of.width, height: of.height })
                 }
                 return ui.photo(desk, data.to_bytes()).ok()
             }
@@ -726,13 +743,60 @@ fn shelve(mut d: Desk, path: Str, inbox: Chan[app.Msg]) {
 }
 
 // A page of a PDF, as the platform draws it.
-fn leaf(mut d: Desk, desk: Ui, path: Str, stamp: Str, i: Int, inbox: Chan[app.Msg]) -> Option[ui.Photo] {
+fn leaf(mut d: Desk, desk: Ui, path: Str, stamp: Str, long: Int, i: Int, inbox: Chan[app.Msg]) -> Option[ui.Photo] {
     if d.book.map(|b| b.path == path && b.stamp == stamp) != Some(true) { shelve(mut d, path, inbox) }
     let Some(h) = d.book else { return None }
     let Ok(b) = h.book else { return None }
     if h.stamp != stamp || i >= b.leaves.len() { return None }
     let mut b = b
-    ui.photo(desk, b.only(i, shelf.long())).ok()
+    ui.photo(desk, b.only(i, long.to_float())).ok()
+}
+
+// Reads both sides of a change in a PDF, and tells which pages are the same.
+fn match_up(mut d: Desk, of: app.Target, changes: List[git.Change], inbox: Chan[app.Msg]) {
+    let is_one = match of {
+        Work(..) | PartOf(..) => changes.len() == 1 && pdf.is_pdf(changes[0].path),
+        _ => false,
+    }
+    if !is_one { return }
+    let Some(r) = d.repo else { return }
+    let mut r = r
+    let old = r.content(changes[0], false)
+    let new = r.content(changes[0], true)
+    d.repo = Some(r)
+    // one that can't be read, or is no PDF, stays the two sizes it is said to be
+    let (Ok(old), Ok(new)) = (old, new) else { return }
+    if old.is_empty() && new.is_empty() { return }
+    let stamp = "{compress.crc32(old)} {old.len()} {compress.crc32(new)} {new.len()}"
+    let mut two: List[Option[pdf.Book]] = []
+    for b in [old, new] {
+        if b.is_empty() { two.push(None) } else if let Ok(b) = pdf.read(b) { two.push(Some(b)) } else { return }
+    }
+    let mut prints: List[Str] = []
+    for i in 0..<2 {
+        let mut all = ""
+        if let Some(b) = two[i] {
+            let mut b = b
+            two[i] = None
+            for k in 0..<b.leaves.len() { all = all + b.print(k) + "\n" }
+            two[i] = Some(b)
+        }
+        prints.push(all)
+    }
+    let sizes = |b: Option[pdf.Book]| b.map(|b| b.leaves.map(|p| (p.width, p.height))) ?? []
+    d.pair = Some(Pair { of: of, stamp: stamp, old: two[0], new: two[1] })
+    inbox.send(app.Msg.Paired(of, stamp, shelf.Both { old: sizes(two[0]), new: sizes(two[1]), runs: diff.runs(diff.text(prints[0]), diff.text(prints[1])) }))
+}
+
+// A page of either side, as the platform draws it: the odd ones are the old.
+fn half(mut d: Desk, desk: Ui, of: app.Target, changes: List[git.Change], stamp: Str, long: Int, i: Int, inbox: Chan[app.Msg]) -> Option[ui.Photo] {
+    if d.pair.map(|p| p.of == of && p.stamp == stamp) != Some(true) { match_up(mut d, of, changes, inbox) }
+    let Some(p) = d.pair else { return None }
+    if p.of != of || p.stamp != stamp { return None }
+    let Some(b) = if i % 2 == 1 { p.old } else { p.new } else { return None }
+    if i / 2 >= b.leaves.len() { return None }
+    let mut b = b
+    ui.photo(desk, b.only(i / 2, long.to_float())).ok()
 }
 
 // A text that a file of LaTeX takes in. It is called from beside the file that
@@ -800,7 +864,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map() }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -989,6 +1053,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     }
     d.repo = Some(r)
     if let Read(path) = ask { shelve(mut d, path, inbox) }
+    if let Load(of, changes) = ask { match_up(mut d, of, changes, inbox) }
     done
 }
 

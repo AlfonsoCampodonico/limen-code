@@ -66,7 +66,7 @@ to the reader of `.git`.
 18. Terminals: the user's own shell under the text.
 19. Sessions of Claude Code in the window, with what they ask.
 20. LaTeX and Beamer as a page, read by the app itself.
-21. PDFs, page by page as macOS draws them.
+21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 
 ## Next
 

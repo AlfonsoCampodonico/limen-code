@@ -7,6 +7,7 @@
 // A value is kept as the bytes it is written in, and read when it is needed.
 // Nothing here fails or goes on for ever on a file that is broken.
 use compress
+use hash
 
 pub struct Book {
     data: Bytes,
@@ -18,6 +19,8 @@ pub struct Book {
     tree: Int,
     // object streams that were read, and where each object in them is
     opened: Map[Int, (Bytes, List[(Int, Int)])],
+    // what the objects that pages draw with come down to, by number
+    prints: Map[Int, Str],
 }
 
 // Where an object is: at a byte, with its generation, or in an object stream
@@ -315,7 +318,7 @@ pub fn read(data: Bytes) -> Result[Book, Str] {
     // what is before the beginning is not counted
     let Some(from) = data.slice(0, 4096).to_str().index_of("%PDF-") else { return Err("This is not a PDF") }
     let data = if from > 0 { data.slice(from, data.len()) } else { data }
-    let mut b = Book { data: data, places: map(), trailer: map(), leaves: [], tree: 0, opened: map() }
+    let mut b = Book { data: data, places: map(), trailer: map(), leaves: [], tree: 0, opened: map(), prints: map() }
     b.tables()
     b.find_leaves()
     if b.leaves.is_empty() {
@@ -649,6 +652,89 @@ fn notes(mut self: Book, p: Leaf) -> (List[(Str, Bytes)], Str) {
     (out, marks)
 }
 
+// ---------- whether two pages are the same ----------
+
+// What a page comes down to: the same for two that are drawn alike, wherever
+// their objects are. Fonts are left out, as a file has only the letters that
+// are used in all of it: a letter elsewhere would make every page another one.
+pub fn print(mut self: Book, i: Int) -> Str {
+    let p = self.leaves[i]
+    let mut out = "{p.width} {p.height} {p.turned} {p.left} {p.low}\n".to_bytes()
+    let mut drawn = bytes([])
+    let has = p.has.get("Contents") ?? bytes([])
+    let list = self.follow(has)
+    for part in if list.len() > 0 && list[0] == 91 { items(list) } else { [has] } {
+        if let Some(id) = link(part) {
+            drawn.push_all(self.held(id).1)
+            drawn.push(10)
+        }
+    }
+    out.push_all(drawn)
+    // of what the page may use, only what it does: some files have one list for
+    // all their pages
+    let text = drawn.to_str()
+    for (kind, all) in dict(self.follow(p.has.get("Resources") ?? bytes([]))).entries() {
+        if kind == "Font" || kind == "ProcSet" { continue }
+        for (name, v) in dict(self.follow(all)).entries() {
+            if text.contains("/{name}") { self.pour(name, v, 0, mut out) }
+        }
+    }
+    for raw in items(self.follow(p.has.get("Annots") ?? bytes([]))) {
+        let d = dict(self.follow(raw))
+        for k in ["AP", "AS", "F", "Rect"] {
+            if d.contains("AP") && let Some(v) = d.get(k) { self.pour(k, v, 0, mut out) }
+        }
+    }
+    hash.sha1_hex(out)
+}
+
+// What a stream says of itself and holds, unpacked where that is known how.
+fn held(mut self: Book, id: Int) -> (Map[Str, Bytes], Bytes) {
+    let Some(At(at, _)) = self.places.get(id) else { return (map(), bytes([])) }
+    let Some((_, from)) = head(self.data, at) else { return (map(), bytes([])) }
+    if let Ok(all) = self.stream(from) { return all }
+    let end = value_end(self.data, from)
+    let d = dict(self.data.slice(from, end))
+    let size = whole(self.follow(d.get("Length") ?? bytes([]))) ?? 0
+    let word = skip(self.data, end)
+    if self.data.slice(word, word + 6).to_str() != "stream" { return (d, bytes([])) }
+    // as it is, with the end of the line before it
+    (d, self.data.slice(word + 6, word + 8 + size))
+}
+
+// Writes down a value with what it names in place of the names.
+fn pour(mut self: Book, name: Str, raw: Bytes, deep: Int, mut out: Bytes) {
+    out.push_all("/{name} ".to_bytes())
+    if deep > 24 { return }
+    if let Some(id) = link(raw) {
+        if !self.prints.contains(id) {
+            // one that names itself ends here
+            self.prints[id] = "itself"
+            let mut all = bytes([])
+            let value = self.object(id)
+            if value.len() > 1 && value[0] == 60 && value[1] == 60 {
+                let (d, b) = self.held(id)
+                let d = if d.is_empty() { dict(value) } else { d.filter(|k, _| !["Length", "Filter", "DecodeParms"].contains(k)) }
+                self.pour_all(d, deep + 1, mut all)
+                all.push_all(b)
+            } else { self.pour("", value, deep + 1, mut all) }
+            self.prints[id] = hash.sha1_hex(all)
+        }
+        out.push_all(self.prints[id].to_bytes())
+    } else if raw.len() > 1 && raw[0] == 60 && raw[1] == 60 {
+        self.pour_all(dict(raw), deep + 1, mut out)
+    } else if raw.len() > 0 && raw[0] == 91 {
+        for v in items(raw) { self.pour("", v, deep + 1, mut out) }
+    } else { out.push_all(raw) }
+}
+
+fn pour_all(mut self: Book, d: Map[Str, Bytes], deep: Int, mut out: Bytes) {
+    for k in d.keys().sort() {
+        // what leads back to the page or says nothing of how it looks
+        if !["Font", "Parent", "P", "StructParent", "StructParents", "Metadata", "PieceInfo", "LastModified", "PTEX.FileName", "PTEX.InfoDict", "PTEX.PageNumber"].contains(k) { self.pour(k, d[k], deep, mut out) }
+    }
+}
+
 // ---------- tests ----------
 
 // A file of these objects, the first being number 1, with a table.
@@ -775,4 +861,21 @@ test "objects packed in a stream, and a table with rows that differ" {
     // and without the table
     let lost = out.slice(0, five) + "trailer <<>>".to_bytes()
     assert_eq(sure(lost).leaves.len(), 1)
+}
+
+test "pages that are the same, wherever their objects are" {
+    let mut a = sure(made(some_objects(), ""))
+    let first = a.print(0)
+    assert(first != a.print(1))
+    // the same file with its objects under other numbers
+    let moved = ["<</Nothing 1>>"] + some_objects().map(|o| (1..<9).reverse().fold(o, |s, i| s.replace("{i} 0 R", "{i + 1} 0 R")))
+    let again = made(moved, "").to_str().replace("/Root 1 0 R", "/Root 2 0 R").to_bytes()
+    let mut b = sure(again)
+    assert_eq((b.print(0), b.print(1)), (first, a.print(1)))
+    // what is drawn on it, and what others put on it, count
+    let mut c = sure(made(some_objects().map(|o| o.replace("q Q", "Q q")), ""))
+    assert(c.print(0) != first && c.print(1) != a.print(1))
+    let mut d = sure(made(some_objects().map(|o| o.replace("[10 10 30 20]", "[10 10 30 25]")), ""))
+    assert(d.print(0) != first)
+    assert_eq(d.print(1), a.print(1))
 }
