@@ -120,7 +120,7 @@ def run(seed):
     for step in range(12):
         if r.random() < 0.8:
             shake(r, (one, two))
-        what = r.choice(["stage", "stage", "stage all", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "branch", "switch", "switch", "switch", "rename", "drop", "git gc"])
+        what = r.choice(["stage", "stage", "stage all", "parts", "parts out", "unstage", "unstage all", "restore", "commit", "commit all", "amend", "branch", "switch", "switch", "switch", "rename", "drop", "git gc"])
         changed = [l[3:].strip('"') for l in git(two, "status", "--porcelain=v1", "-uall", "--no-renames", "-z").split("\0") if l[1:2].strip()]
         staged = [l for l in git(two, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0") if l]
         some = r.sample(changed, r.randint(1, len(changed))) if changed else []
@@ -139,6 +139,20 @@ def run(seed):
                 if os.path.isfile(f"{one}/{p}") or os.path.islink(f"{one}/{p}"):
                     git(one, "update-index", "--add", "--replace", "--", p, ok=False)
             app(two, "stage", *some)
+        elif what in ("parts", "parts out"):
+            # change after change must come to what git makes of the whole
+            out = what == "parts out"
+            only = [l for l in git(two, "diff", *(["--cached"] if out else []), "--name-only", "--no-renames", "--diff-filter=M", "-z").split("\0") if l and not os.path.islink(os.path.join(two, l)) and l != "bin.png"]
+            only = [l for l in only if len(git(two, "diff", *(["--cached"] if out else []), "--raw", "--", l).split()) and "old mode" not in git(two, "diff", *(["--cached"] if out else []), "--", l) and "120000" not in git(two, "diff", *(["--cached"] if out else []), "--raw", "--", l)]
+            if not only:
+                continue
+            name = r.choice(only)
+            left = 1
+            for n in range(400):
+                left = int(app(two, "part", name, str(r.randint(0, 9)), *(["--staged"] if out else [])).split()[0])
+                if not left:
+                    break
+            git(one, *(["reset", "-q", "--", name] if out else ["add", "--", name]))
         elif what == "stage all":
             git(one, "add", "-A")
             app(two, "stage")

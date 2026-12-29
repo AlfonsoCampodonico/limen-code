@@ -475,7 +475,13 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     let mut rounds = rounds()
     // when it looks again, however much is asked until then
     let mut next = clock.now_ms() + pause
+    let mut minute = 0
     while true {
+        // how long ago something was goes by it
+        if clock.now_ms().value() / 60000 != minute {
+            minute = clock.now_ms().value() / 60000
+            inbox.send(app.Msg.Now(minute * 60))
+        }
         if helped != (with.ready)() {
             helped = !helped
             inbox.send(app.Msg.Helped(helped))
@@ -1077,6 +1083,7 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
     match ask {
         Stage(some) => Some(record.stage(mut r, p, some).map(|_| "")),
         Unstage(some) => Some(record.unstage(mut r, p, some).map(|_| "")),
+        Part(c, staged, was, now) => Some(record.stage_part(mut r, p, c, staged, was, now).map(|_| "")),
         Restore(some) => Some(record.restore(mut r, p, some).map(|_| "")),
         KeepSide(path, ours) => Some(record.keep(mut r, p, path, ours).map(|_| "")),
         AddTree(branch, path) => Some(record.add_tree(mut r, p, branch, path).map_error(|e| "No worktree was made: {e}")),

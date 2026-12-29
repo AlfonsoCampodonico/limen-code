@@ -111,6 +111,11 @@ pub struct App {
     settled: List[(Str, Str)],
     // said once, in the bar
     said: Str,
+    // the time, in seconds and to the minute, or 0
+    now: Int,
+    // which version of a file's text a change was thrown away in, to write the
+    // file again when that is undone
+    struck: Map[Str, Int],
     // the tree of commits: its rows, the names of commits by theirs, whether
     // that is all of them, and what is asked for
     tree: List[graph.Row],
@@ -346,6 +351,16 @@ struct Tab {
     since: Str,
     // the file that `wanted` is in, where there are more
     inside: Str,
+    // which change to be at once it is there
+    land: Option[Land],
+}
+
+enum Land {
+    Top,
+    Bottom,
+    // the one after a change that is staged by then: its file, by its place
+    // among the tab's and its path, and a line on the old side, or the new
+    Past(Int, Str, Bool, Int),
 }
 
 // From one place to another on one side, each a row and a byte in its line.
@@ -438,6 +453,9 @@ pub enum Ask {
     // to the index and back
     Stage(List[git.Change]),
     Unstage(List[git.Change]),
+    // a part of what changed in a file, or out of it if it is staged: what the
+    // index has of the file, and what it is to have
+    Part(git.Change, Bool, Str, Str),
     // to what the index has
     Restore(List[git.Change]),
     // a file with a conflict as our side has it, or theirs
@@ -543,6 +561,12 @@ pub enum Msg {
     NewFile(Str),
     StageThese(List[git.Change]),
     UnstageThese(List[git.Change]),
+    // the change that the caret is in: into the index, or out of it in a tab of
+    // what is staged, and on to the next; or away from the file
+    StageIt,
+    DropPart,
+    // the time, in seconds
+    Now(Int),
     // about the conflict the caret is in, or a file as a whole
     Take(torn.Pick),
     KeepOne(Str, Bool),
@@ -748,6 +772,8 @@ pub fn first() -> App {
         aim: "",
         settled: [],
         said: "",
+        now: 0,
+        struck: map(),
         tree: [],
         refs: map(),
         tree_ended: false,
@@ -867,21 +893,14 @@ pub fn letter(h: git.How) -> Str {
 
 // The files that changed, under the folders they are in, for a name to have
 // the sidebar's whole width.
-fn by_folder(a: App, some: List[git.Change], steps: Int, key: Str, of: fn(git.Change) -> Target, mut out: List[(ui.Place, Act)]) {
-    let all = some.map(|c| (folder(c.path), c.path, c)).sort_by(|x| (x.0, x.1))
-    let mut last = ""
-    for (dir, _, c) in all {
-        let fold = "{key}:{dir}"
-        if dir != last {
-            let line = ui.Under(steps, ui.Fold(!a.shut.contains(fold), ui.Place(ui.Folder, short(dir, 18 - steps * 2))))
-            let many = all.count(|x| x.0 == dir) > 1
-            out.push((if key == "Staged Changes" || key == "Changes" { ui.Doing(deeds(key != "Changes", many), line) } else { ui.WithMenu(line) }, Turn(fold)))
-        }
-        last = dir
-        if dir != "" && a.shut.contains(fold) { continue }
+// Files that changed, those of a folder together.
+fn in_order(some: List[git.Change]) -> List[git.Change] { some.sort_by(|c| (folder(c.path), c.path)) }
+
+// A line for each of them: its name, its folder and its letter.
+fn by_folder(some: List[git.Change], steps: Int, of: fn(git.Change) -> Target, mut out: List[(ui.Place, Act)]) {
+    for c in in_order(some) {
         let mark = letter(c.how)
-        let line = ui.Place(ui.Letters(mark), base(c.path))
-        let line = ui.Under(if dir == "" { steps } else { steps + 1 }, ui.Inked(draw.mark_ink(mark), line))
+        let line = ui.Under(steps, ui.Inked(draw.mark_ink(mark), ui.Brief(base(c.path), short(folder(c.path), 26 - steps * 2), mark)))
         out.push((match of(c) {
             Work(_, staged) => ui.Doing(deeds(staged, false), line),
             _ => ui.WithMenu(line),
@@ -959,8 +978,7 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         let open = !a.shut.contains(title)
         out.push((ui.Doing(deeds(staged, some.len() > 1), ui.Fold(open, ui.Section("{title} ({some.len()})"))), Turn(title)))
         if !open { continue }
-        if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(AllWork(staged)))) }
-        by_folder(a, some, 0, title, |c| if c.how == Conflicted { Torn(c.path) } else { Work(c.path, staged) }, mut out)
+        by_folder(some, 0, |c| if c.how == Conflicted { Torn(c.path) } else { Work(c.path, staged) }, mut out)
     }
     if a.away != "" {
         out.push((ui.Section("Its history is elsewhere"), Stay))
@@ -1043,7 +1061,7 @@ fn request(a: App, p: pulls.Pull, why: Str, mut out: List[(ui.Place, Act)]) {
     match a.touched.get(key) {
         Some(files) => {
             if files.len() > 1 { out.push((ui.Under(1, ui.Place(ui.Copies, "Open All")), To(Made(key)))) }
-            by_folder(a, files, 1, key, |f| PartOf(key, f.path), mut out)
+            by_folder(files, 1, |f| PartOf(key, f.path), mut out)
         },
         None => if a.reads.contains(p.number) { out.push((ui.Under(1, ui.Place(ui.Clock, "Fetching its files…")), Stay)) },
     }
@@ -1064,13 +1082,12 @@ fn history(a: App, mut out: List[(ui.Place, Act)]) {
     let open = !a.shut.contains("Commits")
     out.push((ui.Fold(open, ui.Section("Commits")), Turn("Commits")))
     if !open { return }
-    if q == "" { out.push((ui.Place(ui.Link, "Git Graph"), To(Tree))) }
     for c in a.log {
         if q != "" && !has(c.title, q) && !has(c.author, q) && !c.id.starts_with(q) { continue }
         let unfolded = a.open.contains(c.id)
-        out.push((ui.WithMenu(ui.Fold(unfolded, ui.Noted(c.title, "{c.author}, {day(c)}, {c.id.slice(0, 7)}"))), Commit(c)))
+        out.push((ui.WithMenu(ui.Brief(c.title, "", since(a, c))), Commit(c)))
         if unfolded {
-            by_folder(a, a.touched.get(c.id) ?? [], 1, c.id, |f| PartOf(c.id, f.path), mut out)
+            by_folder(a.touched.get(c.id) ?? [], 1, |f| PartOf(c.id, f.path), mut out)
         }
     }
     if !a.log_ended && a.log.len() > 0 {
@@ -1092,6 +1109,14 @@ fn results(a: App) -> List[(ui.Place, Act)] {
         for l in f.lines { out.push((ui.Under(1, ui.Counted(ui.Letters("·"), l.text, "{l.line + 1}")), Line(f.path, l))) }
     }
     out
+}
+
+// How long ago it was made, in a few letters.
+fn since(a: App, c: git.Commit) -> Str {
+    if a.now == 0 { return "" }
+    let min = (a.now - c.time).max(0) / 60
+    let days = min / 60 / 24
+    if min < 1 { "now" } else if min < 60 { "{min}m" } else if days < 1 { "{min / 60}h" } else if days < 14 { "{days}d" } else if days < 365 { "{days / 7}w" } else { "{days / 365}y" }
 }
 
 fn day(c: git.Commit) -> Str {
@@ -1344,20 +1369,19 @@ pub fn view(a: App) -> ui.Node[Msg] {
             Agents => "Filter agents",
         }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page))))))
     }
-    let tabbed = ui.Tabs(a.tabs.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
+    // one alone has its name over its text
+    let several = if a.tabs.len() > 1 { a.tabs } else { [] }
+    let tabbed = ui.Tabs(several.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
-    ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar([
-        if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") },
-        ui.Space,
-        changes_or_file(a),
+    ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar(what_is_next(a) + [
         ui.Action(ui.Icon.Up, "Previous Change", Before),
         ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
     ] + chat_tools(a) + if reads(a) {
         [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
-        [ui.Toggle(ui.Columns, "Side by Side", a.split, Split), ui.Toggle(ui.Sheet, "Whole Files", a.whole, Whole)]
-    }, titled))
+        [ui.Toggle(ui.Columns, "Side by Side", a.split, Split)]
+    } + [ui.Space, if a.is_repo { ui.Action(ui.Link, "Git Graph", Reveal(Tree)) } else { ui.NoAction(ui.Link, "Git Graph") }], titled))
 }
 
 // Over the changes, the message for a commit, and what is done with it.
@@ -1417,17 +1441,15 @@ fn commit_with(a: App, message: Str, amend: Bool, then: Str) -> Commit {
     Commit { message: message, all: a.staged.is_empty() && a.changed.len() > 0 && !amend, amend: amend, who: "", anyway: false, then: then }
 }
 
-// Between a file and what changed in it, as VSCode has beside its tabs.
-fn changes_or_file(a: App) -> ui.Tool[Msg] {
-    if let Some(x) = shown_agent(a) { return ui.Action(ui.Copies, "Open Changes", ItsChanges(x.at)) }
-    if let Some(c) = shown_chat(a) { return ui.Action(ui.Copies, "Open Changes", ItsChanges(c.at)) }
-    let path = this_file(a)
+// From a conversation to what changed, and what a text of a tab's own is for.
+fn what_is_next(a: App) -> List[ui.Tool[Msg]] {
+    let changes = |does: Msg| [ui.Action(ui.Copies, "Open Changes", does), ui.Space]
+    if let Some(x) = shown_agent(a) { return changes(ItsChanges(x.at)) }
+    if let Some(c) = shown_chat(a) { return changes(ItsChanges(c.at)) }
     match a.tabs.get(a.at).map(|t| t.of) {
-        Some(Plain(_)) if a.changed.any(|c| c.path == path) => ui.Action(ui.Copies, "Open Changes", Reveal(Work(path, false))),
-        Some(Letter(what)) => ui.Action(ui.Compose, if what == Proposal { "Create" } else { "Done" }, Finish),
-        Some(Pull(n)) => ui.Action(ui.Copies, "Open Changes", Reveal(Made("#{n}"))),
-        Some(Plain(_)) | Some(Tree) | Some(Talk(..)) | Some(Chat(_)) | None => ui.NoAction(ui.Copies, "Open Changes"),
-        _ => ui.Action(ui.Document, "Open File", OpenFile),
+        Some(Letter(what)) => [ui.Action(ui.Compose, if what == Proposal { "Create" } else { "Done" }, Finish), ui.Space],
+        Some(Pull(n)) => changes(Reveal(Made("#{n}"))),
+        _ => [],
     }
 }
 
@@ -1485,8 +1507,8 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
-        Turn(key) if key == "Staged Changes" || key.starts_with("Staged Changes:") => index_menu(within_key(a.staged, key), true),
-        Turn(key) if key == "Changes" || key.starts_with("Changes:") => index_menu(within_key(a.changed, key), false),
+        Turn("Staged Changes") => index_menu(a.staged, true) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(true)))],
+        Turn("Changes") => index_menu(a.changed, false) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(false)))],
         Commit(c) => commit_menu(a, c.id),
         Near(n) if n.how == git.Relation.Linked => [
             usable(!n.here && !n.gone, ui.Item("Open", "", GoIn(n.path))),
@@ -1547,13 +1569,6 @@ fn pull_menu(a: App, n: Int) -> List[ui.Entry[Msg]] {
 }
 
 // The changes of a line of the list: all of them, or a folder's.
-fn within_key(some: List[git.Change], key: Str) -> List[git.Change] {
-    match key.index_of(":") {
-        Some(i) => some.filter(|c| folder(c.path) == key.slice(i + 1, key.len())),
-        None => some,
-    }
-}
-
 fn index_menu(some: List[git.Change], staged: Bool) -> List[ui.Entry[Msg]] {
     let what = if some.len() == 1 { "" } else { " All {some.len()}" }
     if staged { return [ui.Item("Unstage{what}", "", UnstageThese(some))] }
@@ -1617,18 +1632,29 @@ fn status(a: App) -> Str {
     if let Some((_, x)) = shelf_of(a) {
         return if x.both.is_some() { "{s.path}, {x.summary()}" } else { s.path }
     }
-    if s.mark == "" {
-        let n = s.new.lines.len()
-        let more = if s.came + s.gone > 0 { ", {s.came:,} added and {s.gone:,} removed" } else { "" }
-        return "{s.path}, {many(if n > 1 && s.new.lines[n - 1] == "" { n - 1 } else { n }, "line")}{more}"
-    }
     if let Some(x) = s.torn {
-        return if x.count() > 0 { "{s.path}, {many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "{s.path}, to be staged once it is as it should be" }
+        return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "To be staged once it is as it should be" }
     }
-    let came = t.sections.sum_by(|s| s.came)
-    let gone = t.sections.sum_by(|s| s.gone)
-    let where = if t.sections.len() > 1 { "{s.path}, file {i + 1} of {t.sections.len()}" } else { s.path }
-    "{where}, {many(came, "line")} added and {gone:,} removed"
+    if let Made(id) = t.of && let Some(c) = commit_of(a, id) { return "{c.author}, {day(c)}, {c.id.slice(0, 7)}" }
+    // the name of the file and how much changed stand over its text
+    if t.sections.len() > 1 { "File {i + 1} of {t.sections.len()}" } else { "" }
+}
+
+// Which change the caret is at, of how many.
+fn counted(a: App, t: Tab) -> Str {
+    let n = t.rows.blocks.len()
+    if t.look.only || is_torn(t.of) || n == 0 { return "" }
+    match block_here(t) {
+        Some(i) => "Change {i + 1} of {n:,}",
+        None => many(n, "change"),
+    }
+}
+
+// The change that the caret is in, by its place among the tab's.
+fn block_here(t: Tab) -> Option[Int] {
+    let row = (t.selected?).to.0
+    let i = t.rows.blocks.partition_point(|b| b.to <= row)
+    if i < t.rows.blocks.len() && t.rows.blocks[i].from <= row { Some(i) } else { None }
 }
 
 // ---------- commands ----------
@@ -1727,10 +1753,14 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Reset Zoom", "0", true, Zoom),
         ]),
         ("Git", [
+            c(if in_index(a) { "Unstage Change" } else { "Stage Change" }, "Y", part_here(a).is_some() || (a.tabs.get(a.at).map(|t| t.loaded && t.land.is_none() && (in_index(a) || in_changes(t.of)) && !t.rows.blocks.is_empty()) ?? false), StageIt),
+            c("Discard Change", "", part_here(a).map(|p| !p.1) ?? false, DropPart),
+            line,
             c("Stage File", "alt+K", a.changed.any(|x| x.path == path), StageThese(a.changed.filter(|x| x.path == path))),
             c("Unstage File", "alt+shift+K", a.staged.any(|x| x.path == path), UnstageThese(a.staged.filter(|x| x.path == path))),
-            c("Discard Changes…", "", a.changed.any(|x| x.path == path), DiscardThese(a.changed.filter(|x| x.path == path))),
+            c("Discard File’s Changes…", "", a.changed.any(|x| x.path == path), DiscardThese(a.changed.filter(|x| x.path == path))),
             line,
+            c("Open All Changes", "", a.changed.len() > 0, Reveal(AllWork(false))),
             c("Stage All", "", a.changed.len() > 0, StageThese(a.changed)),
             c("Unstage All", "", a.staged.len() > 0, UnstageThese(a.staged)),
             c("Discard All Changes…", "", a.changed.any(|x| x.how != Conflicted), DiscardThese(a.changed.filter(|x| x.how != Conflicted))),
@@ -1788,8 +1818,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ("Go", [
             c("Go to Line…", "=:", tab, Quick(":")),
             line,
-            c("Next Change", "=F7", tab, Next),
-            c("Previous Change", "=⇧F7", tab, Before),
+            c("Next Change", "]", tab || dirt(a) > 0, Next),
+            c("Previous Change", "[", tab || dirt(a) > 0, Before),
             c("Next File", "alt+Down", folder, NextFile),
             c("Previous File", "alt+Up", folder, BeforeFile),
             line,
@@ -2285,21 +2315,16 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
             Page => "Page",
         }, AsPage(paged(a) == Both))
     } else {
-        (if t.look.split { "Side by Side" } else if t.look.only { "File" } else { "Inline" }, Split)
-    }]
+        (counted(a, t), Next)
+    }].filter(|w| w.0 != "")
     let path = this_file(a)
-    if let Work(p, staged) = t.of {
-        let these = if staged { a.staged } else { a.changed }.filter(|c| c.path == p)
-        if these.len() > 0 {
-            words.push(if staged { ("Unstage", UnstageThese(these)) } else { ("Stage", StageThese(these)) })
-        }
-    }
     if path != "" { words.push((paint.name(path), Quick(">"))) }
-    if only_page(a) { words = [] + words } else if t.loaded && free_section(a).is_none() { words = [("Read Only", OpenFile)] + words }
-    if !only_page(a) && let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
-        let n = chosen_text(a).len()
+    // where the tabs are not there to show it
+    if unsaved(a, t).len() > 0 { words = [("Not Saved", SaveThis)] + words }
+    let picks = chosen_text(a).len()
+    if !only_page(a) && (t.look.only || picks > 0) && let Some(s) = t.selected && let Some(text) = text_of(t, s.to.0, s.old, !is_split(a, t)) {
         let line = t.rows.line(t.sections, s.to.0, s.old).map(|l| l.at) ?? 0
-        let more = if n > 0 { " ({n:,} selected)" } else { "" }
+        let more = if picks > 0 { " ({picks:,} selected)" } else { "" }
         words = [("Ln {line + 1}, Col {doc.column(text, s.to.1) + 1}{more}", Quick(":"))] + words
     }
     // clear of the window's round corner
@@ -2375,8 +2400,7 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
     let (w, y) = a.room
     let middle = y + bar() / 2.0
     out.push(ui.Box(0.0, y, w, bar(), ui.Paper))
-    out.push(ui.Box(0.0, y, w, bar(), ui.Sheer(ui.Grey, 0.12)))
-    out.push(ui.Box(0.0, y, w, 1.0, ui.Sheer(ui.Grey, 0.3)))
+    out.push(ui.Box(0.0, y, w, 1.0, draw.line()))
     // between its buttons, which are the system's
     let end = bar_parts(a).last().map(|p| p.0) ?? w
     let from = bar_begins(a).last().map(|p| p.0 + p.1 + 8.0) ?? 12.0
@@ -2399,6 +2423,15 @@ pub fn controls(a: App) -> List[ui.Control] {
         out.push({ c with icon: if i == 0 { Some(ui.Web) } else { None }, both: i == 0, off: does.is_none() })
     }
     for (i, (x, wide, text, _)) in bar_parts(a).with_index() { out.push(quiet(ends() + i, x, y, wide, bar() - 5.0, text)) }
+    if let Some((x, y, staged)) = deeds_box(a) {
+        let float = |id: Int, style: ui.Style, x: Float, text: Str| { ui.control(acts() + id, style, x, y, deed_wide(), 28.0, text) with glass: true }
+        if staged {
+            out.push(float(0, ui.Push, x, "Unstage"))
+        } else {
+            out.push(float(0, ui.Main, x, "Stage"))
+            out.push(float(1, ui.Push, x - deed_wide() - 8.0, "Discard"))
+        }
+    }
     let Some(o) = a.over else { return out }
     // what stands over the text hides what is under it
     let (left, top, wide, tall) = over_box(a, o)
@@ -2413,7 +2446,7 @@ pub fn controls(a: App) -> List[ui.Control] {
     } else if !o.picks {
         if !o.typing { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - 186.0, 24.0, o.text) with hint: "Find" }) }
         for (i, (icon, text)) in [(ui.Icon.Up, "Previous Match"), (ui.Icon.Down, "Next Match"), (ui.Cross, "Close")].with_index() {
-            out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon) })
+            out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon), glass: true })
         }
     }
     out
@@ -2433,6 +2466,8 @@ fn opens() -> Int { 1 }
 fn begins() -> Int { 10 }
 
 fn ends() -> Int { 20 }
+
+fn acts() -> Int { 30 }
 
 fn finds() -> Int { 40 }
 
@@ -2490,6 +2525,8 @@ fn pressed(mut a: App, id: Int) {
             2 => to_match(mut a, 1),
             _ => { a.over = None },
         }
+    } else if id >= acts() {
+        act_on(mut a, if id == acts() { StageIt } else { DropPart })
     } else if id >= ends() {
         if let Some(p) = bar_parts(a).get(id - ends()) { act_on(mut a, p.3) }
     } else if let Some(p) = bar_begins(a).get(id - begins()) && let Some(does) = p.3 { act_on(mut a, does) }
@@ -2518,10 +2555,20 @@ fn shelf_shapes(a: App, t: Tab) -> List[ui.Shape] {
     out
 }
 
+// Once nothing is left to look at, what comes next.
+fn all_staged(w: Float, h: Float, mut out: List[ui.Shape]) {
+    out.push(ui.Words(w / 2.0, h * 0.35, "Every change is staged", 17.0, ui.Around, ui.Plain))
+    out.push(ui.Words(w / 2.0, h * 0.35 + 28.0, "⇧⌘C to write the message", 13.0, ui.Around, ui.Faint))
+}
+
 // Without a tab the keys to begin with are there, as in VSCode.
 fn nothing_open(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
     let mut out = [ui.Box(0.0, 0.0, w, h, ui.Paper)]
+    if a.changed.is_empty() && a.staged.len() > 0 {
+        all_staged(w, h, mut out)
+        return out
+    }
     let keys = [("Show All Commands", "⇧⌘P"), ("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Source Control", "⌥⌘G"), ("Terminal", "⌘J"), ("Toggle Side Bar", "⌘B")]
     for (i, (text, k)) in keys.with_index() {
         let y = h * 0.35 + i.to_float() * 30.0
@@ -3376,6 +3423,10 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     let f = t.frame ?? frame(a, t)
     let mut out = [ui.Box(0.0, 0.0, f.width, f.height, ui.Paper)]
     if !t.loaded || t.rows.rows.is_empty() {
+        if t.loaded && a.changed.is_empty() && a.staged.len() > 0 && in_changes(t.of) {
+            all_staged(f.width, f.height, mut out)
+            return out
+        }
         out.push(ui.Words(f.width / 2.0, f.height / 3.0, if t.loaded { "No changes" } else { "Loading…" }, 14.0, ui.Around, ui.Faint))
         return out
     }
@@ -3385,6 +3436,11 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
     }
     marked(a, f, t, mut inside)
     if let Some(s) = t.selected { chosen(f, t, s, mut inside) }
+    // the change that is looked at has a mark at its edge
+    if !t.look.only && let Some(i) = block_here(t) {
+        let b = t.rows.blocks[i]
+        inside.push(ui.Box(0.0, b.from.to_float() * f.tall - t.top, 3.0, (b.to - b.from).to_float() * f.tall, ui.Accent))
+    }
     // the name of the file in sight stays at the top
     let first = (t.top / f.tall).to_int()
     let i = t.rows.section_at(first)
@@ -3439,7 +3495,7 @@ fn chosen(f: draw.Frame, t: Tab, s: Selected, mut out: List[ui.Shape]) {
             let y = to.0.to_float() * f.tall - t.top
             let at = x + (doc.column(text, to.1) - f.left).to_float() * f.letter
             out.push(ui.Within(x - f.letter, 0.0, wide + f.letter, f.height, [
-                ui.Box(x - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Grey, 0.1)),
+                ui.Box(x - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Grey, 0.08)),
                 ui.Box(at - 1.0, y + 1.0, 2.0, f.tall - 2.0, ui.Accent),
             ]))
         }
@@ -3585,7 +3641,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
     let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
-    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "", inside: "" }
+    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "", inside: "", land: None }
     match a.tabs.with_index().find(|p| !p.1.kept) {
         Some(p) => {
             a.tabs[p.0] = t
@@ -3897,11 +3953,15 @@ fn scroll(mut a: App, dx: Float, dy: Float) {
     a.tabs[a.at].left = within(t.left + dx, 100000.0)
 }
 
-// Puts the caret at the next change, or the one before.
+// Puts the caret at the next change, or the one before, also in another file.
 fn next_change(mut a: App, by: Int) {
-    let Some(t) = a.tabs.get(a.at) else { return }
+    a.said = ""
+    let Some(t) = a.tabs.get(a.at) else {
+        if let Some(c) = in_order(a.changed.filter(|c| c.how != Conflicted)).first() { go_land(mut a, Work(c.path, false), Top) }
+        return
+    }
     if let Some((_, s)) = shelf_of(a) {
-        if let Some(i) = s.change(t.read, by) { to_leaf(mut a, s, i) }
+        if let Some(i) = s.change(t.read, by) { to_leaf(mut a, s, i) } else { past(mut a, by) }
         return
     }
     let f = frame(a, t)
@@ -3912,7 +3972,12 @@ fn next_change(mut a: App, by: Int) {
         _ => if by > 0 { top - 1 } else { top },
     }
     let found = if by > 0 { t.rows.blocks.find(|b| b.from > now) } else { t.rows.blocks.reverse().find(|b| b.to <= now) }
-    let Some(b) = found else { return }
+    if let Some(b) = found { go_block(mut a, b) } else { past(mut a, by) }
+}
+
+fn go_block(mut a: App, b: doc.Block) {
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
     let old = !b.came && !t.look.only
     // the first row that has a line on that side
     let row = (b.from..<b.to).find(|r| text_of(t, r, old, false).is_some()) ?? b.from.min(t.rows.rows.len() - 1)
@@ -3920,6 +3985,196 @@ fn next_change(mut a: App, by: Int) {
     // a change is gone to when it is a third down the window
     let room = ((f.height / f.tall).to_int() / 3).max(1)
     a.tabs[a.at].top = within((b.from - room).to_float() * f.tall, most(f, t))
+}
+
+// From a file's last change to the next file's first, or back.
+fn past(mut a: App, by: Int) {
+    let Some(t) = a.tabs.get(a.at) else { return }
+    if !t.loaded || t.land.is_some() { return }
+    if let Some(of) = file_by(a, t.of, by) { return go_land(mut a, of, if by > 0 { Top } else { Bottom }) }
+    if t.rows.blocks.len() > 0 { a.said = if by > 0 { "That was the last change" } else { "That was the first change" } }
+}
+
+// The tab of the file after the one of a tab, or before it, among those that
+// changed with it.
+fn file_by(a: App, of: Target, by: Int) -> Option[Target] {
+    let (path, some) = match of {
+        Work(path, staged) => (path, if staged { a.staged } else { a.changed }),
+        PartOf(id, path) => (path, a.touched.get(id) ?? []),
+        _ => { return None },
+    }
+    let all = in_order(some.filter(|c| c.how != Conflicted)).map(|c| (folder(c.path), c.path))
+    let mine = (folder(path), path)
+    let next = if by > 0 { all.find(|p| p > mine) } else { all.reverse().find(|p| p < mine) }
+    next.map(|p| match of {
+        PartOf(id, _) => PartOf(id, p.1),
+        Work(_, staged) => Work(p.1, staged),
+        _ => of,
+    })
+}
+
+fn go_land(mut a: App, of: Target, how: Land) {
+    go_to(mut a, of)
+    if a.tabs.get(a.at).map(|t| t.of) != Some(of) { return }
+    a.tabs[a.at].land = Some(how)
+    if a.tabs[a.at].loaded { land(mut a) }
+}
+
+// Goes to the change that the tab was opened for.
+fn land(mut a: App) {
+    let t = a.tabs[a.at]
+    let Some(how) = t.land else { return }
+    a.tabs[a.at].land = None
+    let blocks = t.rows.blocks
+    match how {
+        Top => if let Some(b) = blocks.first() { go_block(mut a, b) },
+        Bottom => if let Some(b) = blocks.last() { go_block(mut a, b) },
+        Past(n, path, old, line) => {
+            let next = blocks.find(|b| match t.rows.rows.get(b.from) {
+                Some(Changed(i, k, ..)) => {
+                    let r = t.sections[i].runs[k]
+                    // the file itself can be gone from the tab
+                    if t.sections[i].path == path { (if old { r.a } else { r.b }) >= line } else { i > n || i == n && t.sections[n].path != path }
+                },
+                _ => false,
+            })
+            if let Some(b) = next { return go_block(mut a, b) }
+            let staged = match t.of {
+                Work(_, s) | AllWork(s) => s,
+                _ => { return },
+            }
+            // then the next file, and what was passed over before it
+            let other = file_by(a, t.of, 1)
+            let first = if let Work(..) = t.of { file_by(a, Work("", staged), 1) } else { None }
+            if other.is_some() || blocks.is_empty() && first.is_some() {
+                // a file with nothing left in it needs no tab
+                if t.sections.is_empty() {
+                    a.tabs = a.tabs.take(a.at) + a.tabs.skip(a.at + 1)
+                    a.at = (a.at - 1).max(0)
+                }
+                if let Some(of) = if other.is_some() { other } else { first } { go_land(mut a, of, Top) }
+            } else if let Some(b) = blocks.first() { go_block(mut a, b) }
+        },
+    }
+}
+
+// ---------- one change ----------
+
+// Whether a tab is of what changed and is not staged.
+fn in_changes(of: Target) -> Bool {
+    match of {
+        Work(_, false) | AllWork(false) => true,
+        _ => false,
+    }
+}
+
+fn in_index(a: App) -> Bool {
+    match a.tabs.get(a.at).map(|t| t.of) {
+        Some(Work(_, true)) | Some(AllWork(true)) => true,
+        _ => false,
+    }
+}
+
+// The change that the caret is in, where it can be staged or taken back: its
+// file, whether that is what is staged, the tab's section, and which run of it,
+// or -1 for a file that shows no lines.
+fn part_here(a: App) -> Option[(git.Change, Bool, Int, Int)] {
+    let t = a.tabs.get(a.at)?
+    if !t.loaded || t.land.is_some() { return None }
+    let staged = in_index(a)
+    if !staged && !in_changes(t.of) { return None }
+    let all = current(a, t.of)
+    let of = |i: Int| all.find(|c| c.path == t.sections[i].path && c.how != Conflicted)
+    if t.sections.len() == 1 && t.rows.blocks.is_empty() { return Some((of(0)?, staged, 0, -1)) }
+    if only_page(a) { return None }
+    let i = block_here(t)?
+    match t.rows.rows.get(t.rows.blocks[i].from)? {
+        Changed(s, k, ..) => Some((of(s)?, staged, s, k)),
+        _ => None,
+    }
+}
+
+// A file that has one change is staged with all there is to it, as its mode.
+fn is_all(c: git.Change, s: doc.Section, run: Int) -> Bool { run < 0 || c.how != Modified || s.was != s.path || s.runs.count(|r| !r.same) == 1 }
+
+// Away from the changes it only goes to one: what is staged is what was seen.
+fn stage_it(mut a: App) {
+    let Some((c, staged, n, k)) = part_here(a) else { return next_change(mut a, 1) }
+    let s = a.tabs[a.at].sections[n]
+    if !staged && is_dirty(a, c.path) { return ask_to_save(mut a, [c.path], "Stage", StageIt) }
+    let line = if k < 0 { 0 } else if staged { s.runs[k].a + s.runs[k].n } else { s.runs[k].b + s.runs[k].m }
+    // the lines of the other side go by what is staged
+    a.tabs[a.at].land = Some(Past(n, s.path, staged, line))
+    a.trouble = ""
+    a.said = ""
+    a.asks.push(if !is_all(c, s, k) { Part(c, staged, s.text_of(!staged), s.but_for(!staged, k)) } else if staged { Unstage([c]) } else { Stage([c]) })
+}
+
+// Has a change's lines in the file as they were. That is a step that can be
+// undone, so nothing is asked.
+fn drop_part(mut a: App) {
+    let Some((c, false, n, k)) = part_here(a) else { return }
+    let s = a.tabs[a.at].sections[n]
+    if k < 0 || c.how != Modified || !s.free { return act_on(mut a, DiscardThese([c])) }
+    let r = s.runs[k]
+    let was = is_dirty(a, c.path)
+    let mut d = a.drafts.get(c.path) ?? edit.draft(s.new.lines)
+    d.swap_lines(r.b, r.m, s.old.lines.skip(r.a).take(r.n))
+    a.drafts[c.path] = d
+    shows_text(mut a, c.path, d.lines)
+    // to the next one in this file, as undoing goes by the file the caret is in
+    let t = a.tabs[a.at]
+    let left = t.rows.blocks.filter(|b| t.rows.section_at(b.from) == n)
+    let next = left.find(|b| match t.rows.rows.get(b.from) {
+        Some(Changed(i, j, ..)) => t.sections[i].runs[j].a >= r.a + r.n,
+        _ => false,
+    })
+    if let Some(b) = if next.is_some() { next } else { left.last() } { go_block(mut a, b) } else { go_line(mut a, n, false, r.b.min(d.lines.len() - 1), 0, 0) }
+    a.said = "Discarded. ⌘Z brings it back"
+    // what else is not saved in it stays so
+    if !was {
+        a.struck[c.path] = d.version()
+        save(mut a, c.path, false)
+    }
+}
+
+// Undoes that, if it was the last thing done to the file the caret is in, also
+// on the disk, where it was done too.
+fn bring_back(mut a: App) -> Bool {
+    let Some(t) = a.tabs.get(a.at) else { return false }
+    let Some(x) = t.selected else { return false }
+    let n = t.rows.section_at(x.to.0)
+    let Some(s) = t.sections.get(n) else { return false }
+    let Some(d) = a.drafts.get(s.path) else { return false }
+    if !s.free || d.is_dirty() || a.struck.get(s.path) != Some(d.version()) { return false }
+    let mut d = d
+    d.undo()
+    a.said = ""
+    a.struck.remove(s.path)
+    a.drafts[s.path] = d
+    shows_text(mut a, s.path, d.lines)
+    go_line(mut a, n, false, d.to.0, 0, 0)
+    save(mut a, s.path, false)
+    true
+}
+
+fn deed_wide() -> Float { 82.0 }
+
+// Where what is done with the change that the caret is in floats: its last
+// button's place, and whether it is staged.
+fn deeds_box(a: App) -> Option[(Float, Float, Bool)] {
+    let (c, staged, _, k) = part_here(a)?
+    if is_dirty(a, c.path) || a.low && a.typing { return None }
+    let t = a.tabs[a.at]
+    let f = frame(a, t)
+    let x = f.width - draw.strip() - 14.0 - deed_wide()
+    let last = a.area.1 - 28.0 - 14.0
+    if k < 0 || shelf_of(a).is_some() { return Some((x, last, staged)) }
+    let b = t.rows.blocks[block_here(t)?]
+    let end = b.to.to_float() * f.tall - t.top
+    if end <= f.tall || b.from.to_float() * f.tall - t.top >= a.area.1 { return None }
+    // under it, so that what changed can be read
+    Some((x, lesser(end + 6.0, last), staged))
 }
 
 // The place under the pointer: a row and a byte of its line.
@@ -4258,7 +4513,11 @@ fn hear(mut a: App, what: ui.Input) {
         }
     }
     if let ui.Down(_, y, _, _) = what && y >= a.room.1 { return }
-    if a.at >= a.tabs.len() { return }
+    if a.at >= a.tabs.len() {
+        // to the first change
+        if let ui.Pressed("F7", _) = what { next_change(mut a, 1) }
+        return
+    }
     if in_tree(a) { return tree_hears(mut a, what) }
     if box_hears(mut a, what) { return }
     if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
@@ -4379,7 +4638,7 @@ fn found(mut a: App, s: git.Status) {
             Work(..) | AllWork(_) | Torn(_) => {
                 let now = current(a, t.of)
                 // changed back to what it was while it is written in, it stays open
-                let mine = if let Work(path, false) = t.of { a.drafts.contains(path) } else { false }
+                let mine = if let Work(path, false) = t.of { a.drafts.contains(path) && t.land.is_none() && !a.staged.any(|c| c.path == path) } else { false }
                 if t.loaded && now != t.from && !(mine && now.is_empty()) { a.asks.push(Load(t.of, now)) }
             },
             // read again when its own change is another one, or when all files
@@ -4432,7 +4691,9 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
         a.going = ""
         return go_on(mut a, id)
     }
-    if let Some(place) = a.tabs[i].wanted && i == a.at {
+    if a.tabs[i].land.is_some() {
+        if i == a.at { land(mut a) } else { a.tabs[i].land = None }
+    } else if let Some(place) = a.tabs[i].wanted && i == a.at {
         a.tabs[i].wanted = None
         go_wanted(mut a, place)
     } else if a.tabs[i].selected.is_none() && (!anew || old.sections.is_empty()) {
@@ -4656,6 +4917,9 @@ fn act_on(mut a: App, m: Msg) {
             let open = some.map(|c| c.path).filter(|p| is_dirty(a, p))
             if open.len() > 0 { ask_to_save(mut a, open, "Stage", StageThese(some)) } else if some.len() > 0 { a.asks.push(Stage(some)) }
         },
+        StageIt => stage_it(mut a),
+        DropPart => drop_part(mut a),
+        Now(s) => { a.now = s },
         UnstageThese(some) => if some.len() > 0 { a.asks.push(Unstage(some)) },
         DiscardThese(some) => if let Some(c) = some.first() {
             let new = some.count(|c| c.how == Untracked)
@@ -4906,7 +5170,7 @@ fn act_on(mut a: App, m: Msg) {
             a.settled.pop()
             a.asks.push(Save(path, text, None, 0))
         },
-        Undo => changing(mut a, |mut d: edit.Draft| d.undo()),
+        Undo => if !bring_back(mut a) { changing(mut a, |mut d: edit.Draft| d.undo()) },
         Redo => changing(mut a, |mut d: edit.Draft| d.redo()),
         Comment => {
             let sign = paint.sign(this_file(a))
@@ -5196,7 +5460,10 @@ fn act_on(mut a: App, m: Msg) {
             // a folder that was asked for did not open
             a.seeking = false
             a.trouble = s
-            if s != "" { a.after = None }
+            if s != "" {
+                a.after = None
+                for i in 0..<a.tabs.len() { a.tabs[i].land = None }
+            }
             if s != "" && a.said == "Committing…" { a.said = "" }
         },
     }
@@ -5907,26 +6174,24 @@ test "a folder opens on its files, and shows what changed when asked" {
     let mut t = opened()
     assert(lists(t.state, "src"))
     assert(lists(t.state, "b.yaml"))
-    assert(!lists(t.state, "Open All"))
+    assert(!lists(t.state, "a.go"))
     assert_eq(t.state.tabs.len(), 0)
     assert_eq(t.state.asks, [Log(200)])
     // a file opens as it is, also one that changed
     assert(t.choose("b.yaml"))
     assert_eq(t.state.asks.last(), Some(Read("b.yaml")))
     assert(t.click("Source Control"))
-    assert(lists(t.state, "Open All"))
-    assert(lists(t.state, "a.go"))
-    assert(t.choose("src"))
-    assert(!lists(t.state, "a.go"))
+    // each file on a line, with the folder it is in
+    assert_eq(lines(t.state).skip(1).take(2), ["{ui.Doing(deeds(false, false), ui.Under(0, ui.Inked(ui.Green, ui.Brief("b.yaml", "", "U"))))}", "{ui.Doing(deeds(false, false), ui.Under(0, ui.Inked(ui.Orange, ui.Brief("a.go", "src", "M"))))}"])
     assert(t.menu("Source Control"))
-    assert(lists(t.state, "src") && !lists(t.state, "Open All"))
+    assert(lists(t.state, "src") && !lists(t.state, "a.go"))
 }
 
 test "a press shows a change, and another file takes its tab" {
     let mut t = began()
     assert(t.choose("a.go"))
     give(mut t, [doc.section("src/a.go", "src/a.go", "M", text(200, 1), text(200, 7))])
-    assert(status(t.state) == "src/a.go, 8 lines added and 8 removed")
+    assert_eq(counted(t.state, t.state.tabs[0]), "Change 1 of 8")
     assert(t.choose("b.yaml"))
     assert_eq(t.state.tabs.len(), 1)
     // pressed twice, it stays
@@ -6011,12 +6276,13 @@ test "history opens a commit and its files" {
     let mut t = began()
     let c = git.Commit { id: "0123456789", tree: "", parents: [], author: "Ann", time: 1767225600, made: 0, zone: 60, title: "Add it", message: "Add it" }
     t.tell(Logged([c], true))
-    assert(lists(t.state, "Ann, 01 Jan 2026, 0123456"))
+    t.tell(Now(c.time + 7300))
+    assert(lines(t.state).any(|l| l.contains("Add it") && l.contains("2h")))
     assert(t.choose("Add it"))
     assert_eq(t.state.asks.last(), Some(ListFiles(c)))
     t.tell(Touched(c.id, [changed("x/y.go", Added)]))
     give(mut t, [doc.section("x/y.go", "x/y.go", "A", bytes([]), text(3, -1))])
-    assert(status(t.state) == "x/y.go, 3 lines added and 0 removed")
+    assert_eq(status(t.state), "Ann, 01 Jan 2026, 0123456")
     assert(t.choose("y.go"))
     assert_eq(t.state.asks.last(), Some(Load(PartOf(c.id, "x/y.go"), [changed("x/y.go", Added)])))
 }
@@ -6040,7 +6306,7 @@ test "quick open goes to a file and a line, and the palette runs a command" {
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Read("src/deep/c.go")))
     t.tell(Loaded(Plain("src/deep/c.go"), [], [doc.whole("src/deep/c.go", text(100, -1))]))
-    assert(status(t.state).starts_with("src/deep/c.go"))
+    assert_eq(this_file(t.state), "src/deep/c.go")
     assert_eq(t.state.tabs[0].selected.map(|s| t.state.tabs[0].rows.line(t.state.tabs[0].sections, s.to.0, false).map(|l| l.at)), Some(Some(2)))
     assert(t.menu("Command Palette…"))
     hears(mut t, ui.Edited(">side bar", 9, 9))
@@ -6556,7 +6822,7 @@ test "conflicts are settled side by side" {
     let text = "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> side\nd\n<<<<<<< HEAD\ne\n=======\nf\n>>>>>>> side\n"
     let shows = |s: Str| Loaded(of, [c], [doc.conflicts("a.yaml", s.to_bytes(), bytes([]), bytes([]))])
     t.tell(shows(text))
-    assert_eq(status(t.state), "a.yaml, 2 conflicts left: ours at the left, theirs at the right")
+    assert_eq(status(t.state), "2 conflicts left: ours at the left, theirs at the right")
     // by its words, and by where the caret is
     let f = frame(t.state, t.state.tabs[0])
     hears(mut t, ui.Down(f.pane(false).0 + 5.0, f.tall * 2.5, 1, no_keys()))
@@ -6683,7 +6949,7 @@ test "nothing is thrown away without a yes" {
 test "the tree of commits" {
     let mut t = began()
     hears(mut t, ui.Sized(900.0, 600.0))
-    assert(t.choose("Git Graph"))
+    assert(t.menu("Git Graph"))
     assert_eq(t.state.asks.last(), Some(Graph(500)))
     let some = [graph.made_up("m", ["a", "b"]), graph.made_up("a", ["r"]), graph.made_up("b", ["r"]), graph.made_up("r", [])]
     t.tell(Graphed(some, [git.Ref { name: "main", kind: git.Named.Local, commit: "m" }], true))
@@ -7011,7 +7277,7 @@ test "who changed each line" {
     give(mut t, [doc.section("a", "a", "A", bytes([]), "1\n2\n".to_bytes()), doc.section("was", "was", "A", bytes([]), "0\n1\n".to_bytes())])
     let now = t.state.tabs.last() ?? panic("no tab")
     assert_eq(now.selected.flat_map(|s| now.rows.line(now.sections, s.to.0, false)).map(|l| (l.section, l.at)), Some((1, 1)))
-    assert(status(t.state).starts_with("was, file 2 of 2"))
+    assert(status(t.state).starts_with("File 2 of 2"))
     // another commit is checked out
     t.tell(Go(2))
     t.tell(Found({ git.nothing() with head: git.Head { branch: "main", commit: "abd" }, files: [path] }))
@@ -7324,4 +7590,97 @@ test "several lines in a session's field" {
         _ => false,
     }))
     assert_eq(t.state.area.1, tall)
+}
+
+// With two files that changed, and the first one shown: two changes in it, of
+// which the second only takes a line away.
+fn reviewed() -> ui.Trial[App, Msg] {
+    let mut t = began()
+    let some = [{ changed("a.go", Modified) with old: "1" }, { changed("z/b.go", Modified) with old: "2" }]
+    t.tell(Found({ git.nothing() with head: t.state.head, changed: some, files: ["a.go", "z/b.go"] }))
+    hears(mut t, ui.Sized(900.0, 600.0))
+    hears(mut t, ui.Pressed("F7", no_keys()))
+    give(mut t, [part_of("a.go", "one\ntwo\nthree\nfour\nfive\n", "one\n2\nthree\nfive\n")])
+    t
+}
+
+fn part_of(path: Str, old: Str, new: Str) -> doc.Section { doc.live(path, path, "M", old.to_bytes(), new.to_bytes()) }
+
+test "from change to change, and on into the next file" {
+    let mut t = reviewed()
+    let at = |t: ui.Trial[App, Msg]| (t.state.tabs.map(|x| x.of), counted(t.state, t.state.tabs[t.state.at]))
+    assert_eq(at(t), ([Work("a.go", false)], "Change 1 of 2"))
+    hears(mut t, ui.Pressed("F7", no_keys()))
+    assert_eq(at(t), ([Work("a.go", false)], "Change 2 of 2"))
+    hears(mut t, ui.Pressed("F7", no_keys()))
+    give(mut t, [part_of("z/b.go", "x\n", "y\n")])
+    assert_eq(at(t), ([Work("z/b.go", false)], "Change 1 of 1"))
+    assert(t.menu("Next Change"))
+    assert_eq(status(t.state), "That was the last change")
+    // back to the last one of the file before
+    assert(t.menu("Previous Change"))
+    give(mut t, [part_of("a.go", "one\ntwo\nthree\nfour\nfive\n", "one\n2\nthree\nfive\n")])
+    assert_eq(at(t), ([Work("a.go", false)], "Change 2 of 2"))
+}
+
+test "one change is staged, then the next, until every one is" {
+    let mut t = reviewed()
+    let [c, d] = t.state.changed else { panic("two") }
+    assert_eq(controls(t.state).filter(|x| x.glass).map(|x| x.text), ["Stage", "Discard"])
+    // away from a change nothing is staged that was not looked at
+    t.state.tabs[0].selected = None
+    assert(t.menu("Stage Change"))
+    assert(!t.state.asks.any(|x| match x { Part(..) => true, _ => false }))
+    assert_eq(counted(t.state, t.state.tabs[0]), "Change 1 of 2")
+    assert(t.menu("Stage Change"))
+    assert_eq(t.state.asks.last(), Some(Part(c, false, "one\ntwo\nthree\nfour\nfive\n", "one\n2\nthree\nfour\nfive\n")))
+    // the next one waits until that is done
+    let asked = t.state.asks.len()
+    t.tell(StageIt)
+    assert_eq(t.state.asks.len(), asked)
+    let s = { git.nothing() with head: t.state.head, files: t.state.files, staged: [c] }
+    let left = { c with old: "3" }
+    t.tell(Found({ s with changed: [left, d] }))
+    give(mut t, [part_of("a.go", "one\n2\nthree\nfour\nfive\n", "one\n2\nthree\nfive\n")])
+    assert_eq(counted(t.state, t.state.tabs[0]), "Change 1 of 1")
+    // the last of a file is staged with all there is to it, and the next file comes
+    t.tell(StageIt)
+    assert_eq(t.state.asks.last(), Some(Stage([left])))
+    t.tell(Found({ s with changed: [d] }))
+    give(mut t, [])
+    assert_eq(t.state.tabs.map(|x| x.of), [Work("z/b.go", false)])
+    give(mut t, [part_of("z/b.go", "x\n", "y\n")])
+    assert(t.menu("Stage Change"))
+    t.tell(Found({ s with staged: [c, d] }))
+    give(mut t, [])
+    assert("{board(t.state)}".contains("Every change is staged"))
+    // out of the index again
+    t.tell(Reveal(Work("a.go", true)))
+    give(mut t, [doc.section("a.go", "a.go", "M", "one\ntwo\nthree\nfour\nfive\n".to_bytes(), "one\n2\nthree\nfive\n".to_bytes())])
+    assert(t.menu("Unstage Change"))
+    assert_eq(t.state.asks.last(), Some(Part(c, true, "one\n2\nthree\nfive\n", "one\ntwo\nthree\nfive\n")))
+    // what could not be done leaves the buttons there
+    assert(!controls(t.state).any(|x| x.glass))
+    t.tell(Trouble("no"))
+    assert_eq(controls(t.state).filter(|x| x.glass).map(|x| x.text), ["Unstage"])
+}
+
+test "one change is taken back, and undone" {
+    let mut t = reviewed()
+    let was = t.state.tabs[0].sections[0].text_of(false)
+    assert(t.menu("Discard Change"))
+    let now = "one\ntwo\nthree\nfive\n"
+    let Some(Save(path, text, base, n)) = t.state.asks.last() else { panic("not saved") }
+    assert_eq((path, text, base), ("a.go", now, Some(was)))
+    t.tell(Saved(path, n, text))
+    assert_eq((t.state.has_unsaved(), counted(t.state, t.state.tabs[0])), (false, "Change 1 of 1"))
+    assert_eq(t.state.said, "Discarded. ⌘Z brings it back")
+    assert(t.menu("Undo"))
+    let Some(Save(_, back, _, m)) = t.state.asks.last() else { panic("not saved") }
+    assert_eq(back, was)
+    t.tell(Saved("a.go", m, back))
+    assert_eq((t.state.has_unsaved(), t.state.tabs[0].rows.blocks.len()), (false, 2))
+    // all of it staged, nothing is left here, also of what was written in it
+    t.tell(Found({ git.nothing() with head: t.state.head, staged: t.state.changed.take(1), files: t.state.files }))
+    assert_eq(t.state.asks.last(), Some(Load(Work("a.go", false), [])))
 }

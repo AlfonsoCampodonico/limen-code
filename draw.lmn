@@ -73,11 +73,11 @@ pub fn columns(self: Frame, old: Bool) -> Int {
 pub fn ink(p: paint.Paint) -> ui.Ink {
     match p {
         Word => ui.Purple,
-        Quoted => ui.Orange,
-        Number => ui.Pink,
+        Quoted => ui.Pink,
+        Number => ui.Plain,
         Comment => ui.Grey,
         Type => ui.Teal,
-        Call => ui.Blue,
+        Call => ui.Plain,
         Key => ui.Blue,
         Came => ui.Green,
         Gone => ui.Red,
@@ -118,7 +118,7 @@ pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int, nam
         let half = (f.body() / 2.0).to_int().to_float()
         for r in from..<to {
             if let Same(..) | Changed(..) = l.rows[r] {
-                out.push(ui.Box(half, (r - from).to_float() * f.tall, 1.0, f.tall, ui.Sheer(ui.Grey, 0.3)))
+                out.push(ui.Box(half, (r - from).to_float() * f.tall, 1.0, f.tall, line()))
             }
         }
     }
@@ -159,8 +159,7 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
         Head(i) => head(f, sections[i], y, mut out),
         Say(i) => out.push(ui.Words(f.letter * 2.0, middle, sections[i].note, f.size, ui.Beside, ui.Faint)),
         Gap(_, _, n) => {
-            out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Blue, 0.08)))
-            out.push(ui.Words(f.gutter(), middle, "⋯  {n} unchanged lines", f.size - 1.5, ui.Beside, ui.Faint))
+            out.push(ui.Words(f.pane(true).0, middle, "{n:,} unchanged lines", f.size - 0.5, ui.Beside, ui.Faint))
         },
         Choose(i, k) => {
             out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Purple, 0.12)))
@@ -203,9 +202,7 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
                 let half = (f.body() / 2.0).to_int().to_float()
                 let (x, wide) = if !f.split { (0.0, f.body()) } else if old { (0.0, half) } else { (half + 1.0, f.body() - half - 1.0) }
                 if let Some(line) = l.line(sections, r, old) {
-                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ground, 0.13)))
-                    // the numbers stand on a little more of it
-                    out.push(ui.Box(x, y, if f.split { f.gutter() } else { f.gutter() * 2.0 }, f.tall, ui.Sheer(ground, 0.13)))
+                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ground, 0.08)))
                     number(f, if f.split || old { x } else { f.gutter() }, middle, line.at, ground, mut out)
                     if !f.split {
                         out.push(ui.Coded(f.gutter() * 2.0 + f.letter, middle, if old { "-" } else { "+" }, f.size, false, false, ui.Around, ground))
@@ -217,12 +214,12 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, m
                         let a = (doc.column(text, from) - f.left).max(0)
                         let b = (doc.column(text, to) - f.left).min(f.columns(old) + 1)
                         if b > a {
-                            out.push(ui.Box(at + a.to_float() * f.letter, y + 1.0, (b - a).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ground, 0.28)))
+                            out.push(ui.Box(at + a.to_float() * f.letter, y + 1.0, (b - a).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ground, 0.24)))
                         }
                     }
                     side(f, s, old, line.at, line.parts, true, middle, mut out)
                 } else if f.split {
-                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ui.Grey, 0.09)))
+                    out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ui.Grey, 0.05)))
                 }
             }
         },
@@ -276,24 +273,30 @@ fn number(f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: Li
     out.push(ui.Coded(x + f.gutter() - f.letter * 0.7, middle, "{line + 1}", f.size - 1.0, false, false, ui.Before, ink))
 }
 
-// A file's name over its lines, with how many came and went.
+// A file's name over its lines, the folder it is in, and how many came and went.
 pub fn head(f: Frame, s: doc.Section, y: Float, mut out: List[ui.Shape]) {
     let middle = y + f.tall / 2.0
-    out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Grey, 0.18)))
-    let mut x = f.letter
-    if s.mark != "" {
-        out.push(ui.Coded(x, middle, s.mark, f.size, true, false, ui.Beside, mark_ink(s.mark)))
-        x = x + f.letter * 2.0
-    }
-    let name = if s.was != s.path { "{s.was} → {s.path}" } else { s.path }
+    out.push(ui.Box(0.0, y + f.tall - 1.0, f.body(), 1.0, line()))
+    let cut = (s.path.last_index_of("/") ?? -1) + 1
+    let name = s.path.slice(cut, s.path.len())
+    let folder = if s.was != s.path { "was {s.was}" } else { s.path.slice(0, (cut - 1).max(0)) }
+    let x = f.letter * 1.5
     let counts = f.letter * 14.0
-    out.push(ui.Within(x, y, f.body() - x - counts, f.tall, [ui.Coded(x, middle, name, f.size, true, false, ui.Beside, ui.Plain)]))
+    out.push(ui.Within(x, y, f.body() - x - counts, f.tall, [
+        ui.Coded(x, middle, name, f.size, true, false, ui.Beside, ui.Plain),
+        ui.Words(x + (doc.column(name, name.len()) + 1).to_float() * f.letter, middle, folder, f.size, ui.Beside, ui.Faint),
+    ]))
     if s.came + s.gone > 0 {
-        let gone = "-{s.gone}"
+        let gone = "−{s.gone}"
         out.push(ui.Coded(f.body() - f.letter, middle, gone, f.size, false, false, ui.Before, ui.Red))
-        out.push(ui.Coded(f.body() - f.letter * (gone.len() + 2).to_float(), middle, "+{s.came}", f.size, false, false, ui.Before, ui.Green))
+        out.push(ui.Coded(f.body() - f.letter * (gone.chars().len() + 2).to_float(), middle, "+{s.came}", f.size, false, false, ui.Before, ui.Green))
+    } else if s.mark != "" {
+        out.push(ui.Coded(f.body() - f.letter, middle, s.mark, f.size, true, false, ui.Before, mark_ink(s.mark)))
     }
 }
+
+// The line between one thing and another.
+pub fn line() -> ui.Ink { ui.Sheer(ui.Grey, 0.2) }
 
 // One side's text of a line.
 fn side(f: Frame, s: doc.Section, old: Bool, at: Int, parts: List[(Int, Int)], changed: Bool, middle: Float, mut out: List[ui.Shape]) {
@@ -363,7 +366,7 @@ fn letters(f: Frame, line: Str, spans: List[paint.Span], x: Float, middle: Float
 
 // The strip at the right: where the changes are in the whole document.
 pub fn overview(f: Frame, l: doc.Layout) -> ui.Picture {
-    let mut out: List[ui.Shape] = [ui.Box(0.0, 0.0, 1.0, f.height, ui.Sheer(ui.Grey, 0.3))]
+    let mut out: List[ui.Shape] = []
     let scale = f.scale(l)
     // changes that would touch are one box: there can be many thousands
     let mut last = -10.0
@@ -372,8 +375,8 @@ pub fn overview(f: Frame, l: doc.Layout) -> ui.Picture {
         let end = b.to.to_float() * scale
         if end < last + 1.0 { continue }
         let tall = if end - y > 2.0 { end - y } else { 2.0 }
-        if b.gone { out.push(ui.Box(3.0, y, 4.0, tall, ui.Sheer(ui.Red, 0.8))) }
-        if b.came { out.push(ui.Box(8.0, y, 4.0, tall, ui.Sheer(ui.Green, 0.8))) }
+        if b.gone { out.push(ui.Box(3.0, y, 4.0, tall, ui.Sheer(ui.Red, 0.55))) }
+        if b.came { out.push(ui.Box(8.0, y, 4.0, tall, ui.Sheer(ui.Green, 0.55))) }
         last = y + tall
     }
     ui.picture(strip(), f.height, out)

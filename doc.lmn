@@ -140,6 +140,28 @@ pub fn with_lines(self: Section, lines: List[Str]) -> Section {
     { self with new: b, new_ink: if came + gone == 0 && self.was == self.path { self.old_ink } else { paint.lines(self.path, lines) }, runs: runs, pairs: runs.map(|r| if r.same { [] } else { diff.pairs(self.old.lines, lines, r) }), came: came, gone: gone, note: "" }
 }
 
+// The text of one of its sides, as the file has it.
+pub fn text_of(self: Section, old: Bool) -> Str { self.joined(if old { self.old } else { self.new }) }
+
+// The text of a side, but for one of its runs, which is as the other side has it.
+pub fn but_for(self: Section, old: Bool, run: Int) -> Str {
+    let mut out: List[Str] = []
+    let mut open = false
+    for (k, r) in self.runs.with_index() {
+        let here = old != (k == run)
+        let (t, at, n) = if here { (self.old, r.a, r.n) } else { (self.new, r.b, r.m) }
+        if n == 0 { continue }
+        out = out + t.lines.skip(at).take(n)
+        open = t.open && at + n == t.lines.len()
+    }
+    self.joined(diff.Text { lines: out, open: open })
+}
+
+fn joined(self: Section, t: diff.Text) -> Str {
+    // one that is written in has what follows its last line break as a line
+    if self.free || t.open { t.lines.join("\n") } else { t.lines.map(|l| "{l}\n").join("") }
+}
+
 // A file as it is.
 pub fn whole(path: Str, data: Bytes) -> Section {
     if is_binary(data) || data.len() > longest() {
@@ -536,4 +558,14 @@ test "a text in lines" for (s, want) in [
     ("a\n\n  b", ["a", "", "  b"]),
 ] {
     assert_eq(fold(s, 16), want)
+}
+
+test "a side with one change as the other has it" {
+    let (a, b) = ("a\nb\nc\nd\ne", "a\nB\nc\nd\ne\nf\n")
+    for s in [section("x", "x", "M", a.to_bytes(), b.to_bytes()), live("x", "x", "M", a.to_bytes(), b.to_bytes())] {
+        assert_eq((s.text_of(true), s.text_of(false)), (a, b))
+        let k = s.runs.with_index().find(|r| !r.1.same).map(|r| r.0) ?? -1
+        assert_eq(s.but_for(true, k), "a\nB\nc\nd\ne")
+        assert_eq(s.but_for(false, k), "a\nb\nc\nd\ne\nf\n")
+    }
 }

@@ -118,18 +118,40 @@ fn put(mut self: Draft, from: (Int, Int), to: (Int, Int), text: Str, typed: Bool
     // in a file with old line ends, new lines have them too
     let old = self.lines[0].ends_with("\r")
     let plain = text.replace("\r\n", "\n")
-    let came = if old { plain.replace("\n", "\r\n") } else { plain }.split("\n")
+    self.put_lines(from, to, if old { plain.replace("\n", "\r\n") } else { plain }.split("\n"), typed)
+}
+
+fn put_lines(mut self: Draft, from: (Int, Int), to: (Int, Int), came: List[Str], typed: Bool) {
     let was = (self.from, self.to)
     let gone = self.swap(from, to, came)
     self.from = end_of(from, came)
     self.to = self.from
     self.undone = []
     self.steps = self.steps + 1
-    if typed && from == to && came.len() == 1 && let Some(s) = self.done.last() && s.typed && s.number != self.saved && end_of(s.from, s.came) == from && s.came.len() == 1 && !(text == " " && !s.came[0].ends_with(" ")) {
+    if typed && from == to && came.len() == 1 && let Some(s) = self.done.last() && s.typed && s.number != self.saved && end_of(s.from, s.came) == from && s.came.len() == 1 && !(came[0] == " " && !s.came[0].ends_with(" ")) {
         self.done[self.done.len() - 1] = { s with came: [s.came[0] + came[0]], number: self.steps }
         return
     }
     self.done.push(Step { number: self.steps, from: from, gone: gone, came: came, was: was, typed: typed && came.len() == 1 })
+}
+
+// Has other lines in the place of `n` from `at` on, as one step, with the caret
+// where they begin once that is undone.
+pub fn swap_lines(mut self: Draft, at: Int, n: Int, others: List[Str]) {
+    if n == 0 && others.is_empty() { return }
+    let count = self.lines.len()
+    self.from = (at.min(count - 1), 0)
+    self.to = self.from
+    let end = |i: Int| (i, self.lines[i].len())
+    if n > 0 && others.len() > 0 || n == count {
+        self.put_lines((at, 0), end(at + n - 1), if others.is_empty() { [""] } else { others }, false)
+    } else if at + n < count {
+        self.put_lines((at, 0), (at + n, 0), others + [""], false)
+    } else if n > 0 {
+        self.put_lines(end(at - 1), end(count - 1), [""], false)
+    } else {
+        self.put_lines(end(count - 1), end(count - 1), [""] + others, false)
+    }
 }
 
 pub fn undo(mut self: Draft) {
@@ -417,4 +439,20 @@ test "any steps can be taken back" (rand: Rand) {
         while d.can_redo() { d.redo() }
         assert_eq(d.lines, end)
     }
+}
+
+test "lines in the place of others" for (at, n, others, want) in [
+    (1, 1, ["x", "y"], "a|x|y|c"),
+    (1, 1, [], "a|c"),
+    (2, 1, [], "a|b"),
+    (0, 3, [], ""),
+    (1, 0, ["x"], "a|x|b|c"),
+    (3, 0, ["x"], "a|b|c|x"),
+    (0, 1, ["x\r"], "x\r|b|c"),
+] {
+    let mut d = draft(["a", "b", "c"])
+    d.swap_lines(at, n, others)
+    assert_eq(d.lines.join("|"), want)
+    d.undo()
+    assert_eq(d.lines.join("|"), "a|b|c")
 }

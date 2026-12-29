@@ -5,6 +5,7 @@
 // and does what record.lmn does, for dev/compare_writes.py, with `fs=/`. With
 // `exec=git` it does what gitwork.lmn does: `REPO git '{"what":"fetch"}'`.
 use diff
+use doc
 use git
 use gitwork
 use ground
@@ -119,6 +120,18 @@ fn main(root: Root) -> Result[(), Str] {
         "keep" => record.keep(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2] == "ours")?,
         "add-tree" => out.print(record.add_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args[2])?),
         "drop-tree" => out.print("lost {record.drop_tree(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.contains("--anyway"))?}"),
+        // one change of a file, by its place among them, to the index or out of it
+        "part" => {
+            let staged = args.contains("--staged")
+            let s = r.status()?
+            let Some(c) = (if staged { s.staged } else { s.changed }).find(|c| c.path == args[1]) else { return Err("it did not change") }
+            let (old, new) = (r.content(c, false)?, r.content(c, true)?)
+            let x = if git.is_live(c) { doc.live(c.path, c.was, "M", old, new) } else { doc.section(c.path, c.was, "M", old, new) }
+            let at = x.runs.with_index().filter(|p| !p.1.same).map(|p| p.0)
+            let k = at[(args[2].parse_int() ?? 0) % at.len().max(1)]
+            record.stage_part(mut r, record.Place { work: work, held: held, clock: root.clock }, c, staged, x.text_of(!staged), x.but_for(!staged, k))?
+            out.print("{at.len() - 1} left")
+        },
         "stage" | "unstage" | "restore" | "commit" => {
             let p = record.Place { work: work, held: held, clock: root.clock }
             let s = r.status()?

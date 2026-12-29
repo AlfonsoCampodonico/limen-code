@@ -109,6 +109,36 @@ fn has_marks(data: Bytes) -> Bool {
     text.contains("\n<<<<<<< ") && text.contains("\n>>>>>>> ")
 }
 
+// Puts a part of what changed in the index, or takes it out: the file there is
+// to go from one text to another. The file on the disk stays as it is.
+pub fn stage_part(mut r: git.Repo, p: Place, c: git.Change, staged: Bool, was: Str, now: Str) -> Result[(), Str] {
+    let w = where(p, r)?
+    let s = write.open(w)?
+    match put_part(mut r, w, s, c, staged, was, now) {
+        Ok(s) => s.save(),
+        Err(e) => {
+            s.abandon()
+            Err(e)
+        },
+    }
+}
+
+fn put_part(mut r: git.Repo, w: write.Where, s: write.Stage, c: git.Change, staged: Bool, was: Str, now: Str) -> Result[write.Stage, Str] {
+    let mut s = s
+    let anew = "{c.path} is another by now: look again"
+    let all = r.status()?
+    let Some(x) = (if staged { all.staged } else { all.changed }).find(|x| x.path == c.path && x.how == c.how) else { return Err(anew) }
+    let id = if staged { x.new } else { x.old }
+    let mode = if staged { git.modes(x).1 } else { git.modes(x).0 }
+    if id == "" || mode == write.link_mode() || mode == write.module_mode() { return Err("{c.path} can only be staged as a whole") }
+    let held = (r.read(id)?).data
+    if held != was.to_bytes() { return Err(anew) }
+    let mut marks = marks_of(r)
+    let data = if staged { now.to_bytes() } else { marks.cleaned(c.path, now.to_bytes(), held).map_error(|e| "{c.path} {e}")? }
+    s.change([write.Put { path: c.path, mode: mode, id: write.object(w, "blob", data)?, seen: write.unseen() }], [])?
+    Ok(s)
+}
+
 // Has files in the index as the last commit has them.
 pub fn unstage(mut r: git.Repo, p: Place, some: List[git.Change]) -> Result[(), Str] {
     let w = where(p, r)?

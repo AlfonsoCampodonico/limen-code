@@ -14,6 +14,10 @@ Apple silicon comes first.
 - **Diffs** side by side or in one column, with the words that changed marked
   in their lines and code coloured for about 40 kinds of file. All of a
   commit's files are in one scroll, with unchanged lines folded away.
+- **Review with the keys**: ⌘] goes to the next change, and on into the next file,
+  F7 too, also from the sidebar. ⌘Y stages the one you are at and goes on, *Discard*
+  takes it out of the file, which ⌘Z undoes, and after the last one ⇧⌘C goes to the
+  message. The status bar says which change it is, of how many.
 - **Write in a file, also inside its diff**, and see the diff change as you
   type. The old side is only to read. A file that was changed elsewhere
   meanwhile is not written over without asking.
@@ -21,8 +25,8 @@ Apple silicon comes first.
   unfolds its message and files.
 - **Explorer**, which a folder opens on, with every file in git's colours. A
   file shows marks beside the lines that changed, and a press on one opens the
-  diff. **Source Control** (⌥⌘G) lists what changed, by folder, and a
-  second press goes back to the files.
+  diff. **Source Control** (⌥⌘G) lists what changed, each file with its
+  folder, and a second press goes back to the files.
 - **Markdown** as a page beside its text, which follows as you type (⌥⌘V), or
   the page alone (⇧⌘V): tables, code, LaTeX, pictures from the folder, links
   between files and boxes to tick. It is
@@ -45,8 +49,8 @@ Apple silicon comes first.
   something. A worktree's history is in another folder, which the app asks
   you for once, as it can only read what you pick.
 - **Stage, discard and commit**: Source Control has a field for the message and a
-  Commit button over the changes, and each file, folder or list has its buttons to
-  stage, unstage and discard it while the pointer is there. The button's menu also
+  Commit button over the changes, and each file or list has its buttons to stage,
+  unstage and discard it while the pointer is there. The button's menu also
   pushes or syncs after the commit, or amends the last one. With nothing to commit
   it syncs or publishes the branch. What git has no copy of is only thrown away
   after a yes.
@@ -203,7 +207,8 @@ With `:ro` after the path it can write nothing.
 | ⌘J, ⌥⌘J | the terminals, and back; another one |
 | ⇧PgUp, ⇧PgDn | read back in a terminal |
 | ⌘B | the sidebar |
-| F7, ⇧F7 | next and previous change |
+| ⌘], ⌘[ or F7, ⇧F7 | next and previous change, also in other files |
+| ⌘Y | stage the change you are at, and go to the next; unstage it in what is staged |
 | ⌥⌘↓, ⌥⌘↑ | next and previous file |
 | ⌥⌘→, ⌥⌘← | next and previous tab |
 | ⌘W, ⇧⌘T | close a tab, and open it again |
