@@ -1,0 +1,100 @@
+// Which shells there are for a terminal, and the one that was chosen. The
+// runner looks for them, as the window sees no disk. A shell that the Finder's
+// programs would not find is looked for where Homebrew, cargo and Nix put it.
+use json
+
+@os("macos")
+fn kept_in() -> Str { "Library/Application Support/Limen Code" }
+
+@os("linux", "wasi", "bare", "ios")
+fn kept_in() -> Str { ".config/limen-code" }
+
+pub struct Places {
+    // the whole disk, to read, and the home folder, with its path
+    disk: Fs,
+    home: (Str, Fs),
+    // the shell that the user has everywhere else, and where programs are found
+    login: Str,
+    path: Str,
+}
+
+pub fn places(disk: Fs, home: Str, login: Str, path: Str) -> Places {
+    let home = if home.starts_with("/") { home } else { "/nonexistent" }
+    Places { disk: disk.read_only(), home: (home, disk.under(inner(home))), login: login, path: path }
+}
+
+fn inner(path: Str) -> Str { path.slice(1, path.len()) }
+
+// What a shell is called by those who use it.
+pub fn called(path: Str) -> Str {
+    let name = path.slice((path.last_index_of("/") ?? -1) + 1, path.len())
+    match name {
+        "nu" => "Nushell",
+        "pwsh" => "PowerShell",
+        _ => name,
+    }
+}
+
+fn is_there(p: Places, path: Str) -> Bool { path.starts_with("/") && path.len() > 1 && p.disk.exists(inner(path)) }
+
+// The user's own first, and each only once: the first that is found.
+pub fn all(p: Places) -> List[Str] {
+    let usual = ["/opt/homebrew/bin", "/usr/local/bin", "{p.home.0}/.cargo/bin", "{p.home.0}/.local/bin", "{p.home.0}/.nix-profile/bin", "/run/current-system/sw/bin", "/opt/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin", "/bin"]
+    let dirs = p.path.split(":").filter(|d| d.starts_with("/")) + usual
+    let said = (p.disk.read("etc/shells") ?? "").lines().map(|l| l.trim()).filter(|l| l.starts_with("/"))
+    let mut out: List[Str] = []
+    let add = |mut out: List[Str], path: Str| if is_there(p, path) && !out.any(|o| called(o) == called(path)) { out.push(path) }
+    add(mut out, p.login)
+    for name in ["nu", "zsh", "bash", "fish"] {
+        for path in said.filter(|s| s.ends_with("/{name}")) + dirs.map(|d| "{d}/{name}") { add(mut out, path) }
+    }
+    // the older ones are for scripts
+    for path in said {
+        if !["sh", "csh", "tcsh", "dash", "ksh", "rbash", "rzsh", "tmux", "screen", "git-shell", "nologin", "false"].contains(called(path)) { add(mut out, path) }
+    }
+    out
+}
+
+// The one that new terminals have: the user's own, "", unless another was
+// chosen and is still there.
+pub fn chosen(p: Places) -> Str {
+    let was = (p.home.1.read("{kept_in()}/shell") ?? "").trim()
+    if was != "" && all(p).contains(was) { was } else { "" }
+}
+
+// What the window is told, after `pick` was chosen where that is not "".
+pub fn answer(p: Places, pick: Str) -> Result[json.Value, Str] {
+    let list = all(p)
+    if pick != "" {
+        if !list.contains(pick) { return Err("`{pick}` is no shell that is known here") }
+        let mut at = ""
+        for part in kept_in().split("/") {
+            at = if at == "" { part } else { "{at}/{part}" }
+            // it can be there already, and else writing says what is wrong
+            let _ = p.home.1.make_dir(at)
+        }
+        p.home.1.write("{kept_in()}/shell", if pick == p.login { "" } else { "{pick}\n" }).map_error(|e| "What you chose cannot be kept: {e.message()}")?
+    }
+    let now = chosen(p)
+    let now = if now == "" { list.get(0) ?? "" } else { now }
+    Ok(json.Value.Obj([json.field("now", json.Value.Str(now)), json.field("all", json.Value.Arr(list.map(|s| json.Value.Str(s))))]))
+}
+
+test "the shells there are" (fs: virtual Fs) {
+    for d in ["etc", "bin", "opt", "opt/homebrew", "opt/homebrew/bin", "h", "h/.cargo", "h/.cargo/bin"] { assert(fs.make_dir(d).is_ok()) }
+    for f in ["bin/zsh", "bin/bash", "bin/dash", "opt/homebrew/bin/nu", "h/.cargo/bin/nu"] { assert(fs.write(f, "").is_ok()) }
+    assert(fs.write("etc/shells", "# all\n/bin/bash\n/bin/dash\n/bin/zsh\n/opt/xonsh\n").is_ok())
+    let p = places(fs, "/h", "/bin/zsh", "/usr/bin:/bin")
+    assert_eq(all(p), ["/bin/zsh", "/opt/homebrew/bin/nu", "/bin/bash"])
+    assert_eq(all(places(fs, "/h", "/h/.cargo/bin/nu", "")), ["/h/.cargo/bin/nu", "/bin/zsh", "/bin/bash"])
+    assert_eq(chosen(p), "")
+    assert(answer(p, "/bin/dash").is_err())
+    assert(answer(p, "/opt/homebrew/bin/nu").is_ok())
+    assert_eq(chosen(p), "/opt/homebrew/bin/nu")
+    assert(answer(p, "/bin/zsh").is_ok())
+    assert_eq(chosen(p), "")
+    assert(answer(p, "/opt/homebrew/bin/nu").is_ok())
+    // one that is gone gives way to the user's own
+    assert(fs.remove("opt/homebrew/bin/nu").is_ok())
+    assert_eq((chosen(p), all(p)), ("", ["/bin/zsh", "/h/.cargo/bin/nu", "/bin/bash"]))
+}

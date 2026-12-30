@@ -46,6 +46,19 @@ pub fn scroll(mut self: Shell, lines: Int) {
     self.keep_in()
 }
 
+// Goes to where the command before what is in sight was asked for, or to the one
+// after it. False where the shell does not say where that is.
+pub fn leap(mut self: Shell, back: Bool) -> Bool {
+    if self.term.is_full() { return false }
+    let asked = (0..<self.term.len()).filter(|i| (self.term.line(i).map(|l| l.asks) ?? 0) != 0)
+    if asked.is_empty() { return false }
+    let top = self.term.past.len() - self.up
+    let to = if back { asked.filter(|i| i < top).last() } else { asked.find(|i| i > top) }
+    if let Some(i) = to { self.up = self.term.past.len() - i } else if !back { self.up = 0 }
+    self.keep_in()
+    true
+}
+
 pub fn has_selected(self: Shell) -> Bool { self.from != self.to }
 
 pub fn selected(self: Shell) -> Str {
@@ -78,6 +91,8 @@ pub fn draw(self: Shell, x: Float, y: Float, keys: Bool, mut out: List[ui.Shape]
         let Some(l) = self.term.line(n - self.term.gone) else { continue }
         let top = y + r.to_float() * high
         if let Some(p) = self.drawn.get(l.mark) { out.push(ui.Placed(x, top, p)) }
+        // a command that failed
+        if l.asks == 2 { out.push(ui.Box(x - 7.0, top + 3.0, 2.0, high - 6.0, ui.Red)) }
         if from != to && n >= from.0 && n <= to.0 {
             let a = if n == from.0 { from.1 } else { 0 }
             let b = if n == to.0 { to.1.min(self.term.columns) } else { self.term.columns }
@@ -206,6 +221,20 @@ fn colour(n: Int) -> ui.Ink {
 }
 
 // ---------- tests ----------
+
+test "back to where commands were asked for" {
+    let mut s = new(1, "/", 20, 3)
+    assert(!s.leap(true))
+    for i in 0..<4 { s.feed("\u{1b}]133;A\u{7}> \r\n{i}\r\n".to_bytes()) }
+    let seen = |s: Shell| s.term.line(s.line_in(0) - s.term.gone).map(|l| l.asks) ?? 0
+    assert_eq((s.term.past.len(), s.up), (6, 0))
+    let mut ups: List[Int] = []
+    for back in [true, true, true, true, false, false, false, false] {
+        assert(s.leap(back))
+        ups.push(s.up)
+    }
+    assert_eq((ups, seen(s)), ([2, 4, 6, 6, 4, 2, 0, 0], 1))
+}
 
 test "what is read stays while more is written" {
     let mut s = new(1, "/", 10, 3)

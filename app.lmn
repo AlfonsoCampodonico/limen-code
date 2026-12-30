@@ -19,6 +19,7 @@ use pulls
 use sheet
 use shelf
 use shell
+use shells
 use time
 use torn
 use ui
@@ -276,8 +277,9 @@ enum Drag {
     Strip,
     // the edge between the text and the terminals
     Edge,
-    // in a terminal; or a program in it hears of the pointer
+    // in a terminal; or its pen is to go there, or a program hears of the pointer
     Marking,
+    Placing(Str),
     Pointing,
 }
 
@@ -365,6 +367,9 @@ pub enum ToShell {
     Hear(Str),
     Fit(Int, Int),
     End,
+    // of no terminal: which shells there are, once one is chosen for those that
+    // are opened from then on, or "" to choose none
+    Kinds(Str),
 }
 
 // What is to be done about a session of Claude Code that is held here.
@@ -473,6 +478,12 @@ pub enum Msg {
     // rid of one
     ToTerminal,
     NewTerminal,
+    ChooseShell,
+    // the shell that new terminals have, all there are, and whether it was chosen
+    // just now
+    Shells(Str, List[Str], Bool),
+    PickShell(Str),
+    Leap(Bool),
     TerminalBy(Int),
     ShowTerminal(Int),
     CloseTerminal(Int),
@@ -1546,6 +1557,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let tab = shown.is_some()
     let path = this_file(a)
     let free = free_section(a).is_some()
+    let prompts = a.low && a.shells.get(a.shell).map(|s| !s.term.is_full()) ?? false
     let torn = conflict_here(a).is_some()
     // another computer can be asked
     let away = a.helped && a.remotes.len() > 0 && a.doing == ""
@@ -1673,6 +1685,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ]),
         ("Terminal", [
             c("New Terminal", "alt+J", a.helped && folder, NewTerminal),
+            c("Choose Shell…", "", a.helped, ChooseShell),
+            line,
+            c("Previous Command", "=⌘↑", prompts, Leap(true)),
+            c("Next Command", "=⌘↓", prompts, Leap(false)),
+            line,
             c("Next Terminal", "", a.shells.len() > 1, TerminalBy(1)),
             c("Previous Terminal", "", a.shells.len() > 1, TerminalBy(-1)),
             line,
@@ -4306,6 +4323,17 @@ fn act_on(mut a: App, m: Msg) {
         At(path) => { a.path = path },
         ToTerminal => to_terminal(mut a),
         NewTerminal => new_shell(mut a),
+        ChooseShell => a.asks.push(Shell(0, Kinds(""))),
+        PickShell(path) => {
+            a.over = None
+            a.asks.push(Shell(0, Kinds(path)))
+        },
+        Shells(now, all, picked) => if picked { new_shell(mut a) } else {
+            a.over = Some(question("The shell of new terminals", all.map(|s| ("{if s == now { "✓ " } else { "" }}{shells.called(s)}   {s}", PickShell(s))) + [("Cancel", All([]))]))
+        },
+        Leap(back) => if a.low && a.shell < a.shells.len() {
+            let _ = a.shells[a.shell].leap(back)
+        },
         TerminalBy(by) => if a.shells.len() > 0 { show_shell(mut a, (a.shell + by + a.shells.len()) % a.shells.len()) },
         ShowTerminal(i) => show_shell(mut a, i),
         CloseTerminal(i) => if let Some(s) = a.shells.get(i) {
@@ -5522,6 +5550,7 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
                 } else { turn_to_shell(mut a, true) }
                 return true
             }
+            let had = a.typing
             turn_to_shell(mut a, true)
             if a.shell >= a.shells.len() { return true }
             let (column, row) = cell_at(a, x, y)
@@ -5544,14 +5573,16 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
             } else {
                 if !held.shift { a.shells[a.shell].from = at }
                 a.shells[a.shell].to = at
-                a.drag = Marking
+                // the press that brings the keys here moves nothing
+                let to = if had && !held.shift && s.up == 0 { s.term.placed(((x - inset()) / shell.letter(a.size)).to_int(), row) } else { None }
+                a.drag = to.map(|t| Placing(t)) ?? Marking
             }
             true
         },
         ui.Moved(x, y) => {
             match a.drag {
                 Edge => { a.low_tall = greater(a.room.1 - y, 80.0) },
-                Marking => if a.shell < a.shells.len() {
+                Marking | Placing(_) => if a.shell < a.shells.len() {
                     if y < top + lid() { a.shells[a.shell].scroll(-1) }
                     if y > a.room.1 { a.shells[a.shell].scroll(1) }
                     let (column, row) = cell_at(a, x, y)
@@ -5566,6 +5597,7 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
         ui.Up(x, y) => {
             match a.drag {
                 Pointing => if a.shell < a.shells.len() && let Some(t) = a.shells[a.shell].term.pointed(0, ((x - inset()) / shell.letter(a.size)).to_int(), cell_at(a, x, y).1, false) { say_to_shell(mut a, t) },
+                Placing(t) => if a.shell < a.shells.len() && !a.shells[a.shell].has_selected() { say_to_shell(mut a, t) },
                 Edge | Marking => {},
                 _ => { return false },
             }
@@ -5597,6 +5629,8 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
             let page = a.shells[a.shell].term.rows - 1
             if held.shift && (k == "PageUp" || k == "PageDown") && !a.shells[a.shell].term.is_full() {
                 a.shells[a.shell].scroll(if k == "PageUp" { -page } else { page })
+            } else if held.command && !held.alt && (k == "Up" || k == "Down") && a.shells[a.shell].leap(k == "Up") {
+                // to where a command was asked for, where the shell says that
             } else if let Some(t) = a.shells[a.shell].term.key(k, held.shift, held.alt, held.command) {
                 a.shells[a.shell].unselect()
                 say_next(mut a, t)
@@ -6808,6 +6842,43 @@ test "a terminal's text is selected, copied, and pasted into" {
     hears(mut t, ui.Pressed("Enter", no_keys()))
     t.tell(Pasted("pwd"))
     assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[200~pwd\u{1b}[201~\r"))])
+}
+
+test "another shell is chosen, and says where commands were asked for" {
+    let mut t = opened()
+    t.tell(At("/src/demo"))
+    t.tell(Helped(true))
+    assert(t.menu("Choose Shell…"))
+    assert_eq(told_shells(mut t), [(0, Kinds(""))])
+    t.tell(Shells("/bin/zsh", ["/bin/zsh", "/opt/homebrew/bin/nu"], false))
+    assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["✓ zsh   /bin/zsh", "Nushell   /opt/homebrew/bin/nu", "Cancel"]))
+    t.tell(PickShell("/opt/homebrew/bin/nu"))
+    assert_eq((told_shells(mut t), t.state.over.is_none()), ([(0, Kinds("/opt/homebrew/bin/nu"))], true))
+    t.tell(Shells("/opt/homebrew/bin/nu", ["/bin/zsh", "/opt/homebrew/bin/nu"], true))
+    assert_eq(told_shells(mut t).len(), 1)
+    let ask = "\u{1b}]133;A;k=i;click_events=1\u{7}> "
+    t.tell(Wrote(1, "{ask}{(0..<20).map(|_| "a\r\n").join("")}{ask}".to_bytes()))
+    // a press moves the pen of a shell that takes it, but not a drag, nor the
+    // press that brings the keys
+    let y = floor(t.state) + lid() + 2.0 + shell.tall(t.state.size) * 13.5
+    let x = inset() + shell.letter(t.state.size) * 4.5
+    let press = |mut t: ui.Trial[App, Msg], to: Float| {
+        hears(mut t, ui.Down(x, y, 1, no_keys()))
+        if to != x { hears(mut t, ui.Moved(to, y)) }
+        hears(mut t, ui.Up(to, y))
+    }
+    press(mut t, x)
+    assert_eq(told_shells(mut t), [(1, Hear("\u{1b}[<0;5;14M"))])
+    press(mut t, x + 40.0)
+    assert_eq(told_shells(mut t), [])
+    hears(mut t, ui.Down(300.0, 100.0, 1, no_keys()))
+    press(mut t, x)
+    assert_eq(told_shells(mut t), [])
+    // and back to the command before
+    hears(mut t, ui.Pressed("Up", { no_keys() with command: true }))
+    assert_eq((t.state.shells[0].up, told_shells(mut t)), (7, []))
+    hears(mut t, ui.Pressed("Down", { no_keys() with command: true }))
+    assert_eq(t.state.shells[0].up, 0)
 }
 
 test "a terminal scrolls, grows, and passes the pointer on" {
