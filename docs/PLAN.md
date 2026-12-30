@@ -67,14 +67,15 @@ to the reader of `.git`.
 10. Staging, discarding and committing.
 11. Making and removing worktrees.
 12. The agents at work on this computer, by worktree, with a notification when
-    one waits, and to reply to.
+    one waits.
 13. Conflicts side by side.
 14. The user's own settings, hooks, signing, fetch, pull and push, through git.
 15. Making, switching, renaming and deleting branches.
 16. Pull requests, through `gh`: reading, making, reviewing and merging them.
 17. Who last changed each line of a file.
 18. Terminals: the user's own shell under the text.
-19. Sessions of Claude Code in a view beside the code, with what they ask.
+19. Sessions of Claude Code, Codex and OpenCode in a view beside the code, with
+    what they ask, and comments on lines of the code for them.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 22. Nushell, or another shell, in the terminals.

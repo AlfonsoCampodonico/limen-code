@@ -109,17 +109,21 @@ Apple silicon comes first, and it runs on Linux too.
   Mac under the worktree they are in, first where one waits for you, and then
   those of today. A press shows what was said as a page that follows along, with
   each change as a diff, and *Open Changes* goes to all that is changed in the
-  folder the agent works in. A notification says when one comes to wait, and
-  *Reply…* (⌥⌘R) says something to Codex or OpenCode.
-- **The Agent view** (⌘L): Claude Code beside the code, in the folder that is open.
+  folder the agent works in. A notification says when one comes to wait. The folders
+  that the sessions are read from are picked once, and kept.
+- **The Agent view** (⌘L): Claude Code, Codex or OpenCode beside the code, in the
+  folder that is open.
   Type and press ↩, and the answer shows as it comes. Before it changes a file you
   see the change as a diff, and before it runs something, the whole of it: buttons,
-  or ↑, ↓ and ↩, have the answers that Claude Code offers in a terminal, and what
+  or ↑, ↓ and ↩, have the answers that the agent offers in a terminal, and what
   you type instead goes back to it. A press on a file's name opens it, at what
   changed in it. Over the page are its other sessions, a new one (⌥⌘N) and all that
   is changed. Under the field it is said whether it may edit without asking, which
   ⇧Tab changes too. ⇧↩ begins a line, Esc stops it, and ⌘L puts the view away while
-  it goes on working. A session from the list of agents goes on here as well.
+  it goes on working. A session from the list of agents goes on here as well (⌥⌘R).
+- **Comment for an Agent…** (⇧⌘M, or the other mouse button on a line of a diff or a
+  file): say what is to be done about the line, or about those that are selected, and
+  the agent gets it with the file, the lines and their text.
 - **Terminals** (⌘J) under the text: your own login shell in the folder that is
   open, as many as you want (⌥⌘J), each with its name in the strip above. Colours,
   full-screen programs, the pointer and 10,000 lines back are there. The strip's
@@ -163,7 +167,7 @@ your files, your settings and the network. What holds it is a short list. It can
 start `git`, `gh`, `claude`, `codex`, `opencode`, what shows a notification, and
 [a script](dev/app/render) that renders with `helm`, `kustomize` or `kubectl kustomize`, and
 nothing else of its own accord, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
-[hubwork.lmn](hubwork.lmn), [renderwork.lmn](renderwork.lmn), [replies.lmn](replies.lmn) and
+[hubwork.lmn](hubwork.lmn), [renderwork.lmn](renderwork.lmn) and
 [chatwork.lmn](chatwork.lmn) know, not for a command.
 A terminal is the exception: the shell in it is started when you open one, runs
 as you, and can do all that you can. The window sends it what you type and paste
@@ -180,14 +184,13 @@ GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
 is asked only while the list or a pull request shows, and then once a minute, and
 told only what you send: a new pull request, a reply, a review or a merge.
 A branch is pushed for it as it is, never by force. Comments that you have not sent
-are kept in `.git/limen-code`, and nowhere else. An agent that you reply to goes
-on as it does in a terminal, with the permissions you gave it there.
+are kept in `.git/limen-code`, and nowhere else.
 
 Of an agent the window reads the files of its sessions, and nothing before you pick
 the folder they are in: `~/.claude`, `~/.codex` or `~/.local/share/opencode`
 (⇧⌘. shows such folders in the dialog). It sends them nowhere, and writes
-nothing there. It is asked for again each time the app starts, unless the app
-is built to have them, only to read:
+nothing there. macOS's record of picked folders lets it read them again at the next
+start. The app can also be built to have them without a pick, only to read:
 
 ```sh
 AGENTS=1 sh dev/mac_app.sh
@@ -208,9 +211,12 @@ session that is open in a terminal stays there as it is, and a copy of it goes o
 in the window. Pictures and slash commands that need a terminal's screen do not
 work there: the terminal has all of Claude Code.
 
-A reply to the others starts their own command, `codex exec resume` or
-`opencode run --session`. They do not say whether a window of theirs has a
-session open: such a window does not show the reply.
+Codex is started as `codex app-server` and OpenCode as `opencode acp`, which is how
+editors talk with them too, with their own settings and sign-in. Until you pick
+another way under the field, those settings say what each may do without asking.
+OpenCode by itself changes files and runs commands without a question. Codex only
+reads in a folder that it was never told to trust. They do not say whether a window
+of theirs has a session open: such a window does not show what is said here.
 
 ## Build it
 
@@ -258,7 +264,8 @@ and code is in the desktop's font, whose words can overlap.
 | ⌥⌘F, ⌥⌘C | replace; large and small letters count |
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
-| ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
+| ⌥⌘W, ⌥⌘R | the next agent that waits; go on with the session in sight |
+| ⇧⌘M | a comment for an agent on the line, or on what is selected |
 | ⌘L, ⌥⌘N | the Agent view, and away; a new session in it |
 | ⌘J, ⌥⌘J | the terminals, and back; another one |
 | ⇧PgUp, ⇧PgDn | read back in a terminal |
@@ -347,9 +354,9 @@ previous change, `]` and `[` to files, and space scrolls.
 | `signs.lmn` | keys in the window's texts, as the system writes them |
 | `term.lmn` | what the bytes that programs write make of a screen |
 | `shell.lmn` | a terminal as it is shown |
-| `chat.lmn` | a session of Claude Code in the window: what it says, asks and is told |
-| `chatwork.lmn` | starts Claude Code and passes lines on, beside the window |
-| `replies.lmn` | says something to Codex or OpenCode |
+| `chat.lmn` | a session of an agent in the window: what it says, asks and is told |
+| `peer.lmn` | the protocols of Codex and OpenCode |
+| `chatwork.lmn` | starts an agent and passes lines on, beside the window |
 | `sqlite.lmn` | reads a SQLite database, which is where OpenCode keeps them |
 | `ground.lmn` | the folders that were picked, by their paths |
 | `torn.lmn` | files with the marks of conflicts |

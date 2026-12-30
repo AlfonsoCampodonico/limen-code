@@ -4778,7 +4778,7 @@ fn tell_about(mut a: App, n: Int, x: About, text: Str) {
     let path = if c.at == a.path { x.path } else { "{a.path}/{x.path}" }
     aside_to(mut a, n)
     let had = c.typed()
-    say_in_chat(mut a, c, "{text}\n\nThis is about {agents.code(path)}, {x.lines}:\n\n{peer.fenced(x.text)}")
+    say_in_chat(mut a, c, "{text}\n\nThis is about {agents.code(path)}, {x.lines}" + (if x.text.trim() == "" { "." } else { ":\n\n" + peer.fenced(x.text) }))
     // what was typed there stays, and one goes on in the code
     if let Some(c) = chat_of(a, n) && had != "" {
         let mut c = c
