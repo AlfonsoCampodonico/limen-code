@@ -26,7 +26,10 @@ Apple silicon comes first.
   its button goes back.
 - **Explorer**, which a folder opens on, with every file in git's colours. A
   file shows marks beside the lines that changed, and a press on one opens the
-  diff. **Source Control** (⌥⌘G) lists what changed, each file with its
+  diff. What git ignores, as `.env` and build output, is there too, with a faint
+  icon, but not in *Go to a file* or the search. A right click renames, moves
+  or deletes a file or a folder; what git has no copy of is said before it goes.
+  **Source Control** (⌥⌘G) lists what changed, each file with its
   folder, and a second press goes back to the files.
 - **Markdown** as a page beside its text, which follows as you type (⌥⌘V), or
   the page alone (⇧⌘V): tables, code, LaTeX, pictures from the folder, links
@@ -115,6 +118,12 @@ Apple silicon comes first.
   puts its cursor there.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
+- **Replace** in a file (⌥⌘F), one by one with ↩ or all of them, or in the whole
+  folder from the search: a line, a file, or everything after a question, which
+  *Undo Replace in Files* takes back. *Match Case* (⌥⌘C) counts for both.
+- **Long lines** go on in the next row with *Wrap Long Lines* (⌥⌘Z), in a diff too.
+- **It starts where you left it**: the last folder, its worktree, and the files that
+  were open, each at its line.
 - It follows the folder: a file that is made, saved or deleted elsewhere shows within
   seconds, also in a folder without git.
 
@@ -125,8 +134,8 @@ It has no extensions.
 A Limen program can do only what it is granted, and macOS's sandbox holds it
 to that. This one is granted a window, the folders you pick in the system's
 dialog, then and in later runs, and the clipboard. It writes there only the files you save, make or
-discard, the worktrees you ask for, and in `.git` only what these and staging
-and committing need. It has no network and can start no other program:
+discard, rename, delete or replace in, the worktrees you ask for, and in `.git` only
+what these and staging and committing need, and which files were open. It has no network and can start no other program:
 [git.lmn](git.lmn) reads `.git` itself, [record.lmn](record.lmn) and
 [write.lmn](write.lmn) write to it, and [diff.lmn](diff.lmn) compares the files.
 
@@ -209,6 +218,7 @@ With `:ro` after the path it can write nothing.
 | ⌘P, then a name or `name:line` | go to a file |
 | ⇧⌘P | every command, with its keys |
 | ⌘F, ⌘G, ⇧⌘G | find, next and previous |
+| ⌥⌘F, ⌥⌘C | replace; large and small letters count |
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
 | ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
@@ -224,6 +234,7 @@ With `:ro` after the path it can write nothing.
 | ⌘W, ⇧⌘T | close a tab, and open it again |
 | ⌘K | keep a tab: the next file opens beside it |
 | ⌘D | side by side or one column |
+| ⌥⌘Z | wrap long lines |
 | ⌘E | whole files or only what is near a change |
 | ⌥⌘K, ⌥⇧⌘K | stage a file, and unstage it |
 | ⇧⌘C | write the message for a commit |
@@ -240,8 +251,11 @@ With `:ro` after the path it can write nothing.
 In what is only to read, a commit for one, `n` and `p` go to the next and the
 previous change, `]` and `[` to files, and space scrolls.
 
-## What it does not read yet
+## What it does not do yet
 
+- A deleted file does not go to the Trash. A folder that has a repository in it
+  is not deleted, nor renamed when that is a worktree or a submodule.
+- A folder without git opens again, but not the files that were open in it.
 - Reftable refs and split indexes.
 - Filters: with `core.autocrlf` or Git LFS, files can show as changed when git
   says they are not.
