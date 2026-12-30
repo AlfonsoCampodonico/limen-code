@@ -332,6 +332,7 @@ fn codex_tells(mut self: Peer, method: Str, p: json.Value) -> List[Heard] {
 }
 
 fn codex_does(mut self: Peer, it: json.Value) -> List[Heard] {
+    if self.shown.contains(word(it, "id")) { return [] }
     let some = match word(it, "type") {
         "commandExecution" => [agents.Turn.Did("Run", agents.line(plain(word(it, "command"))))],
         "fileChange" => changes(items(it, "changes")),
@@ -396,9 +397,9 @@ fn codex_asks(mut self: Peer, id: Str, method: Str, p: json.Value) -> List[Heard
             let mut more: List[(Str, json.Value)] = if may.map(|m| m.any(|x| x.as_str() == Some("acceptForSession"))) ?? true { [("Allow It in This Session", decide(session))] } else { [] }
             for x in may ?? [] {
                 let begins = items(part(x, "acceptWithExecpolicyAmendment"), "execpolicy_amendment").map(|w| w.as_str() ?? "")
-                if !begins.is_empty() { more.push(("Allow Commands That Begin With “{begins.join(" ")}” From Now On", decide(x))) }
+                if !begins.is_empty() { more.push(("Always Run “{begins.join(" ")} …”", decide(x))) }
                 let net = part(part(x, "applyNetworkPolicyAmendment"), "network_policy_amendment")
-                if word(net, "action") == "allow" { more.push(("Allow {word(net, "host")} From Now On", decide(x))) }
+                if word(net, "action") == "allow" { more.push(("Always Let It Reach {word(net, "host")}", decide(x))) }
             }
             [Break, Turns(out), Asks(Asked { id: id, title: title, answers: [("Allow", decide(str("accept")))] + more + [no] })]
         },
@@ -508,7 +509,7 @@ fn open_asks(mut self: Peer, id: Str, method: Str, p: json.Value) -> List[Heard]
     }
     let what = if !changed.is_empty() { "Change {changed.map(|c| self.near(word(c, "path"))).join(", ")}" } else if command != "" { "Run {command.trim().replace("\n", " ⏎ ")}" } else if kind == "read" { "Read {self.near(title)}" } else if kind == "fetch" { "Fetch {title}" } else { "Allow {title}" }
     let mut answers: List[(Str, json.Value)] = []
-    for (sort, text) in [("allow_once", "Allow"), ("allow_always", "Allow Such Calls in This Session"), ("reject_once", "Deny")] {
+    for (sort, text) in [("allow_once", "Allow"), ("allow_always", "Allow Similar Ones in This Session"), ("reject_once", "Deny")] {
         if let Some(o) = items(p, "options").find(|o| word(o, "kind") == sort) {
             answers.push((text, obj([("outcome", obj([("outcome", str("selected")), ("optionId", str(word(o, "optionId")))]))])))
         }

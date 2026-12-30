@@ -697,7 +697,7 @@ test "a turn of Codex" {
     let _ = c.hear(`{"method":"serverRequest/resolved","params":{"threadId":"t1","requestId":0}}`)
     assert(c.wishes.is_empty())
     assert_eq(heard(mut c, [`{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"t1","itemId":"c","reason":"It has to","command":"/bin/bash -lc 'rm a\nrm b'","cwd":"/w/sub","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["rm","a"]}},"cancel"]}}`]), Asks("Run rm a ⏎ rm b in sub?"))
-    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Allow Commands That Begin With “rm a” From Now On", "Deny"])
+    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Always Run “rm a …”", "Deny"])
     assert(c.page().contains("```\nrm a\nrm b\n```"))
     assert(c.answer(c.wishes[0].answers[2].1).contains("decline") && c.page().contains("*Not allowed*"))
     // the way that is picked goes with what is said next
@@ -731,7 +731,7 @@ test "a turn of OpenCode" {
         call,
     ]), Asks("Change a.go?"))
     assert(c.page().contains("On it.\n\n**Change to** [`a.go`](a.go)\n\n```diff\n-1\n+2\n```"))
-    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Allow Such Calls in This Session", "Deny"])
+    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Allow Similar Ones in This Session", "Deny"])
     let mut d = c
     assert_eq(d.answer(d.wishes[0].answers[1].1), `{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"always"}}}`)
     assert(c.go_about("mine").contains(`"configId":"mode","value":"mine"`))
