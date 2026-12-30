@@ -4329,7 +4329,9 @@ fn act_on(mut a: App, m: Msg) {
             a.asks.push(Shell(0, Kinds(path)))
         },
         Shells(now, all, picked) => if picked { new_shell(mut a) } else {
-            a.over = Some(question("The shell of new terminals", all.map(|s| ("{if s == now { "✓ " } else { "" }}{shells.called(s)}   {s}", PickShell(s))) + [("Cancel", All([]))]))
+            let o = question("The shell of new terminals", all.map(|s| ("{if s == now { "✓ " } else { "" }}{shells.called(s)}   {s}", PickShell(s))) + [("Cancel", All([]))])
+            // so that Enter alone does not choose another
+            a.over = Some({ o with at: all.take_while(|s| s != now).len() })
         },
         Leap(back) => if a.low && a.shell < a.shells.len() {
             let _ = a.shells[a.shell].leap(back)
@@ -5389,6 +5391,19 @@ fn drop_shell(mut a: App, i: Int) {
     }
 }
 
+// What a shell says of itself, with the folder's name for a path to it: Nushell
+// writes all of the path, and what runs after it.
+fn titled(title: Str) -> Str {
+    if !title.starts_with("/") && !title.starts_with("~/") { return title }
+    let end = title.index_of("> ") ?? title.len()
+    let name = base(title.slice(0, end))
+    if name == "" { title } else { name + title.slice(end, title.len()) }
+}
+
+test "a terminal's name" for (title, want) in [("/Users/a/some where/proj", "proj"), ("/a/proj> ls /b/c", "proj> ls /b/c"), ("a@b: /c", "a@b: /c"), ("/", "/"), ("~/x", "x")] {
+    assert_eq(titled(title), want)
+}
+
 // The names over a terminal, each with its left side, its width and its number.
 fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
     let mut out: List[(Float, Float, Str, Int)] = []
@@ -5396,7 +5411,7 @@ fn lid_parts(a: App) -> List[(Float, Float, Str, Int)] {
     // as wide as the tabs over the text, while there is room for all
     let wide = lesser((a.room.0 - 84.0) / greater(a.shells.len().to_float(), 1.0) - 4.0, 220.0)
     for (i, s) in a.shells.with_index() {
-        let whole = if s.term.title == "" { base(s.at) } else { s.term.title }
+        let whole = if s.term.title == "" { base(s.at) } else { titled(s.term.title) }
         out.push((x, wide, shortened(a, whole, 12.0, wide - 48.0), i))
         x = x + wide + 4.0
     }
@@ -6854,6 +6869,11 @@ test "another shell is chosen, and says where commands were asked for" {
     assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["✓ zsh   /bin/zsh", "Nushell   /opt/homebrew/bin/nu", "Cancel"]))
     t.tell(PickShell("/opt/homebrew/bin/nu"))
     assert_eq((told_shells(mut t), t.state.over.is_none()), ([(0, Kinds("/opt/homebrew/bin/nu"))], true))
+    // the one that is had is the one that Enter takes
+    t.tell(Shells("/opt/homebrew/bin/nu", ["/bin/zsh", "/opt/homebrew/bin/nu"], false))
+    assert_eq(t.state.over.map(|o| o.at), Some(1))
+    t.tell(PickShell("/opt/homebrew/bin/nu"))
+    let _ = told_shells(mut t)
     t.tell(Shells("/opt/homebrew/bin/nu", ["/bin/zsh", "/opt/homebrew/bin/nu"], true))
     assert_eq(told_shells(mut t).len(), 1)
     let ask = "\u{1b}]133;A;k=i;click_events=1\u{7}> "
