@@ -212,6 +212,8 @@ pub struct App {
     aside: Bool,
     aside_wide: Float,
     aside_keys: Bool,
+    // its field is away for a moment: macOS gives one the keys only as it comes
+    aside_blinks: Bool,
     aside_tab: List[Tab],
     aside_sheet: sheet.Sheet,
     aside_over: Option[Over],
@@ -619,6 +621,8 @@ pub enum Ask {
     Watch(Bool, List[(agents.Kind, Str)]),
     // one of those now
     Listen(agents.Kind, Str),
+    // to say Blinked in a moment
+    Blink,
     // a notification
     Notify(Str, Str),
     // the repository that this folder is in
@@ -806,6 +810,7 @@ pub enum Msg {
     // shows the agent's view, gives it the keys, or puts it away; or just away
     ToAgent,
     NoAgent,
+    Blinked,
     Heard(Int, Str),
     ChatOver(Int, Result[(), Str]),
     // that its folder is trusted, or not
@@ -1014,6 +1019,7 @@ pub fn first() -> App {
         aside: false,
         aside_wide: 420.0,
         aside_keys: false,
+        aside_blinks: false,
         aside_tab: [],
         aside_sheet: sheet.blank(),
         aside_over: None,
@@ -6150,6 +6156,7 @@ fn act_on(mut a: App, m: Msg) {
             a.aside = false
             a.aside_keys = false
         },
+        Blinked => { a.aside_blinks = false },
         Heard(n, lines) => chat_heard(mut a, n, lines),
         ChatOver(n, how) => chat_over(mut a, n, how),
         Trust(n, yes) => trust(mut a, n, yes),
@@ -6595,7 +6602,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, talker: a.talker, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, talker: a.talker, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_blinks: a.aside_blinks, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -7188,6 +7195,11 @@ fn aside_to(mut a: App, n: Int) {
         a.aside_tab = [new_tab(a, Chat(n))]
         a.aside_over = None
     }
+    // the keys can be with the sidebar or a button, though the field is there
+    if aside_types(a) && !a.aside_blinks {
+        a.aside_blinks = true
+        a.asks.push(Blink)
+    }
     a.aside = true
     aside_focus(mut a)
     show_chat(mut a, n)
@@ -7522,13 +7534,14 @@ fn box_controls(a: App) -> List[ui.Control] {
     let (asked, _) = box_parts(a, c)
     let top = a.area.1 + 8.0 + asked.len().to_float() * box_row()
     let mut out = (c.wishes.first().map(|w| answer_buttons(a, c, w, top)) ?? []).map(|c| { c with glass: true })
-    if !a.aside_keys || a.over.is_some() {
+    if !a.aside_keys || a.over.is_some() || a.aside_blinks {
         out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: "Message {agents.called(c.kind)}" })
     }
     out
 }
 
 fn box_field(a: App) -> Option[ui.Edit] {
+    if a.aside_blinks { return None }
     let c = shown_chat(a)?
     let takes = ["Enter", "Escape", "Tab", "Up", "Down", "PageUp", "PageDown"] + if c.over.len() > 0 && c.from == 0 && c.to == 0 { ["Backspace"] } else { [] }
     Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { "Message {agents.called(c.kind)}" } else { "" }, takes: takes })
@@ -9974,6 +9987,19 @@ test "a comment on lines goes to an agent" {
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.chats.map(|c| c.kind), [agents.Kind.Claude, agents.Kind.Codex])
     assert(said(t.state).last().map(|x| x.1.contains("initialize")) ?? false)
+}
+
+test "a session that is gone to has the keys, wherever they were" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.state.path = "/r/demo"
+    t.tell(NewChat)
+    assert(field(t.state).is_some() && !t.state.asks.any(|x| x == Blink))
+    // again, as from the sidebar: the field goes and comes, and takes them
+    t.tell(NewChat)
+    assert(field(t.state).is_none() && t.state.asks.last() == Some(Blink) && controls(t.state).any(|c| c.hint == "Message Claude Code"))
+    t.tell(Blinked)
+    assert(field(t.state).is_some())
 }
 
 test "several lines in a session's field" {

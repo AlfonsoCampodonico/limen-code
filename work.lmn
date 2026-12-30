@@ -836,7 +836,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
 
 // Has the runner keep the terminals and the sessions of agents, in a task
 // of its own: a key is not to wait for a repository that is read.
-pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
+pub fn keep(clock: Clock, with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut known: Map[Int, Int] = map()
     let mut chats: Map[Int, Int] = map()
     while let Some(ask) = asks.recv() {
@@ -855,6 +855,12 @@ pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
                     (with.tell)(n, json.Value.Obj([json.field("end", json.Value.Bool(true))]))
                 },
             }
+            continue
+        }
+        if ask == app.Ask.Blink {
+            // long enough for the window to show what is without it
+            clock.sleep(60ms)
+            inbox.send(app.Msg.Blinked)
             continue
         }
         let Shell(id, what) = ask else { continue }
