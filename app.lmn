@@ -148,6 +148,8 @@ pub struct App {
     over: Option[Over],
     // what is looked for in the tab that is shown, and where it is
     matches: List[Match],
+    // large letters are others than small ones
+    exact: Bool,
     drag: Drag,
     trouble: Str,
     // files that were changed here, by path, also once they are saved
@@ -273,6 +275,16 @@ struct Over {
     at: Int,
     top: Int,
     list: List[Choice],
+    // what is to stand in place of what is found, once that is asked for
+    swap: Option[Swap],
+}
+
+// The second field over the text, and whether it has the keys and not the first.
+struct Swap {
+    text: Str,
+    from: Int,
+    to: Int,
+    typing: Bool,
 }
 
 // What is typed in the field over the text.
@@ -587,6 +599,12 @@ pub enum Msg {
     Find,
     FindNext,
     FindBefore,
+    // in the file that is shown, with something else in its place: this one, or
+    // all of them
+    Replace,
+    ReplaceOne,
+    ReplaceAll,
+    Exact,
     SearchAll,
     ToggleSide,
     Pick,
@@ -883,6 +901,7 @@ pub fn first() -> App {
         spread: false,
         over: None,
         matches: [],
+        exact: false,
         drag: Nothing,
         trouble: "",
         drafts: map(),
@@ -1920,6 +1939,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Find", "F", tab, Find),
             c("Find Next", "G", a.matches.len() > 0, FindNext),
             c("Find Previous", "shift+G", a.matches.len() > 0, FindBefore),
+            c("Replace", "alt+F", can_replace(a), Replace),
+            tick("Match Case", "alt+C", a.exact, Exact),
             line,
             c("Find in Files", "shift+F", folder, SearchAll),
             line,
@@ -2674,7 +2695,15 @@ fn over_controls(a: App, mut out: List[ui.Control]) {
             }
         }
     } else if !o.picks {
-        if !o.typing { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - 186.0, 24.0, o.text) with hint: "Find" }) }
+        let second = o.typing && o.swap.map(|s| s.typing) == Some(true)
+        if !o.typing || second { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - beside_field(), 24.0, o.text) with hint: "Find" }) }
+        out.push({ quiet(finds() + 4, left + wide - 108.0, top + 9.0, 26.0, 22.0, "Aa") with on: a.exact })
+        if let Some(s) = o.swap {
+            if !second { out.push({ ui.control(finds() + 5, ui.Unfocused, left + 8.0, top + 40.0, wide - beside_field(), 24.0, s.text) with hint: "Replace with" }) }
+            let none = o.text == "" || !a.matches.any(|m| is_free(a, m))
+            out.push({ ui.control(finds() + 6, ui.Push, left + wide - 196.0, top + 40.0, 84.0, 24.0, "Replace") with off: none })
+            out.push({ ui.control(finds() + 7, ui.Push, left + wide - 104.0, top + 40.0, 96.0, 24.0, "Replace All") with off: none })
+        }
         for (i, (icon, text)) in [(ui.Icon.Up, "Previous Match"), (ui.Icon.Down, "Next Match"), (ui.Cross, "Close")].with_index() {
             out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon) })
         }
@@ -2751,13 +2780,16 @@ fn pressed(mut a: App, id: Int) {
     } else if id >= finds() {
         let Some(o) = a.over else { return }
         match id - finds() {
-            0 => {
+            0 | 5 => {
                 turn_to_shell(mut a, false)
                 a.aside_keys = false
-                a.over = Some({ o with typing: true })
+                a.over = Some({ o with typing: true, swap: o.swap.map(|s| { s with typing: id == finds() + 5 }) })
             },
             1 => to_match(mut a, -1),
             2 => to_match(mut a, 1),
+            4 => act_on(mut a, Exact),
+            6 => act_on(mut a, ReplaceOne),
+            7 => act_on(mut a, ReplaceAll),
             _ => { a.over = None },
         }
     } else if id >= acts() {
@@ -3063,12 +3095,15 @@ fn over_box(a: App, o: Over) -> (Float, Float, Float, Float) {
         let wide = lesser(w - 24.0, if o.title == "" { 640.0 } else { lesser(greater(words + 24.0, 320.0), 640.0) })
         ((w - wide) / 2.0, 6.0, wide, 42.0 + pick_top(o, in_sight(h, o)))
     } else {
-        let wide = lesser(w - draw.strip() - 12.0, 420.0)
+        let wide = lesser(w - draw.strip() - 12.0, 450.0)
         // under a file's name and counts
         let head = a.tabs.get(a.at).map(|t| if t.loaded && !in_tree(a) { frame(a, t).tall } else { 0.0 }) ?? 0.0
-        (w - draw.strip() - 6.0 - wide, head + 6.0, wide, 40.0)
+        (w - draw.strip() - 6.0 - wide, head + 6.0, wide, if o.swap.is_some() { 72.0 } else { 40.0 })
     }
 }
+
+// What is beside the field over a text that is looked through.
+fn beside_field() -> Float { 212.0 }
 
 // How many picks there is room for.
 fn in_sight(h: Float, o: Over) -> Int {
@@ -3082,7 +3117,10 @@ fn field(a: App) -> Option[ui.Edit] {
     let o = a.over?
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
-    let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
+    let room = if o.picks { wide - 16.0 } else { wide - beside_field() }
+    if let Some(s) = o.swap && s.typing {
+        return Some({ ui.edit(x + 8.0, y + 40.0, room, 24.0, s.text, s.from, s.to) with bezel: true, hint: "Replace with", takes: ["Up", "Down", "Enter", "Escape", "Tab", "F7"] })
+    }
     let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
@@ -3105,7 +3143,7 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     }
     if !o.picks {
         let words = if o.text == "" { "" } else if a.matches.is_empty() { "No results" } else { "{o.at + 1} of {a.matches.len():,}" }
-        out.push(ui.Words(x + wide - 166.0, y + 20.0, words, 12.0, ui.Beside, if words == "No results" { ui.Red } else { ui.Plain }))
+        out.push(ui.Words(x + wide - beside_field() + 16.0, y + 20.0, words, 12.0, ui.Beside, if words == "No results" { ui.Red } else { ui.Plain }))
         return
     }
     draw_picks(a, o, mut out)
@@ -3250,7 +3288,7 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             if !is_path(to) || path.ends_with("/") && to.starts_with(path) { return [said("It can't be called so")] }
             // the same name in other letters is no other file on a Mac
             if to.to_lower() != was.to_lower() && (is_there(a, to) || a.shown.any(|f| f.starts_with("{to}/"))) { return [said("{to} is there already")] }
-            [one("{if folder(to) == folder(was) { "Rename" } else { "Move" }} {base(was)} to {to}", MoveIt(path, if path.ends_with("/") { "{to}/" } else { to }))]
+            [{ one(to, MoveIt(path, if path.ends_with("/") { "{to}/" } else { to })) with note: if folder(to) == folder(was) { "rename" } else { "move" } }]
         },
         Called => {
             if line == a.head.branch || line == "" { return [said("Type another name for {a.head.branch}")] }
@@ -3382,7 +3420,7 @@ fn removed(mut a: App, path: Str) {
 }
 
 fn ask_for(mut a: App, what: What, text: Str) {
-    a.over = Some(Over { what: what, title: "", picks: true, typing: true, text: text, from: text.len(), to: text.len(), at: 0, top: 0, list: answers(a, what, text) })
+    a.over = Some(Over { what: what, title: "", picks: true, typing: true, text: text, from: text.len(), to: text.len(), at: 0, top: 0, list: answers(a, what, text), swap: None })
 }
 
 // What there is to pick for what was typed.
@@ -3485,6 +3523,8 @@ fn over_key(mut a: App, o: Over, k: Str, shift: Bool) {
         return
     }
     match k {
+        "Tab" => if let Some(s) = o.swap { a.over = Some({ o with from: 0, to: o.text.len(), swap: Some({ s with from: 0, to: s.text.len(), typing: !s.typing }) }) },
+        "Enter" if o.swap.map(|s| s.typing) == Some(true) => replace_one(mut a),
         "Enter" | "Down" => to_match(mut a, if shift { -1 } else { 1 }),
         "Up" => to_match(mut a, -1),
         "Escape" => { a.over = None },
@@ -3521,7 +3561,7 @@ fn over_down(mut a: App, o: Over, x: Float, y: Float) -> Bool {
 // ---------- writing ----------
 
 fn question(title: Str, answers: List[(Str, Msg)]) -> Over {
-    Over { what: Any, title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }) }
+    Over { what: Any, title: title, picks: true, typing: false, text: "", from: 0, to: 0, at: 0, top: 0, list: answers.map(|p| Choice { text: p.0, marked: [], note: "", does: Some(p.1) }), swap: None }
 }
 
 // A question with what a program said under its answers.
@@ -3690,13 +3730,76 @@ fn find_here(mut a: App) {
     let text = if some != "" && !some.contains("\n") && some.len() < 200 { some } else {
         a.over.map(|o| if o.picks { "" } else { o.text }) ?? ""
     }
-    a.over = Some(Over { what: Any, title: "", picks: false, typing: true, text: text, from: 0, to: text.len(), at: 0, top: 0, list: [] })
+    let swap = a.over.flat_map(|o| o.swap).map(|s| { s with typing: false })
+    a.over = Some(Over { what: Any, title: "", picks: false, typing: true, text: text, from: 0, to: text.len(), at: 0, top: 0, list: [], swap: swap })
     match_again(mut a)
     // the match that is the selection, or the first from there on
     if text != "" { near_match(mut a, t.selected.map(|s| s.from.0.min(s.to.0)) ?? top_row(a, t), some == "") }
 }
 
-fn matches(t: Tab, low: Str) -> List[Match] {
+// Whether something in what is shown can be written over.
+fn can_replace(a: App) -> Bool { a.tabs.get(a.at).map(|t| t.sections.any(|s| s.free)) == Some(true) && shelf_of(a).is_none() }
+
+// Whether a match is where it can be written over.
+fn is_free(a: App, m: Match) -> Bool { !m.old && a.tabs.get(a.at).flat_map(|t| t.sections.get(m.section)).map(|s| s.free) == Some(true) }
+
+// Shows the second field too. It has the keys when what to find is there.
+fn replace_here(mut a: App) {
+    if !can_replace(a) { return }
+    let had = a.over.flat_map(|o| o.swap)
+    find_here(mut a)
+    let Some(o) = a.over else { return }
+    if o.picks { return }
+    let s = had ?? Swap { text: "", from: 0, to: 0, typing: false }
+    a.over = Some({ o with swap: Some({ s with from: 0, to: s.text.len(), typing: o.text != "" }) })
+}
+
+// Puts the other text in the place of the match that is shown, and goes on to
+// the next.
+fn replace_one(mut a: App) {
+    let Some(o) = a.over else { return }
+    let Some(s) = o.swap else { return }
+    // the first that can be, from there on
+    let n = a.matches.len()
+    let Some(at) = (0..<n).map(|i| (o.at + i) % n).find(|i| is_free(a, a.matches[i])) else { return }
+    let m = a.matches[at]
+    go_line(mut a, m.section, false, m.line, m.from, m.to)
+    changing(mut a, |mut d: edit.Draft| d.redo_lines(m.line, [find.swapped(d.lines[m.line], [(m.from, m.to)], s.text)]))
+    match_again(mut a)
+    // what was put there is passed over, also where the text is in it
+    let after = (m.section, m.line, m.from + s.text.len())
+    let free = (0..<a.matches.len()).filter(|i| is_free(a, a.matches[i]))
+    let next = free.filter(|i| (a.matches[i].section, a.matches[i].line, a.matches[i].from) >= after) + free
+    if let Some(i) = next.first() && let Some(o) = a.over {
+        a.over = Some({ o with at: i })
+        show_match(mut a, i)
+    }
+}
+
+// Puts it in the place of all of them, for each file as one step to undo.
+fn replace_all(mut a: App) {
+    let Some(o) = a.over else { return }
+    let Some(s) = o.swap else { return }
+    let Some(t) = a.tabs.get(a.at) else { return }
+    let mut times = 0
+    let mut files = 0
+    for (i, x) in t.sections.with_index() {
+        let some = a.matches.filter(|m| m.section == i && is_free(a, m))
+        let (Some(first), Some(last)) = (some.first(), some.last()) else { continue }
+        let mut d = a.drafts.get(x.path) ?? edit.draft(x.new.lines)
+        d.redo_lines(first.line, (first.line..<last.line + 1).map(|l| find.swapped(d.lines[l], find.all(d.lines[l], o.text, a.exact), s.text)))
+        times = times + some.len()
+        files = files + 1
+        a.drafts[x.path] = d
+        shows_text(mut a, x.path, d.lines)
+    }
+    if times == 0 { return }
+    a.tabs[a.at].kept = true
+    a.said = "Replaced {if times == 1 { "1 match" } else { "{times:,} matches" }}{if files > 1 { " in {many(files, "file")}" } else { "" }}"
+    match_again(mut a)
+}
+
+fn matches(t: Tab, low: Str, exact: Bool) -> List[Match] {
     let mut out: List[Match] = []
     if low == "" { return out }
     for (i, s) in t.sections.with_index() {
@@ -3705,7 +3808,7 @@ fn matches(t: Tab, low: Str) -> List[Match] {
                 if r.same && old { continue }
                 let (from, n, text) = if old { (r.a, r.n, s.old.lines) } else { (r.b, r.m, s.new.lines) }
                 for l in from..<from + n {
-                    for (x, y) in find.all(text[l], low) { out.push(Match { section: i, old: old, line: l, from: x, to: y }) }
+                    for (x, y) in find.all(text[l], low, exact) { out.push(Match { section: i, old: old, line: l, from: x, to: y }) }
                 }
             }
         }
@@ -3715,7 +3818,7 @@ fn matches(t: Tab, low: Str) -> List[Match] {
 
 fn match_again(mut a: App) {
     a.matches = match (a.over, a.tabs.get(a.at)) {
-        (Some(o), Some(t)) if !o.picks => matches(t, o.text.to_lower()),
+        (Some(o), Some(t)) if !o.picks => matches(t, o.text, a.exact),
         _ => [],
     }
     if let Some(o) = a.over && !o.picks { a.over = Some({ o with at: o.at.min(a.matches.len() - 1).max(0) }) }
@@ -3854,7 +3957,6 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
 fn marked(a: App, f: draw.Frame, t: Tab, mut out: List[ui.Shape]) {
     let Some(o) = a.over else { return }
     if o.picks || o.text == "" { return }
-    let low = o.text.to_lower()
     let first = (t.top / f.tall).to_int()
     let last = ((t.top + f.height) / f.tall).to_int()
     for old in if f.split { [true, false] } else { [false] } {
@@ -3862,7 +3964,7 @@ fn marked(a: App, f: draw.Frame, t: Tab, mut out: List[ui.Shape]) {
         let mut boxes: List[ui.Shape] = []
         for r in first..<last + 1 {
             let Some(text) = text_of(t, r, old, !f.split) else { continue }
-            for (from, to) in find.all(text, low) {
+            for (from, to) in find.all(text, o.text, a.exact) {
                 let (c, d) = (doc.column(text, from), doc.column(text, to))
                 boxes.push(ui.Box(x + (c - f.left).to_float() * f.letter, r.to_float() * f.tall - t.top + 1.0, (d - c).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ui.Orange, 0.35)))
             }
@@ -4905,7 +5007,9 @@ fn hear(mut a: App, what: ui.Input) {
     if let Some(o) = a.over {
         match what {
             ui.Edited(text, from, to) => {
-                if text == o.text {
+                if let Some(s) = o.swap && s.typing {
+                    a.over = Some({ o with swap: Some({ s with text: text, from: from, to: to }) })
+                } else if text == o.text {
                     a.over = Some({ o with from: from, to: to })
                 } else if o.picks {
                     ask_for(mut a, o.what, text)
@@ -5355,6 +5459,13 @@ fn act_on(mut a: App, m: Msg) {
         Find => find_here(mut a),
         FindNext => to_match(mut a, 1),
         FindBefore => to_match(mut a, -1),
+        Replace => replace_here(mut a),
+        ReplaceOne => replace_one(mut a),
+        ReplaceAll => replace_all(mut a),
+        Exact => {
+            a.exact = !a.exact
+            match_again(mut a)
+        },
         ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, s.row_of(n)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
@@ -5839,7 +5950,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -7423,6 +7534,32 @@ test "find goes from match to match, also into what is folded" {
     assert_eq(t.state.over.map(|o| o.at), Some(0))
     hears(mut t, ui.Pressed("Escape", no_keys()))
     assert_eq(t.state.matches.len(), 0)
+}
+
+test "what is found is replaced, one by one or all at once" {
+    let mut t = writes("Name name\nother\nname")
+    let types = |mut t: ui.Trial[App, Msg], s: Str| hears(mut t, ui.Edited(s, s.len(), s.len()))
+    assert(t.menu("Replace"))
+    types(mut t, "name")
+    hears(mut t, ui.Pressed("Tab", no_keys()))
+    types(mut t, "my name")
+    assert_eq((t.state.matches.len(), t.state.over.map(|o| o.text)), (3, Some("name")))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(written(t.state), "my name name|other|name")
+    // the next one is chosen, not the one in what was put there
+    assert_eq(t.state.tabs[0].selected.map(|s| (s.from.1, s.to.1)), Some((8, 12)))
+    hears(mut t, ui.Clicked(finds() + 7))
+    assert_eq(written(t.state), "my my name my name|other|my name")
+    assert(t.menu("Undo"))
+    assert_eq(written(t.state), "my name name|other|name")
+    assert(t.menu("Undo"))
+    assert_eq(written(t.state), "Name name|other|name")
+    // large and small letters
+    assert(t.menu("Match Case"))
+    assert_eq(t.state.matches.len(), 2)
+    hears(mut t, ui.Clicked(finds() + 7))
+    assert_eq(written(t.state), "Name my name|other|my name")
+    assert(!is_free(t.state, Match { section: 0, old: true, line: 0, from: 0, to: 1 }))
 }
 
 test "a search of all files leads to its lines" {

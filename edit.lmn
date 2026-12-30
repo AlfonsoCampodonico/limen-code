@@ -154,6 +154,13 @@ pub fn swap_lines(mut self: Draft, at: Int, n: Int, others: List[Str]) {
     }
 }
 
+// Has other lines from a line on, as many as are there now, as one step.
+pub fn redo_lines(mut self: Draft, at: Int, others: List[Str]) {
+    if others.is_empty() || at + others.len() > self.lines.len() { return }
+    let last = at + others.len() - 1
+    self.put_lines((at, 0), (last, self.lines[last].len()), others, false)
+}
+
 pub fn undo(mut self: Draft) {
     let Some(s) = self.done.pop() else { return }
     let _ = self.swap(s.from, end_of(s.from, s.came), s.gone)
