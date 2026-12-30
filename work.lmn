@@ -16,6 +16,7 @@ use json
 use pdf
 use pulls
 use record
+use rendered
 use sheet
 use shelf
 use trace
@@ -61,6 +62,9 @@ pub struct Desk {
     traced: Option[Traced],
     // changes of nothing but spaces are left out
     quiet: Bool,
+    // how often something was rendered, and the last time for each tab
+    renders: Int,
+    rendering: Map[Str, Int],
 }
 
 struct Traced {
@@ -123,11 +127,30 @@ enum Task {
     // a pull request's commits, and a branch for it
     Bring(pulls.Whole),
     Part(pulls.Whole),
+    // what Helm or Kustomize make of a folder
+    Render(Rendering),
+}
+
+struct Rendering {
+    // the tab it is for, and the changes that is of
+    of: app.Target,
+    from: List[git.Change],
+    // the commits, by their names, and "" for the disk; or it is since they
+    // parted
+    old: Str,
+    new: Str,
+    parted: Bool,
+    // how many were asked for before
+    n: Int,
 }
 
 // What does it: git, or what asks GitHub.
 pub fn by(j: Job) -> Str {
-    if let Ask(..) = j.what { "hub" } else { "git" }
+    match j.what {
+        Ask(..) => "hub",
+        Render(..) => "render",
+        _ => "git",
+    }
 }
 
 // What to send for it (gitwork.lmn).
@@ -146,6 +169,10 @@ pub fn sent(j: Job) -> json.Value {
         Ask(what, n, more) => [s("what", what), json.field("number", json.Value.Int(n))] + more.map(|f| json.field(f.0, f.1)),
         Part(w) => [s("what", "part"), json.field("number", json.Value.Int(w.pull.number)), s("remote", w.remote), s("head", w.pull.head), b("same", w.pull.from == w.repo)],
         Bring(w) => [s("what", "bring"), json.field("number", json.Value.Int(w.pull.number)), s("remote", w.remote), s("base", w.pull.base), s("head", w.pull.sha), s("tip", w.tip)],
+        Render(x) => {
+            let (dir, values) = if let Rendered(dir, values, _) = x.of { (dir, values) } else { ("", []) }
+            [s("dir", dir), json.field("values", json.Value.Arr(values.map(|v| json.Value.Str(v)))), s("old", x.old), s("new", x.new), b("parted", x.parted)]
+        },
         Commit(c) => {
             let cut = c.who.index_of("<") ?? c.who.len()
             [s("what", "commit"), s("message", c.message), b("amend", c.amend), b("anyway", c.anyway), s("name", c.who.slice(0, cut).trim()), s("mail", c.who.slice(cut, c.who.len()).replace("<", "").replace(">", "").trim())]
@@ -160,6 +187,7 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
         Turn(..) => "switch",
         _ => "",
     }
+    if let Render(x) = j.what { return rendered_(d, j, x, came, inbox) }
     if other != "" {
         let what = other
         // the folder can be another by now
@@ -178,7 +206,7 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
         return
     }
     match j.what {
-        Other(..) | Turn(..) => {},
+        Other(..) | Turn(..) | Render(_) => {},
         // what it brought shows first, with the look below
         Check(remote) => if d.at == j.at {
             let looked = answer(mut d, app.Ask.Look, inbox)
@@ -221,6 +249,31 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
         },
     }
     if d.at == j.at && let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+}
+
+// Has a folder rendered as it was and as it is.
+fn render(mut d: Desk, of: app.Target, at: Str, from: List[git.Change], inbox: Chan[app.Msg]) {
+    let why = |s: Str| inbox.send(app.Msg.Loaded(of, from, [doc.said("", "", "", s)]))
+    if !d.helped { return why("Nothing can be rendered now, as the app's helper is not there") }
+    d.renders = d.renders + 1
+    let x = Rendering { of: of, from: from, old: "HEAD", new: "", parted: false, n: d.renders }
+    let x = if at.starts_with("#") {
+        let Some((head, tip)) = d.hub.brought.get(at.slice(1, at.len()).parse_int() ?? 0) else { return why("The commits of {at} are not here yet") }
+        { x with old: tip, new: head, parted: true }
+    } else if let Some(v) = versus.read(at) { { x with old: v.base, new: v.other, parted: !v.direct } } else if at != "" { { x with old: "{at}^", new: at } } else { x }
+    d.rendering["{of}"] = x.n
+    d.jobs.push(Job { at: d.at, what: Render(x) })
+}
+
+fn rendered_(d: Desk, j: Job, x: Rendering, came: Result[json.Value, Str], inbox: Chan[app.Msg]) {
+    // something else is there by now, or it was asked for again
+    if d.at != j.at || d.rendering.get("{x.of}") != Some(x.n) { return }
+    let side = |key: Str| came.flat_map(|v| match (v.get(key).flat_map(|t| t.as_str()), v.get("{key}_error").flat_map(|t| t.as_str())) {
+        (Some(t), _) => Ok(t),
+        (_, Some(why)) => Err(why),
+        _ => Err("Nothing came of it"),
+    })
+    inbox.send(app.Msg.Loaded(x.of, x.from, rendered.shown(side("old"), side("new")).map(|s| s.hushed(d.quiet))))
 }
 
 // What GitHub said.
@@ -959,7 +1012,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None, quiet: false }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None, quiet: false, renders: 0, rendering: map() }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -1038,6 +1091,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             d.tend()
             // one that was written again, as LaTeX does, git may not tell of
             if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+        },
+        Load(Rendered(dir, values, at), from) => {
+            render(mut d, Rendered(dir, values, at), at, from, inbox)
+            return Ok(())
         },
         Quiet(yes) => {
             d.quiet = yes
@@ -1497,7 +1554,7 @@ test "the repository a folder is in" (fs: virtual Fs) {
 test "all that is asked of the runner gets there whole" {
     let w = pulls.Whole { pull: pulls.made_up(7, "Faster", "ana", "topic"), me: "ana", repo: "a/b", remote: "origin", body: "", commits: 1, came: 1, gone: 1, state: "clean", tip: "", ways: [], talk: [], reviews: [], threads: [], runs: [] }
     let c = app.Commit { message: "One", all: false, amend: true, who: "Ann <ann@example.com>", anyway: false, then: "" }
-    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Other("join", "topic"), Other("stash", ""), Check("origin"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w)]
+    let asks = [Learn, Commit(c), Other("push", "origin"), Other("pull", "merge"), Other("join", "topic"), Other("stash", ""), Check("origin"), Turn("a", "b"), Ask("list", 0, []), Ask("reply", 7, [("to", json.Value.Int(5)), ("body", json.Value.Str("x"))]), Bring(w), Part(w), Render(Rendering { of: app.Target.Rendered("web", ["a.yaml"], ""), from: [], old: "HEAD", new: "", parted: false, n: 1 })]
     for what in asks {
         let j = Job { at: "/r", what: what }
         let fields = if let Obj(all) = sent(j) { all.map(|f| (f.key, f.value)) } else { [] }

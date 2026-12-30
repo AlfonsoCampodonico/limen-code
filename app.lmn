@@ -18,6 +18,7 @@ use json
 use native
 use paint
 use pulls
+use rendered
 use sheet
 use shelf
 use shell
@@ -63,6 +64,8 @@ pub struct App {
     staged: List[git.Change],
     changed: List[git.Change],
     files: List[Str],
+    // and which folders of them can be rendered
+    places: List[rendered.Place],
     log: List[git.Commit],
     log_ended: Bool,
     // the files of the commits that were opened
@@ -302,6 +305,10 @@ enum What {
     // what to compare; with "" the first of the two, or else what goes with
     // that, and whether that is what it is held against
     Comparing(Str, Bool),
+    // a folder to render, with what changed in it as `Rendered` has that, and
+    // more values for the one that is shown
+    Manifests(Str),
+    Values,
     // what to say to an agent
     Answer(agents.Kind, Str),
     // another session for the agent's view, and how the one there goes about it
@@ -375,6 +382,10 @@ pub enum Target {
     Pull(Int),
     // a text that is being written, which is no file
     Letter(What),
+    // what changed in what Helm or Kustomize make of a folder, with more files
+    // of values for a chart: in a commit or a comparison as `Made` has them, or
+    // with "" on the disk since the last commit
+    Rendered(Str, List[Str], Str),
 }
 
 struct Tab {
@@ -831,6 +842,7 @@ pub fn first() -> App {
         staged: [],
         changed: [],
         files: [],
+        places: [],
         log: [],
         log_ended: false,
         touched: map(),
@@ -1189,11 +1201,12 @@ fn compared(a: App, mut out: List[(ui.Place, Act)]) {
 
 fn compare_key() -> Str { "Comparison" }
 
-fn compare_menu(v: versus.Versus) -> List[ui.Entry[Msg]] {
+fn compare_menu(a: App, v: versus.Versus) -> List[ui.Entry[Msg]] {
     [
         ui.Item("Open All Changes", "", Reveal(Made(v.key()))),
         ui.Item("Swap Sides", "", Compare(v.swapped().key())),
         ui.Item(if v.direct { "Compare Since They Parted" } else { "Compare Directly" }, "", Compare(v.turned().key())),
+    ] + to_render(a, v.key()) + [
         ui.Line,
         ui.Item("Stop Comparing", "", Compare("")),
     ]
@@ -1529,7 +1542,20 @@ fn title(a: App, t: Target) -> Str {
         Tree => "Git Graph",
         Talk(kind, _) => agent_of(a, t).map(|x| x.title) ?? agents.called(kind),
         Chat(n) => chat_of(a, n).map(|c| c.called()) ?? "Claude Code",
+        Rendered(dir, values, of) => {
+            let at = if of == "" { "" } else if of.starts_with("#") { ", {of}" } else { ", {versus.called(versus.read(of).map(|v| v.other) ?? of)}" }
+            let with = values.map(|v| values_name(v)).join(", ")
+            "{if dir == "" { a.name } else { base(dir) }}{if with == "" { "" } else { " with {with}" }} (Rendered{at})"
+        },
     }
+}
+
+// A file of values, by what tells it from the others.
+fn values_name(path: Str) -> Str {
+    let name = base(path)
+    let short = name.slice(0, name.last_index_of(".") ?? name.len())
+    // each in a folder of its own, all are called the same
+    if short == "values" && path.contains("/") { "{base(folder(path))}/{short}" } else { short }
 }
 
 fn icon(t: Target) -> ui.Icon {
@@ -1541,6 +1567,7 @@ fn icon(t: Target) -> ui.Icon {
         Pull(_) => ui.Web,
         Letter(_) => ui.Pencil,
         AllWork(_) => ui.Copies,
+        Rendered(..) => ui.Package,
         _ => ui.Document,
     }
 }
@@ -1721,10 +1748,16 @@ fn commit_menu(a: App, id: Str) -> List[ui.Entry[Msg]] {
         ui.Item("Open Changes", "", Reveal(Made(c.id))),
         ui.Item("New Branch from Here…", "", Field(Fresh(c.id))),
         ui.Item("Compare with…", "", Field(Comparing(c.id, true))),
+    ] + to_render(a, c.id) + [
         ui.Line,
         ui.Item("Copy Commit ID", "", Put(c.id)),
         ui.Item("Copy Commit Message", "", Put(c.message)),
     ]
+}
+
+// What can be rendered of a commit or a comparison, if anything can.
+fn to_render(a: App, of: Str) -> List[ui.Entry[Msg]] {
+    if a.places.is_empty() { [] } else { [usable(a.helped, ui.Item("Rendered Manifests…", "", Field(Manifests(of))))] }
 }
 
 fn commit_of(a: App, id: Str) -> Option[git.Commit] {
@@ -1734,10 +1767,17 @@ fn commit_of(a: App, id: Str) -> Option[git.Commit] {
     if drawn.is_some() { drawn } else { step_of(a, id).map(|s| s.commit) }
 }
 
+// For a file of a chart or a kustomization what is made of that.
+fn of_place(a: App, path: Str, of: Str) -> List[ui.Entry[Msg]] {
+    let Some(p) = rendered.place_of(a.places, path) else { return [] }
+    [usable(a.helped, ui.Item("Rendered Manifests", "", Reveal(Rendered(p.dir, if p.values.contains(path) { [path] } else { [] }, of))))]
+}
+
 // The menu of a line of the sidebar.
 fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
     let Some(p) = a.list.get(i) else { return [] }
-    let of_file = |path: Str| [
+    let at = if let To(PartOf(id, _)) = p.1 { id } else { "" }
+    let of_file = |path: Str| of_place(a, path, at) + [
         usable(a.files.binary_search(path).is_some(), ui.Item("Open File", "", Visit(path, -1, 0, 0))),
         usable(a.changed.any(|c| c.path == path), ui.Item("Open Changes", "", Reveal(Work(path, false)))),
         usable(a.is_repo, ui.Item("File History", "", FileHistory(path))),
@@ -1757,9 +1797,9 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         Request(n) => pull_menu(a, n),
         To(PartOf(id, path)) if versus.read(id).is_some() => [ui.Item("Open All Changes", "", Reveal(Made(id)))] + of_file(path),
         Turn("History") => [ui.Item("Open File", "", Visit(a.traced, -1, 0, 0)), ui.Line, ui.Item("Close History", "", FileHistory(""))],
-        Turn("Comparison") => versus.read(a.versus).map(|v| compare_menu(v)) ?? [],
+        Turn("Comparison") => versus.read(a.versus).map(|v| compare_menu(a, v)) ?? [],
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
-        Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
+        Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))] + of_place(a, path, ""),
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
         Turn("Staged Changes") => index_menu(a.staged, true) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(true)))],
         Turn("Changes") => index_menu(a.changed, false) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(false)))],
@@ -1816,6 +1856,7 @@ fn pull_menu(a: App, n: Int) -> List[ui.Entry[Msg]] {
     [
         ui.Item("Open Conversation", "", Reveal(Pull(n))),
         ui.Item("Open Changes", "", Reveal(Made("#{n}"))),
+    ] + (if a.touched.contains("#{n}") { to_render(a, "#{n}") } else { [] }) + [
         ui.Line,
         ui.Item("Copy Link", "", Put(p.url)),
         ui.Item("Copy Branch Name", "", Put(p.head)),
@@ -1886,7 +1927,7 @@ fn status(a: App) -> Str {
     let Some(t) = a.tabs.get(a.at) else {
         return if unread(a) { "Reading…" } else { "" }
     }
-    if !t.loaded { return "Loading…" }
+    if !t.loaded { return waits(t) }
     if let Talk(kind, _) = t.of {
         return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
     }
@@ -1905,8 +1946,10 @@ fn status(a: App) -> Str {
     }
     if let Made(id) = t.of && let Some(c) = commit_of(a, id) { return "{c.author}, {day(c)}, {c.id.slice(0, 7)}" }
     // the name of the file and how much changed stand over its text
-    if t.sections.len() > 1 { "File {i + 1} of {t.sections.len()}" } else { "" }
+    if t.sections.len() > 1 { "{if let Rendered(..) = t.of { "Resource" } else { "File" }} {i + 1} of {t.sections.len()}" } else { "" }
 }
+
+fn waits(t: Tab) -> Str { if let Rendered(..) = t.of { "Rendering…" } else { "Loading…" } }
 
 // Which change the caret is at, of how many.
 fn counted(a: App, t: Tab) -> Str {
@@ -2062,6 +2105,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Git Graph", "alt+shift+G", a.is_repo, History),
             c("Compare Branches…", "", a.is_repo && a.head.commit != "", Field(Comparing("", false))),
             c("Stop Comparing", "", a.versus != "", Compare("")),
+            c("Rendered Manifests…", "", a.helped && a.places.len() > 0 && a.head.commit != "", Field(Manifests(seen_at(a)))),
+            c("Values Files…", "", a.helped && chart_here(a).is_some(), Field(Values)),
             line,
             c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
             c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
@@ -2146,7 +2191,8 @@ fn this_file(a: App) -> Str {
     let Some(t) = a.tabs.get(a.at) else { return "" }
     match t.of {
         Work(path, _) | PartOf(_, path) | Plain(path) | Torn(path) => path,
-        Talk(..) | Chat(_) | Pull(_) => "",
+        // a resource is no file
+        Talk(..) | Chat(_) | Pull(_) | Rendered(..) => "",
         _ => if t.sections.is_empty() { "" } else { t.sections[section_of(a, t)].path },
     }
 }
@@ -2925,6 +2971,7 @@ fn listed(names: List[Str]) -> Str {
 fn is_past(of: Target) -> Bool {
     match of {
         Tree | Made(_) | PartOf(..) | Pull(_) => true,
+        Rendered(_, _, of) => of != "",
         _ => false,
     }
 }
@@ -3163,7 +3210,7 @@ fn field(a: App) -> Option[ui.Edit] {
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else if let Manifests(_) = o.what { "A chart or a kustomization" } else if o.what == Values { "Files of values, the last one wins" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
@@ -3313,6 +3360,8 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
         },
         Which(gone) => branch_picks(a, line, gone),
         Comparing(one, is_base) => compare_picks(a, line, one, is_base),
+        Manifests(of) => place_picks(a, line, of),
+        Values => values_picks(a, line),
         Merging => {
             let some = a.branches.filter(|n| n.kind != git.Named.Label && n.name != a.head.branch && !n.name.ends_with("/HEAD") && has(n.name, line.to_lower()))
             if some.is_empty() {
@@ -3365,6 +3414,61 @@ fn compare_picks(a: App, line: Str, one: Str, is_base: Bool) -> List[Choice] {
     let typed = if versus.is_id(q) && !some.any(|c| c.id == q) && q != one { [Choice { text: q.slice(0, 12), marked: [], note: "commit", does: Some(does(q)) }] } else { [] }
     let all = out + made + typed
     if all.is_empty() { [Choice { text: "No such branch, tag or commit", marked: [], note: "", does: None }] } else { all }
+}
+
+// What the tab that is open is of, as `Rendered` has it: what is rendered from
+// there is of the same.
+fn seen_at(a: App) -> Str {
+    match a.tabs.get(a.at).map(|t| t.of) {
+        Some(Made(id)) | Some(PartOf(id, _)) | Some(Rendered(_, _, id)) => id,
+        Some(Tree) => a.picked,
+        _ => "",
+    }
+}
+
+// The charts and kustomizations, first those with files that changed there. A
+// chart is there once more for each file of values beside it.
+fn place_picks(a: App, line: Str, of: Str) -> List[Choice] {
+    let q = line.to_lower()
+    let some = if of == "" { a.staged + a.changed } else { a.touched.get(of) ?? [] }
+    let mut hit: Map[Str, Bool] = map()
+    for c in some.take(5000) {
+        if let Some(p) = rendered.place_of(a.places, c.path) { hit[p.dir] = true }
+    }
+    let mut out: List[Choice] = []
+    for p in a.places.sort_by(|p| (!hit.contains(p.dir), p.dir)) {
+        let name = rendered.called(p.dir)
+        let note = "{if p.chart { "Helm" } else { "Kustomize" }}{if hit.contains(p.dir) { ", changed" } else { "" }}"
+        for v in [""] + p.values {
+            let text = if v == "" { name } else { "{name} with {base(v)}" }
+            if has(text, q) { out.push(Choice { text: text, marked: [], note: note, does: Some(Reveal(Rendered(p.dir, if v == "" { [] } else { [v] }, of))) }) }
+        }
+    }
+    if out.is_empty() { [Choice { text: "No such chart or kustomization", marked: [], note: "", does: None }] } else { out.take(300) }
+}
+
+// The chart that the tab shows as it is rendered.
+fn chart_here(a: App) -> Option[(Str, List[Str], Str)] {
+    let Some(Rendered(dir, values, of)) = a.tabs.get(a.at).map(|t| t.of) else { return None }
+    if a.places.any(|p| p.dir == dir && p.chart) { Some((dir, values, of)) } else { None }
+}
+
+// The files that can have values for the chart: one is taken in, or left out
+// again.
+fn values_picks(a: App, line: Str) -> List[Choice] {
+    let Some((dir, values, of)) = chart_here(a) else { return [] }
+    let q = line.to_lower()
+    let one = |path: Str| {
+        let i = values.with_index().find(|v| v.1 == path).map(|v| v.0)
+        let to = if i.is_some() { values.filter(|v| v != path) } else { values + [path] }
+        Choice { text: path, marked: [], note: if i.is_some() { "leave out" } else { "" }, does: Some(Reveal(Rendered(dir, to, of))) }
+    }
+    // what is the chart's own already counts, and what is in its folders is
+    // no values, mostly
+    let own = if dir == "" { "" } else { "{dir}/" }
+    let rest = a.files.filter(|f| rendered.is_yaml(f) && !values.contains(f) && has(f, q) && f != "{own}values.yaml" && f != "{own}Chart.yaml" && !f.starts_with("{own}templates/") && !f.starts_with("{own}charts/"))
+    let all = (values.filter(|v| has(v, q)) + rest.sort_by(|f| (!base(f).to_lower().contains("values"), !f.starts_with(own), f))).take(200)
+    if all.is_empty() { [Choice { text: "No such YAML file", marked: [], note: "", does: None }] } else { all.map(|f| one(f)) }
 }
 
 // The branches to go to, or to delete, that have what was typed in their names.
@@ -3830,7 +3934,7 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
             all_staged(f.width, f.height, mut out)
             return out
         }
-        out.push(ui.Words(f.width / 2.0, f.height / 3.0, if t.loaded { "No changes" } else { "Loading…" }, 14.0, ui.Around, ui.Faint))
+        out.push(ui.Words(f.width / 2.0, f.height / 3.0, if t.loaded { "No changes" } else { waits(t) }, 14.0, ui.Around, ui.Faint))
         return out
     }
     let mut inside: List[ui.Shape] = []
@@ -4072,6 +4176,8 @@ fn current(a: App, of: Target) -> List[git.Change] {
         Work(path, staged) => if staged { a.staged } else { a.changed }.filter(|c| c.path == path),
         Torn(path) => a.changed.filter(|c| c.path == path && c.how == Conflicted),
         AllWork(staged) => if staged { a.staged } else { a.changed },
+        // what a file is for is not known, so any can be another
+        Rendered(_, _, "") => a.staged + a.changed,
         _ => [],
     }
 }
@@ -5150,6 +5256,7 @@ fn found(mut a: App, s: git.Status) {
     a.head = s.head
     a.staged = s.staged
     a.changed = s.changed
+    if a.files != s.files { a.places = rendered.places(s.files) }
     a.files = s.files
     a.near = s.near
     // a merge has its message, until it is over
@@ -5168,6 +5275,10 @@ fn found(mut a: App, s: git.Status) {
                 // changed back to what it was while it is written in, it stays open
                 let mine = if let Work(path, false) = t.of { a.drafts.contains(path) && t.land.is_none() && !a.staged.any(|c| c.path == path) } else { false }
                 if t.loaded && now != t.from && !(mine && now.is_empty()) { a.asks.push(Load(t.of, now)) }
+            },
+            Rendered(_, _, "") => {
+                let now = current(a, t.of)
+                if moved || now != t.from { a.asks.push(Load(t.of, now)) }
             },
             // read again when its own change is another one, or when all files
             // can be others: after a switch or a pull
@@ -5721,7 +5832,7 @@ fn act_on(mut a: App, m: Msg) {
             // compared again where the rest is
             for (i, t) in a.tabs.with_index() {
                 match t.of {
-                    Work(..) | AllWork(_) | Made(_) | PartOf(..) if t.loaded => {
+                    Work(..) | AllWork(_) | Made(_) | PartOf(..) | Rendered(..) if t.loaded => {
                         // what was unfolded goes by its place among the changes
                         a.tabs[i].look.open = map()
                         a.asks.push(Load(t.of, t.from))
@@ -5896,6 +6007,7 @@ fn act_on(mut a: App, m: Msg) {
                 match t.of {
                     Made(x) if x == id => a.asks.push(Load(t.of, files)),
                     // a pull request can have other files by now
+                    Rendered(_, _, x) if x == id => a.asks.push(Load(t.of, [])),
                     PartOf(x, path) if x == id && t.loaded => a.asks.push(Load(t.of, files.filter(|c| c.path == path))),
                     _ => {},
                 }
@@ -8042,6 +8154,53 @@ test "two branches are held against each other" {
     assert(t.menu("Stop Comparing"))
     assert_eq(t.state.asks.last(), Some(Versus("")))
     assert(!lists(t.state, "Swap Sides"))
+}
+
+test "what a chart becomes is held against what it was" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let c = changed("charts/web/values.yaml", Modified)
+    let s = { git.nothing() with head: t.state.head, changed: [c], files: ["charts/web/Chart.yaml", "charts/web/templates/a.yaml", "charts/web/values-prod.yaml", "charts/web/values.yaml", "deploy/kustomization.yaml", "env/eu/values.yaml"] }
+    t.tell(Found(s))
+    // it takes the program that starts others
+    assert(!t.menu("Rendered Manifests…"))
+    t.tell(Helped(true))
+    assert(t.menu("Rendered Manifests…"))
+    let picks = |a: App| a.over.map(|o| o.list.map(|c| "{c.text}: {c.note}")) ?? []
+    assert_eq(picks(t.state), ["charts/web: Helm, changed", "charts/web with values-prod.yaml: Helm, changed", "deploy: Kustomize"])
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    let of = Rendered("charts/web", [], "")
+    assert_eq((t.state.asks.last(), title(t.state, of)), (Some(Load(of, [c])), "web (Rendered)"))
+    give(mut t, [doc.section("Service/web.yaml", "Service/web.yaml", "M", text(9, -1), text(9, 2)), doc.section("Role/web.yaml", "Role/web.yaml", "A", text(0, 0), text(9, 0))])
+    assert(status(t.state).starts_with("Resource 1 of 2"))
+    assert_eq(this_file(t.state), "")
+    // with other values, which are taken in one after the other
+    assert(t.menu("Values Files…"))
+    assert_eq(picks(t.state), ["charts/web/values-prod.yaml: ", "env/eu/values.yaml: ", "deploy/kustomization.yaml: "])
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    act_on(mut t.state, Reveal(Rendered("charts/web", ["charts/web/values-prod.yaml", "env/eu/values.yaml"], "")))
+    assert_eq(title(t.state, t.state.tabs[t.state.at].of), "web with values-prod, eu/values (Rendered)")
+    assert(t.menu("Values Files…"))
+    assert_eq(picks(t.state)[0], "charts/web/values-prod.yaml: leave out")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.tabs[t.state.at].of, Rendered("charts/web", ["env/eu/values.yaml"], ""))
+    // any file that changes can be one it reads
+    let n = t.state.asks.len()
+    let d = changed("env/eu/values.yaml", Modified)
+    t.tell(Found({ s with changed: [c, d] }))
+    assert(t.state.asks.skip(n).any(|x| x == Load(Rendered("charts/web", ["env/eu/values.yaml"], ""), [c, d])))
+    // from a comparison it is of that
+    t.tell(Compare("main...topic"))
+    t.tell(Touched("main...topic", [changed("deploy/kustomization.yaml", Modified)]))
+    act_on(mut t.state, Reveal(PartOf("main...topic", "deploy/kustomization.yaml")))
+    assert(t.menu("Rendered Manifests…"))
+    assert_eq(picks(t.state)[0], "deploy: Kustomize, changed")
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    let of = Rendered("deploy", [], "main...topic")
+    assert_eq((t.state.asks.last(), title(t.state, of)), (Some(Load(of, [])), "deploy (Rendered, topic)"))
+    assert(!t.menu("Values Files…"))
+    t.tell(Touched("main...topic", []))
+    assert_eq(t.state.asks.last(), Some(Load(of, [])))
 }
 
 test "a file's own history" {

@@ -166,8 +166,8 @@ pub fn compare(old: Str, new: Str) -> (List[doc.Section], Int) {
 }
 
 // What a tab shows of two renderings, or of why there are none.
-pub fn shown(title: Str, old: Result[Str, Str], new: Result[Str, Str]) -> List[doc.Section] {
-    let one = |why: Str| [doc.said(title, title, "", why)]
+pub fn shown(old: Result[Str, Str], new: Result[Str, Str]) -> List[doc.Section] {
+    let one = |why: Str| [doc.said("", "", "", why)]
     match (old, new) {
         (Ok(a), Ok(b)) => {
             let (some, n) = compare(a, b)
@@ -253,7 +253,7 @@ test "resources are compared by what they are, wherever they stand" {
 }
 
 test "why nothing is shown is said" {
-    let one = |a: Result[Str, Str], b: Result[Str, Str]| shown("web", a, b).map(|s| s.note)
+    let one = |a: Result[Str, Str], b: Result[Str, Str]| shown(a, b).map(|s| s.note)
     assert_eq(one(Ok("a: 1"), Ok("a: 1\n")), ["Nothing changes in what is rendered: 1 resource"])
     assert_eq(one(Ok(""), Ok("")), ["Nothing is rendered from it"])
     assert_eq(one(Ok(""), Err("no")), ["no"])
