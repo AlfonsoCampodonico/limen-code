@@ -560,6 +560,10 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 Ok(None) => {},
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
             },
+            ForgetAll => {
+                if let Err(e) = ui.forget_recent(desk) { inbox.send(app.Msg.Trouble(e.message())) }
+                tell_before(desk, inbox)
+            },
             AskAgain(path) => {
                 match ui.open_recent(desk, path) {
                     Ok(f) => {
