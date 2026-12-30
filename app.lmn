@@ -2162,12 +2162,14 @@ fn draw_sheet(a: App, t: Tab, mut out: List[ui.Shape]) {
     if x > 0.0 { out.push(ui.Box(x - 1.0, 0.0, 1.0, h, ui.Sheer(ui.Grey, 0.3))) }
     let top = sheet_top(a, t) - above()
     let all = a.sheet.page.slabs
+    // in the agent's view it goes on under what floats there
+    let deep = if a.inside { a.room.1 } else { h }
     let mut inside: List[ui.Shape] = []
     for i in (all.partition_point(|s| s.y <= top) - 1).max(0)..<all.len() {
-        if all[i].y > top + h { break }
+        if all[i].y > top + deep { break }
         inside.push(ui.Placed(left - 2.0, all[i].y - top, all[i].slab.picture))
     }
-    out.push(ui.Within(x, 0.0, a.area.0 - x, h, inside))
+    out.push(ui.Within(x, 0.0, a.area.0 - x, deep, inside))
     let end = sheet_most(a)
     if end > 0.0 && paged(a) == Page {
         let tall = greater(h * h / (end + h), 24.0)
@@ -5820,15 +5822,22 @@ fn say_in_chat(mut a: App, c: chat.Chat, text: Str) {
     for i in 0..<a.tabs.len() {
         if a.tabs[i].of == Chat(c.id) { a.tabs[i].read = 1.0e9 }
     }
-    for i in 0..<a.aside_tab.len() {
-        if a.aside_tab[i].of == Chat(c.id) { a.aside_tab[i].read = 1.0e9 }
-    }
     keep_chat(mut a, c)
+    to_its_end(mut a, c.id)
+}
+
+// Where that is shows once the page is laid out again.
+fn to_its_end(mut a: App, n: Int) {
+    if a.inside { return }
+    within_pane(mut a, |mut p: App| {
+        if p.tabs[0].of == Chat(n) { p.tabs[0].read = 1.0e9 }
+    })
 }
 
 fn chat_heard(mut a: App, n: Int, lines: Str) {
     let Some(c) = chat_of(a, n) else { return }
     let mut c = c
+    let had = c.wishes.first().map(|w| w.key())
     for l in lines.lines() {
         let (news, back) = c.hear(l)
         if back != "" { a.asks.push(Session(n, Tell_(back))) }
@@ -5841,6 +5850,9 @@ fn chat_heard(mut a: App, n: Int, lines: Str) {
         if text != "" && a.helped && a.notifies { a.asks.push(Notify("Claude Code waits in {base(c.at)}", "{c.called()}: {text}")) }
     }
     keep_chat(mut a, c)
+    // what it asks about is at the end, and has to be seen before the answer
+    let asks = c.wishes.first().map(|w| w.key())
+    if asks.is_some() && asks != had { to_its_end(mut a, n) }
 }
 
 fn chat_over(mut a: App, n: Int, how: Result[(), Str]) {
@@ -6160,7 +6172,7 @@ fn pane_down(mut a: App, x: Float, y: Float) {
 fn heads() -> Int { 70 }
 
 // Under the field: how it goes about what it may do, and the button that sends.
-fn foot() -> Float { 32.0 }
+fn foot() -> Float { 38.0 }
 
 fn pane_shapes(a: App) -> List[ui.Shape] {
     let (w, h) = a.room
@@ -6189,10 +6201,10 @@ fn pane_controls(a: App) -> List[ui.Control] {
     if let Some(c) = shown_chat(a) {
         let y = a.area.1 + box_tall(a) - foot()
         let way = chat.ways().find(|w| w.0 == c.way).map(|w| w.1) ?? "As Your Settings Say"
-        out.push({ ui.control(heads() + 4, ui.Quiet, 8.0, y, across(a, way, 13.0) + 40.0, 24.0, way) with icon: Some(ui.Icon.Down), both: true })
+        out.push({ ui.control(heads() + 4, ui.Push, 12.0, y, across(a, way, 13.0) + 44.0, 28.0, way) with icon: Some(ui.Icon.Down), both: true, glass: true })
         // one that works can be told more, or stopped
         let stops = c.busy && c.typed() == ""
-        out.push({ ui.control(heads() + 5, if stops || c.typed().trim() == "" { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 24.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" } })
+        out.push({ ui.control(heads() + 5, if stops || c.typed().trim() == "" { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 28.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" }, glass: true })
     }
     over_controls(a, mut out)
     out.map(|c| { c with y: c.y + head() })
@@ -6269,12 +6281,12 @@ fn wrapped(a: App, text: Str, room: Float) -> List[Str] {
 fn box_row() -> Float { 22.0 }
 
 // An answer is a button, with some room under it.
-fn answer_row() -> Float { 28.0 }
+fn answer_row() -> Float { 34.0 }
 
 // How high the answers are together.
 fn answers_tall(a: App, c: chat.Chat) -> Float {
     let Some(w) = c.wishes.first() else { return 0.0 }
-    if w.is_leave() { 34.0 } else { w.answers.len().to_float() * answer_row() }
+    if w.is_leave() { answer_row() + 4.0 } else { w.answers.len().to_float() * answer_row() }
 }
 
 // The answers as buttons, from the top of their part on. What is to be allowed
@@ -6286,54 +6298,75 @@ fn answer_buttons(a: App, c: chat.Chat, w: chat.Wish, top: Float) -> List[ui.Con
     let style = |i: Int| if i == c.pick { ui.Main } else { ui.Push }
     let n = w.answers.len()
     if !w.is_leave() || n < 2 {
-        return w.answers.with_index().map(|p| ui.control(mine + p.0, style(p.0), 16.0, top + p.0.to_float() * answer_row() + 2.0, a.room.0 - 32.0, 24.0, p.1.0))
+        return w.answers.with_index().map(|p| ui.control(mine + p.0, style(p.0), 12.0, top + p.0.to_float() * answer_row() + 4.0, a.room.0 - 24.0, 28.0, p.1.0))
     }
     let wide = |i: Int| greater(across(a, w.answers[i].0, 13.0) + 28.0, 64.0)
-    let y = top + 4.0
-    let yes = a.room.0 - 16.0 - wide(0)
+    let y = top + 6.0
+    let yes = a.room.0 - 12.0 - wide(0)
     let no = yes - 8.0 - wide(n - 1)
     let mut out: List[ui.Control] = []
-    if n == 3 && 16.0 + wide(1) + 12.0 <= no {
-        out.push(ui.control(mine + 1, style(1), 16.0, y, wide(1), 24.0, w.answers[1].0))
+    if n == 3 && 12.0 + wide(1) + 12.0 <= no {
+        out.push(ui.control(mine + 1, style(1), 12.0, y, wide(1), 28.0, w.answers[1].0))
     } else if n > 2 {
         let text = "Always Allow"
-        out.push({ ui.control(heads() + 6, if c.pick > 0 && c.pick < n - 1 { ui.Main } else { ui.Quiet }, 8.0, y, across(a, text, 13.0) + 40.0, 24.0, text) with icon: Some(ui.Icon.Down), both: true })
+        out.push({ ui.control(heads() + 6, if c.pick > 0 && c.pick < n - 1 { ui.Main } else { ui.Push }, 12.0, y, across(a, text, 13.0) + 40.0, 28.0, text) with icon: Some(ui.Icon.Down), both: true })
     }
-    out + [ui.control(mine + n - 1, style(n - 1), no, y, wide(n - 1), 24.0, w.answers[n - 1].0), ui.control(mine, style(0), yes, y, wide(0), 24.0, w.answers[0].0)]
+    out + [ui.control(mine + n - 1, style(n - 1), no, y, wide(n - 1), 28.0, w.answers[n - 1].0), ui.control(mine, style(0), yes, y, wide(0), 28.0, w.answers[0].0)]
 }
 
 fn box_tall(a: App) -> Float {
     let Some(c) = shown_chat(a) else { return 0.0 }
     let (asked, over) = box_parts(a, c)
-    (asked.len() + over.len()).to_float() * box_row() + answers_tall(a, c) + 44.0 + foot() + if asked.is_empty() { 0.0 } else { 6.0 }
+    4.0 + (asked.len() + over.len()).to_float() * box_row() + answers_tall(a, c) + 44.0 + foot() + (if asked.is_empty() { 0.0 } else { 4.0 }) + if over.is_empty() { 0.0 } else { 4.0 }
 }
 
+// It floats over the page, which fades under it, so that what is read there
+// stays easy to read. The buttons are of glass where the system has that.
 fn draw_box(a: App, mut out: List[ui.Shape]) {
     let Some(c) = shown_chat(a) else { return }
-    let (w, top) = (a.room.0, a.area.1)
+    let (w, top, end) = (a.room.0, a.area.1, a.room.1)
     let (asked, over) = box_parts(a, c)
-    out.push(ui.Box(0.0, top, w, box_tall(a), ui.Paper))
-    out.push(ui.Box(0.0, top, w, box_tall(a), ui.Sheer(ui.Grey, 0.08)))
-    out.push(ui.Box(0.0, top, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
-    let mut y = top + if asked.is_empty() { 0.0 } else { 6.0 }
+    let solid = end - foot() - 40.0
+    let step = 4.0
+    let mut y = top - 12.0
+    while y < end {
+        let part = lesser((y - top + 12.0) / greater(solid - top + 12.0, 1.0), 1.0)
+        // soon faint enough for the words over it
+        out.push(ui.Box(0.0, y, w, lesser(step, end - y), ui.Sheer(ui.Paper, (1.0 - (1.0 - part) * (1.0 - part)) * 0.9)))
+        y = y + step
+    }
+    let card = |y: Float, wide: Float, tall: Float, mut out: List[ui.Shape]| {
+        out.push(native.round(8.0, y, wide, tall, 9.0, ui.Sheer(ui.Paper, 0.94)))
+        out.push(native.edge(8.0, y, wide, tall, 9.0, 1.0, ui.Sheer(ui.Grey, 0.25)))
+    }
     let row = |y: Float| y + box_row() / 2.0
-    for l in asked {
-        out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Lettered(16.0, row(y), l, 13.0, true, false, ui.Beside, ui.Plain)]))
-        y = y + box_row()
+    y = top + 4.0
+    if asked.len() > 0 {
+        let wide = asked.fold(0.0, |m, l| greater(m, across(a, l, 13.0) * 1.1))
+        card(y, lesser(wide + 18.0, w - 16.0), asked.len().to_float() * box_row() + 4.0, mut out)
+        y = y + 2.0
+        for l in asked {
+            out.push(ui.Within(0.0, y, w - 10.0, box_row(), [ui.Lettered(16.0, row(y), l, 13.0, true, false, ui.Beside, ui.Plain)]))
+            y = y + box_row()
+        }
+        y = y + 2.0
     }
     // its answers and the field are the system's
     y = y + answers_tall(a, c)
-    for l in over {
-        out.push(ui.Within(0.0, y + 6.0, w - 10.0, box_row(), [ui.Words(18.0, row(y + 6.0), l, 13.0, ui.Beside, ui.Plain)]))
-        y = y + box_row()
+    if over.len() > 0 {
+        card(y, w - 16.0, over.len().to_float() * box_row() + 4.0, mut out)
+        for l in over {
+            out.push(ui.Within(0.0, y + 2.0, w - 10.0, box_row(), [ui.Words(18.0, row(y + 2.0), l, 13.0, ui.Beside, ui.Plain)]))
+            y = y + box_row()
+        }
     }
 }
 
 fn box_controls(a: App) -> List[ui.Control] {
     let Some(c) = shown_chat(a) else { return [] }
     let (asked, _) = box_parts(a, c)
-    let top = a.area.1 + 6.0 + asked.len().to_float() * box_row()
-    let mut out = c.wishes.first().map(|w| answer_buttons(a, c, w, top)) ?? []
+    let top = a.area.1 + 8.0 + asked.len().to_float() * box_row()
+    let mut out = (c.wishes.first().map(|w| answer_buttons(a, c, w, top)) ?? []).map(|c| { c with glass: true })
     if !a.aside_keys || a.over.is_some() {
         out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
     }
@@ -8192,7 +8225,7 @@ test "what it asks is a row of buttons, with a list for what lasts" {
     let one = |a: App, text: Str| controls(a).find(|c| c.text == text) ?? panic("no {text}")
     t.tell(Heard(1, asks("r1", edits)))
     let (all, no, yes) = (one(t.state, "Allow All Edits in This Session"), one(t.state, "Deny"), one(t.state, "Allow"))
-    assert(all.y == no.y && no.y == yes.y && all.x + all.width < no.x && no.x + no.width < yes.x && yes.x + yes.width <= 1184.0)
+    assert(all.y == no.y && no.y == yes.y && all.x + all.width < no.x && no.x + no.width < yes.x && yes.x + yes.width <= 1188.0)
     assert_eq((all.style, no.style, yes.style), (ui.Push, ui.Push, ui.Main))
     // with no room for it, or with several, it is a list
     t.state.aside_wide = 280.0
@@ -8215,6 +8248,32 @@ test "what it asks is a row of buttons, with a list for what lasts" {
         Session(..) => true,
         _ => false,
     }))
+}
+
+test "what is asked about is seen with the question" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(At("/r/demo"))
+    hears(mut t, ui.Sized(1200.0, 700.0))
+    assert(t.click("Agent"))
+    enters(mut t, "Fix it")
+    let long = (0..<80).map(|i| "line {i}\\n\\n").join("")
+    t.tell(Heard(1, `{"type":"assistant","message":{"content":[{"type":"text","text":"` + long + `"}]}}`))
+    hears(mut t, ui.WheelAt(1000.0, 300.0))
+    hears(mut t, ui.Wheel(0.0, -900.0))
+    let end = |a: App| {
+        let p = lifted(a)
+        sheet_most(p) - sheet_top(p, p.tabs[0])
+    }
+    assert(end(t.state) > 500.0)
+    // more of its answer leaves the reader there, a question does not
+    t.tell(Heard(1, `{"type":"assistant","message":{"content":[{"type":"text","text":"more"}]}}`))
+    assert(end(t.state) > 500.0)
+    t.tell(Heard(1, `{"type":"assistant","message":{"content":[{"type":"text","text":"` + long + `"}]}}` + "\n" + wants("r1", "ls")))
+    assert_eq(end(t.state), 0.0)
+    // the page goes on under what floats over it, which is glass
+    let p = lifted(t.state)
+    assert(controls(t.state).filter(|c| c.glass).len() == 4 && p.area.1 < p.room.1)
 }
 
 test "a session of Claude Code is held here" {

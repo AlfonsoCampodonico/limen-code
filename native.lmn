@@ -81,6 +81,7 @@ pub fn shifted(s: ui.Shape, by: Float, down: Float) -> ui.Shape {
 // none: only like them.
 pub fn stand_in(c: ui.Control, mut out: List[ui.Shape]) {
     let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0)
+    if c.glass { out.push(round(c.x, c.y, c.width, c.height, 6.0, ui.Paper)) }
     match c.style {
         ui.Push => button(c.x, c.y, c.width, c.height, c.text, false, mut out),
         ui.Main => button(c.x, c.y, c.width, c.height, c.text, true, mut out),
