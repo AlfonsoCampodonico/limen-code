@@ -4,7 +4,7 @@
     limen build probe.lmn -o build/probe
     python3 dev/compare.py REPO [COMMITS]
 
-Checks the branch, what is staged and changed, who changed the lines of some files, the files, the worktrees, and for each of the
+Checks the branch, what is staged, changed and ignored, who changed the lines of some files, the files, the worktrees, and for each of the
 last COMMITS commits its author, title and files, with their added and
 removed lines against `git diff --minimal --numstat`. Files that moved are
 reported, not failed: git and this app guess those in their own ways.
@@ -57,6 +57,9 @@ for l in [] if bare else git("status", "--porcelain", "--no-renames", "-uall").s
             staged.add(x + " " + path)
         if y != " ":
             changed.add(y.replace("T", "M") + " " + path)
+if not bare:
+    those = git("status", "--porcelain", "--ignored=matching", "-uall", "-z").split("\0")
+    same("ignored files", {l[8:] for l in lines if l.startswith("ignored ")}, {l[3:] for l in those if l.startswith("!! ") and not l.endswith(".DS_Store")})
 mine = set()
 for l in lines:
     if l.startswith("staged "):

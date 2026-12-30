@@ -33,6 +33,9 @@ pub struct Desk {
     // what the window was last told
     told: Option[git.Status],
     files: List[Str],
+    // the folders of ignored files that are unfolded, and what was last seen
+    // in them
+    peeks: List[(Str, List[Str])],
     // the branches as the tree of commits was last made of them, and how many
     // commits of it were asked for
     refs: List[git.Ref],
@@ -901,7 +904,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -932,6 +935,27 @@ fn create(d: Desk, path: Str) -> Result[(), Str] {
         end = end + i + 1
     }
     d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+}
+
+// Tells what is in folders of ignored files, where that is not what it was.
+fn peek(mut d: Desk, folders: List[Str], inbox: Chan[app.Msg]) {
+    let mut now: List[(Str, List[Str])] = []
+    for f in folders { now.push((f, git.inside(d.fs, f))) }
+    if now != d.peeks {
+        d.peeks = now
+        inbox.send(app.Msg.Peeked(now))
+    }
+}
+
+// Reads files again that were written since: those of a folder without a
+// repository, and ignored ones.
+fn look_again(mut d: Desk, inbox: Chan[app.Msg]) {
+    for (path, was) in d.seen.entries() {
+        let now = stamp(d.fs, path)
+        if now == was { continue }
+        d.seen[path] = now
+        if now != "" { inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])) }
+    }
 }
 
 pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
@@ -980,6 +1004,13 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             d.tend()
             // one that was written again, as LaTeX does, git may not tell of
             if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+            peek(mut d, d.peeks.map(|p| p.0), inbox)
+            // git tells of none of these
+            if d.repo.is_some() { look_again(mut d, inbox) }
+        },
+        Peek(folders) => {
+            peek(mut d, folders, inbox)
+            return Ok(())
         },
         WhoWrote(path, commit, was, text) => {
             let Some(r) = d.repo else { return Ok(()) }
@@ -1001,18 +1032,14 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     let Some(r) = d.repo else {
         match ask {
             Look => {
-                let files = git.files(d.fs)
+                let (files, ignored) = git.files(d.fs)
                 if d.told.is_none() || files != d.files {
                     d.files = files
                     inbox.send(app.Msg.FoundFiles(files))
-                    d.told = Some(git.nothing())
                 }
-                for (path, was) in d.seen.entries() {
-                    let now = stamp(d.fs, path)
-                    if now == was { continue }
-                    d.seen[path] = now
-                    if now != "" { inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])) }
-                }
+                if (d.told.map(|s| s.ignored) ?? []) != ignored { inbox.send(app.Msg.Dimmed(ignored)) }
+                d.told = Some({ git.nothing() with ignored: ignored })
+                look_again(mut d, inbox)
             },
             Read(path) => {
                 d.seen[path] = stamp(d.fs, path)
@@ -1075,6 +1102,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         if said != "" { inbox.send(app.Msg.Trouble(said)) }
         return Ok(())
     }
+    if let Read(path) = ask && d.told.map(|s| s.files.binary_search(path).is_none()) == Some(true) { d.seen[path] = stamp(d.fs, path) }
     let done = from(mut r, mut d.told, ask, inbox)
     if let Graph(n) = ask {
         d.tree = n
@@ -1314,6 +1342,22 @@ test "a folder without git is followed" (fs: virtual Fs, clock: virtual Clock) {
     let Loaded(Plain("a.txt"), _, [s]) = said[1] else { panic("not read again") }
     assert_eq(s.new.lines.len(), 1)
     assert_eq(said.len(), 2)
+}
+
+test "ignored files are told of, and what is in their folders when that is asked for" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    assert(fs.write(".gitignore", "out/\n.env\n").is_ok() && fs.write(".env", "A=1").is_ok() && fs.make_dir("out").is_ok() && fs.make_dir("out/deep").is_ok() && fs.write("out/deep/x.o", "x").is_ok())
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let said = heard(inbox)
+    assert(said.contains(app.Msg.FoundFiles([".gitignore"])))
+    assert(said.contains(app.Msg.Dimmed([".env", "out/"])))
+    assert_eq(answer(mut d, app.Ask.Peek(["out/"]), inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.Peeked([("out/", ["out/deep/"])])])
+    // and what is new there is seen
+    assert(fs.write("out/y.o", "y").is_ok())
+    assert_eq(answer(mut d, app.Ask.Look, inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.Peeked([("out/", ["out/deep/", "out/y.o"])])])
 }
 
 test "when a remote is looked at, and what waits for it" (fs: virtual Fs, clock: virtual Clock) {

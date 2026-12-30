@@ -55,6 +55,7 @@ fn main(root: Root) -> Result[(), Str] {
             for c in s.staged { out.print("staged {letter(c.how)}\t{c.was}\t{c.path}") }
             for c in s.changed { out.print("changed {letter(c.how)} {c.path}") }
             out.print("files {s.files.len()}")
+            for f in s.ignored { out.print("ignored {f}") }
             for n in s.near {
                 let how = match n.how {
                     First => "worktree",

@@ -60,6 +60,14 @@ pub struct App {
     staged: List[git.Change],
     changed: List[git.Change],
     files: List[Str],
+    // those that are ignored, of a folder only itself, and what is in the ones
+    // that were unfolded. `shown` is all of it as the explorer has it, and
+    // `dim` which of them are ignored
+    ignored: List[Str],
+    peeked: List[(Str, List[Str])],
+    peeks: List[Str],
+    shown: List[Str],
+    dim: Map[Str, Bool],
     log: List[git.Commit],
     log_ended: Bool,
     // the files of the commits that were opened
@@ -491,6 +499,8 @@ pub enum Ask {
     // matters, and which version of the text this is
     Save(Str, Str, Option[Str], Int),
     Create(Str),
+    // what is in these folders of ignored files, from now on
+    Peek(List[Str]),
     // to the index and back
     Stage(List[git.Change]),
     Unstage(List[git.Change]),
@@ -734,6 +744,9 @@ pub enum Msg {
     Away(Str),
     Found(git.Status),
     FoundFiles(List[Str]),
+    // the ignored ones, and what is in the folders of them that are unfolded
+    Dimmed(List[Str]),
+    Peeked(List[(Str, List[Str])]),
     Results(Str, List[find.Found]),
     Logged(List[git.Commit], Bool),
     Graphed(List[git.Commit], List[git.Ref], Bool),
@@ -797,6 +810,11 @@ pub fn first() -> App {
         staged: [],
         changed: [],
         files: [],
+        ignored: [],
+        peeked: [],
+        peeks: [],
+        shown: [],
+        dim: map(),
         log: [],
         log_ended: false,
         touched: map(),
@@ -1238,7 +1256,7 @@ fn files(a: App) -> List[(ui.Place, Act)] {
     out.push((ui.Section(a.name), Stay))
     // the paths are sorted, so a folder's files are together; those of a
     // folder that is shut are passed over
-    branch(a, marks, "", 0, a.files.len(), 0, mut out)
+    branch(a, marks, "", 0, a.shown.len(), 0, false, mut out)
     // a bare repository has no files, but its worktrees do
     if a.near.any(|n| n.here && n.how == git.Relation.Bare) { nearby(a, mut out) }
     out
@@ -1359,23 +1377,32 @@ fn inked(marks: Map[Str, Str], path: Str, p: ui.Place) -> ui.Place {
     }
 }
 
+// One that git ignores is there, and no more.
+fn dimmed(yes: Bool, p: ui.Place) -> ui.Place { if yes { ui.Inked(ui.Faint, p) } else { p } }
+
 // The entries of one folder, whose files are `from` to `to` in the list:
-// folders first, then files.
-fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: Int, mut out: List[(ui.Place, Act)]) {
+// folders first, then files. `dim` is whether it is ignored.
+fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: Int, dim: Bool, mut out: List[(ui.Place, Act)]) {
     let mut names: List[ui.Place] = []
     let mut acts: List[Act] = []
     let mut i = from
     while i < to {
-        let f = a.files[i]
+        let f = a.shown[i]
         let rest = f.slice(under.len(), f.len())
+        if rest == "" {
+            i = i + 1
+            continue
+        }
         match rest.index_of("/") {
             Some(end) => {
                 let path = "{under}{rest.slice(0, end + 1)}"
                 let mut last = i + 1
-                while last < to && a.files[last].starts_with(path) { last = last + 1 }
+                while last < to && a.shown[last].starts_with(path) { last = last + 1 }
                 let open = a.open.contains(path)
-                out.push((ui.WithMenu(ui.Under(steps, ui.Fold(open, inked(marks, path, if marks.contains(path) { ui.Counted(ui.Folder, rest.slice(0, end), "●") } else { ui.Place(ui.Folder, rest.slice(0, end)) })))), Fold(path)))
-                if open { branch(a, marks, path, i, last, steps + 1, mut out) }
+                // not where git has files in it all the same
+                let faint = dim || a.dim.contains(path) && !(i..<last).any(|k| !a.dim.contains(a.shown[k]))
+                out.push((ui.WithMenu(ui.Under(steps, ui.Fold(open, dimmed(faint, inked(marks, path, if marks.contains(path) { ui.Counted(ui.Folder, rest.slice(0, end), "●") } else { ui.Place(ui.Folder, rest.slice(0, end)) }))))), Fold(path)))
+                if open { branch(a, marks, path, i, last, steps + 1, faint, mut out) }
                 i = last
             },
             None if is_module(a, f).is_some() => {
@@ -1383,10 +1410,10 @@ fn branch(a: App, marks: Map[Str, Str], under: Str, from: Int, to: Int, steps: I
                 i = i + 1
             },
             None => {
-                names.push(ui.WithMenu(ui.Under(steps, inked(marks, f, match marks.get(f) {
+                names.push(ui.WithMenu(ui.Under(steps, dimmed(dim || a.dim.contains(f), inked(marks, f, match marks.get(f) {
                     Some(mark) => ui.Counted(ui.Document, rest, mark),
                     None => ui.Place(ui.Document, rest),
-                }))))
+                })))))
                 acts.push(To(Plain(f)))
                 i = i + 1
             },
@@ -1616,7 +1643,7 @@ fn commit_of(a: App, id: Str) -> Option[git.Commit] {
 fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
     let Some(p) = a.list.get(i) else { return [] }
     let of_file = |path: Str| [
-        usable(a.files.binary_search(path).is_some(), ui.Item("Open File", "", Visit(path, -1, 0, 0))),
+        usable(is_there(a, path), ui.Item("Open File", "", Visit(path, -1, 0, 0))),
         usable(a.changed.any(|c| c.path == path), ui.Item("Open Changes", "", Reveal(Work(path, false)))),
         ui.Line,
         ui.Item("Copy Relative Path", "", Put(path)),
@@ -3284,7 +3311,7 @@ fn choices(a: App, text: Str) -> List[Choice] {
             [Choice { text: "Type where the new file goes, as in docs/notes.md", marked: [], note: "", does: None }]
         } else if parts.any(|p| p == "" || p == "." || p == "..") {
             [Choice { text: "There can be no such file", marked: [], note: "", does: None }]
-        } else if a.files.binary_search(path).is_some() {
+        } else if is_there(a, path) {
             [Choice { text: path, marked: [], note: "is there already", does: Some(Visit(path, -1, 0, 0)) }]
         } else {
             [Choice { text: path, marked: [], note: "new file", does: Some(NewFile(path)) }]
@@ -4859,7 +4886,7 @@ fn enter(mut a: App, ask: Ask) {
 fn resume(mut a: App) {
     let Some((_, path)) = a.entering else { return }
     a.entering = None
-    if a.tabs.all(|t| is_talk(t.of)) && path != "" && a.files.binary_search(path).is_some() { visit(mut a, path, None) }
+    if a.tabs.all(|t| is_talk(t.of)) && path != "" && is_there(a, path) { visit(mut a, path, None) }
 }
 
 fn is_talk(of: Target) -> Bool {
@@ -4892,6 +4919,8 @@ fn found(mut a: App, s: git.Status) {
     a.staged = s.staged
     a.changed = s.changed
     a.files = s.files
+    a.ignored = s.ignored
+    put_together(mut a)
     a.near = s.near
     // a merge has its message, until it is over
     if s.busy == "merge" && a.busy != "merge" && a.wrote.trim() == "" { a.wrote = s.message.trim() }
@@ -4997,6 +5026,7 @@ pub fn step(mut a: App, m: Msg) {
         _ => false,
     }
     watch(mut a)
+    peek(mut a)
     ask_names(mut a)
     if let Some(t) = a.tabs.get(a.at) && !is_past(t.of) { a.code = Some(t.of) }
     if !still || a.list.is_empty() { a.list = places(a) }
@@ -5009,6 +5039,56 @@ pub fn step(mut a: App, m: Msg) {
     prepare(mut a)
     prepare_shells(mut a)
     if aside_shown(a) { within_pane(mut a, |mut p: App| prepare_sheet(mut p)) }
+}
+
+// The files that git ignores among the others, for the explorer.
+fn put_together(mut a: App) {
+    let more = a.ignored + a.peeked.flat_map(|p| if is_ignored(a, p.0) { p.1 } else { [] })
+    a.dim = map(more.map(|p| (p, true)))
+    a.shown = if more.is_empty() { a.files } else { joined(a.files, a.dim.keys().sort()) }
+}
+
+// Two lists that are sorted as one, and what is in both only once.
+fn joined(a: List[Str], b: List[Str]) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut j = 0
+    for x in a {
+        while j < b.len() && b[j] <= x {
+            if b[j] != x { out.push(b[j]) }
+            j = j + 1
+        }
+        out.push(x)
+    }
+    out + b.skip(j)
+}
+
+test "two lists as one" {
+    assert_eq(joined(["b", "d"], ["a", "b", "c", "e"]), ["a", "b", "c", "d", "e"])
+    assert_eq(joined([], ["a"]), ["a"])
+}
+
+// Whether a path is ignored, or in a folder that is.
+fn is_ignored(a: App, path: Str) -> Bool {
+    if a.ignored.binary_search(path).is_some() { return true }
+    let mut up = folder(if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path })
+    while up != "" {
+        if a.ignored.binary_search("{up}/").is_some() { return true }
+        up = folder(up)
+    }
+    false
+}
+
+// Whether the folder has this file, as far as it was looked into.
+fn is_there(a: App, path: Str) -> Bool { a.files.binary_search(path).is_some() || a.dim.contains(path) || is_ignored(a, path) && a.tabs.any(|t| t.of == Plain(path) && t.loaded) }
+
+// What is in folders of ignored files is only looked for while they are open.
+fn peek(mut a: App) {
+    if a.ignored.is_empty() && a.peeks.is_empty() { return }
+    let now = a.open.keys().filter(|p| p.ends_with("/") && is_ignored(a, p)).sort()
+    if now != a.peeks {
+        a.peeks = now
+        a.asks.push(Peek(now))
+    }
 }
 
 // The agents are looked at while something of them is shown, or to notify.
@@ -5572,7 +5652,7 @@ fn act_on(mut a: App, m: Msg) {
         OpenFile => {
             let path = this_file(a)
             // one that is gone has nothing to open
-            if a.files.binary_search(path).is_some() { visit(mut a, path, here(a)) }
+            if is_there(a, path) { visit(mut a, path, here(a)) }
         },
         Unfold => if a.at < a.tabs.len() {
             for (i, s) in a.tabs[a.at].sections.with_index() {
@@ -5594,9 +5674,18 @@ fn act_on(mut a: App, m: Msg) {
         Found(s) => found(mut a, s),
         FoundFiles(files) => {
             a.files = files
+            put_together(mut a)
             if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
             resume(mut a)
             reveal(mut a)
+        },
+        Dimmed(some) => {
+            a.ignored = some
+            put_together(mut a)
+        },
+        Peeked(some) => {
+            a.peeked = some
+            put_together(mut a)
         },
         Results(q, some) => if q == a.sought {
             a.results = some
@@ -7084,6 +7173,27 @@ test "files unfold, and a search finds one" {
     assert(t.enter("Filter files", "scgo"))
     assert(t.choose("c.go"))
     assert_eq(t.state.asks.last(), Some(Read("src/deep/c.go")))
+}
+
+test "ignored files are there too, and are looked into when they are unfolded" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["src/a.go"], ignored: [".env", "node_modules/", "src/out.log"] }))
+    let faint = |a: App, name: Str| places(a).any(|p| "{p.0}".contains("\"{name}\"") && "{p.0}".contains("Faint"))
+    assert(faint(t.state, ".env") && faint(t.state, "node_modules"))
+    assert(lists(t.state, "src") && !faint(t.state, "src"))
+    assert(t.choose("src"))
+    assert(faint(t.state, "out.log") && !faint(t.state, "a.go"))
+    assert(t.choose("node_modules"))
+    assert_eq(t.state.asks.last(), Some(Peek(["node_modules/"])))
+    t.tell(Peeked([("node_modules/", ["node_modules/x/", "node_modules/y.js"])]))
+    assert(faint(t.state, "x") && faint(t.state, "y.js"))
+    assert(t.choose("x"))
+    assert_eq(t.state.asks.last(), Some(Peek(["node_modules/", "node_modules/x/"])))
+    assert(t.choose("y.js"))
+    assert_eq(t.state.asks.last(), Some(Read("node_modules/y.js")))
+    // but they are in no search
+    assert(t.enter("Filter files", "env"))
+    assert(!lists(t.state, ".env"))
 }
 
 test "quick open goes to a file and a line, and the palette runs a command" {
