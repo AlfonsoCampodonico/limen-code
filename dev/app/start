@@ -8,7 +8,12 @@ cd "$(dirname "$0")" || exit 1
 exec 3<> "$dir/ask" 4<> "$dir/tell"
 mkdir -m 700 "$dir/scratch"
 export LIMEN_CODE_DIR="$dir" LIMEN_CODE_RUN="$PWD/run"
-"${SHELL:-/bin/zsh}" -ilc 'exec "$LIMEN_CODE_RUN"' < /dev/null > /dev/null 2>&1 3<&- 4<&- &
+case ${SHELL##*/} in
+  # Nushell has words of its own for it, and reads none of the system's files
+  nu) set -- /bin/sh -lc 'exec "$SHELL" -ilc "exec \$env.LIMEN_CODE_RUN"' ;;
+  *) set -- "${SHELL:-/bin/zsh}" -ilc 'exec "$LIMEN_CODE_RUN"' ;;
+esac
+"$@" < /dev/null > /dev/null 2>&1 3<&- 4<&- &
 shell=$!
 # a shell that asks something, or stops on its way, is not waited for
 n=0

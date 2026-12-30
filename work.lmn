@@ -689,6 +689,15 @@ pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
                     if let Ok(b) = base64.decode(x.as_str() ?? "") { inbox.send(app.Msg.Wrote(id, b)) }
                 }, |r| inbox.send(app.Msg.Ended(id, r.map(|v| v.as_int() ?? 0))))
             },
+            Kinds(pick) => {
+                let _ = (with.send)("shells", [("pick", json.Value.Str(pick))], |_| (), |r| inbox.send(match r {
+                    Ok(v) => {
+                        let list = v.get("all").flat_map(|x| x.as_list()) ?? []
+                        app.Msg.Shells(v.get("now").flat_map(|x| x.as_str()) ?? "", list.flat_map(|x| if let Some(s) = x.as_str() { [s] } else { [] }), pick != "")
+                    },
+                    Err(why) => app.Msg.Trouble(why),
+                }))
+            },
             Hear(keys) => if let Some(n) = known.get(id) { (with.tell)(n, json.Value.Obj([json.field("keys", json.Value.Str(base64.encode_str(keys)))])) },
             Fit(columns, rows) => if let Some(n) = known.get(id) { (with.tell)(n, json.Value.Obj([json.field("columns", json.Value.Int(columns)), json.field("rows", json.Value.Int(rows))])) },
             End => if let Some(n) = known.get(id) {

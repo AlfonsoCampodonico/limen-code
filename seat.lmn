@@ -1,7 +1,7 @@
 // Sits the user's shell down at a terminal, and is that shell from then on.
 // termwork.lmn starts it in the runner, once for each terminal:
 //
-//   seat --no-sandbox --grant foreign=c --grant exec=/usr/bin/env --grant 'env=*' -- TERMINAL FOLDER
+//   seat --no-sandbox --grant foreign=c --grant exec=/usr/bin/env --grant 'env=*' -- TERMINAL FOLDER [SHELL]
 //
 // It takes a program of its own, as only one that begins can be made the first
 // of a terminal, and what the runner starts begins with none.
@@ -17,6 +17,26 @@ fn usual() -> (Str, Str) { ("/bin/zsh", "en_US.UTF-8") }
 @os("linux", "wasi", "bare", "ios")
 fn usual() -> (Str, Str) { ("/bin/sh", "C.UTF-8") }
 
+// Nushell reads none of the files that say where Homebrew's and other programs
+// are, and what the Finder starts knows only the system's. So the user's other
+// shell reads them first, and becomes Nushell; the system's own where there is
+// no other. Nushell's own folder is added in case none of them had it.
+fn through(shell: Str, login: Str) -> List[Str] {
+    let base = |p: Str| p.slice((p.last_index_of("/") ?? -1) + 1, p.len())
+    if base(shell) != "nu" { return [shell, "-l"] }
+    let dir = shell.slice(0, (shell.last_index_of("/") ?? 0).max(1))
+    if base(login) == "fish" { return [login, "-l", "-c", "contains -- $argv[2] $PATH; or set -gx PATH $PATH $argv[2]; exec $argv[1] -l", shell, dir] }
+    let by = if ["zsh", "bash", "ksh", "dash", "sh"].contains(base(login)) { login } else { "/bin/sh" }
+    [by, "-l", "-c", `case ":$PATH:" in *":$1:"*) ;; *) PATH="$PATH:$1" ;; esac; export PATH; exec "$0" -l`, shell, dir]
+}
+
+test "Nushell comes after a shell that knows where programs are" {
+    assert_eq(through("/bin/zsh", "/bin/zsh"), ["/bin/zsh", "-l"])
+    assert_eq(through("/opt/bin/nu", "/bin/zsh").take(3) + through("/opt/bin/nu", "/bin/zsh").skip(4), ["/bin/zsh", "-l", "-c", "/opt/bin/nu", "/opt/bin"])
+    assert_eq(through("/opt/bin/nu", "/opt/bin/nu")[0], "/bin/sh")
+    assert_eq(through("/opt/bin/nu", "/usr/local/bin/fish")[0], "/usr/local/bin/fish")
+}
+
 fn main(root: Root) -> Result[(), Str] {
     let args = root.args()
     let (Some(name), Some(at)) = (args.get(0), args.get(1)) else { return Err("it is started by Limen Code") }
@@ -25,11 +45,13 @@ fn main(root: Root) -> Result[(), Str] {
     if fd < 0 { return Err("The terminal {name} cannot be opened") }
     if login_tty(root.foreign, fd) != 0 { return Err("The shell gets no terminal of its own") }
     let set = |key: Str| (root.env.get(key) ?? "") != ""
-    let shell = if set("SHELL") { root.env.get("SHELL") ?? "" } else { usual().0 }
+    let login = if set("SHELL") { root.env.get("SHELL") ?? "" } else { usual().0 }
+    let other = args.get(2) ?? ""
+    let shell = if other == "" { login } else { other }
     // the Finder gives an app no language, and without one letters with accents
     // come out as question marks
     let tongue = if set("LANG") || set("LC_ALL") || set("LC_CTYPE") { [] } else { ["LANG={usual().1}"] }
     // what the runner has set for git is not for the user's own
     let gone = ["GIT_TERMINAL_PROMPT", "SHLVL", "OLDPWD", "TERM_SESSION_ID"].flat_map(|k| ["-u", k])
-    root.exec.replace("/usr/bin/env", gone + ["TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Limen_Code"] + tongue + [shell, "-l"]).map_error(|e| e.message())
+    root.exec.replace("/usr/bin/env", gone + ["TERM=xterm-256color", "COLORTERM=truecolor", "TERM_PROGRAM=Limen_Code"] + tongue + through(shell, login)).map_error(|e| e.message())
 }

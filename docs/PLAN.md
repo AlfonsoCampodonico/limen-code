@@ -35,6 +35,9 @@ to the reader of `.git`.
 - **A terminal's bytes cross to the window** as they are, and the window makes
   the screen of them. The runner only holds the pseudo-terminal, which takes C:
   Limen has none of its own. The user chose that a shell starts without asking.
+- **Nushell starts through another shell**, `zsh -l -c` for most, as it reads none
+  of the files that say where Homebrew's programs are. `$SHELL` stays the user's
+  own, for programs that give it a line of `sh`.
 - **A terminal's keys go through a field out of sight**, as `ui` tells a canvas of
   no key with Control, but gives a field's `takes` to the program.
 - **VSCode's layout and keys**, where a Mac's menus can have them.
@@ -67,6 +70,7 @@ to the reader of `.git`.
 19. Sessions of Claude Code in the window, with what they ask.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
+22. Nushell, or another shell, in the terminals.
 
 ## Next
 
