@@ -3,6 +3,7 @@
 use agents
 use app
 use base64
+use book
 use compress
 use diff
 use doc
@@ -79,15 +80,15 @@ struct Pair {
     of: app.Target,
     stamp: Str,
     // None for a side that is not there
-    old: Option[pdf.Book],
-    new: Option[pdf.Book],
+    old: Option[book.Book],
+    new: Option[book.Book],
 }
 
 // A PDF, and when it was written and how large it was.
 struct Held {
     path: Str,
     stamp: Str,
-    book: Result[pdf.Book, Str],
+    book: Result[book.Book, Str],
 }
 
 // What is followed on GitHub: the list of pull requests, and one of them, or 0.
@@ -835,16 +836,16 @@ fn stamp(fs: Fs, path: Str) -> Str {
     }
 }
 
-// Reads a PDF, if this is one, and tells how large its pages are.
+// Reads a PDF or an image, if this is one, and tells how large its pages are.
 fn shelve(mut d: Desk, path: Str, inbox: Chan[app.Msg]) {
-    if !pdf.is_pdf(path) { return }
+    if !book.is_book(path) { return }
     let now = stamp(d.fs, path)
-    let book = match d.fs.read(path) {
-        Ok(s) => pdf.read(s.to_bytes()),
+    let found = match d.fs.read(path) {
+        Ok(s) => book.read(path, s.to_bytes()),
         Err(e) => Err(e.message()),
     }
-    d.book = Some(Held { path: path, stamp: now, book: book })
-    inbox.send(app.Msg.Shelved(path, now, book.map(|b| b.leaves.map(|p| (p.width, p.height)))))
+    d.book = Some(Held { path: path, stamp: now, book: found })
+    inbox.send(app.Msg.Shelved(path, now, found.map(|b| b.sizes())))
 }
 
 // A page of a PDF, as the platform draws it.
@@ -852,15 +853,14 @@ fn leaf(mut d: Desk, desk: Ui, path: Str, stamp: Str, long: Int, i: Int, inbox: 
     if d.book.map(|b| b.path == path && b.stamp == stamp) != Some(true) { shelve(mut d, path, inbox) }
     let Some(h) = d.book else { return None }
     let Ok(b) = h.book else { return None }
-    if h.stamp != stamp || i >= b.leaves.len() { return None }
-    let mut b = b
-    ui.photo(desk, b.only(i, long.to_float())).ok()
+    if h.stamp != stamp || i >= b.sizes().len() { return None }
+    ui.photo(desk, b.only(i, long)).ok()
 }
 
 // Reads both sides of a change in a PDF, and tells which pages are the same.
 fn match_up(mut d: Desk, of: app.Target, changes: List[git.Change], inbox: Chan[app.Msg]) {
     let is_one = match of {
-        Work(..) | PartOf(..) => changes.len() == 1 && pdf.is_pdf(changes[0].path),
+        Work(..) | PartOf(..) => changes.len() == 1 && book.is_book(changes[0].path),
         _ => false,
     }
     if !is_one { return }
@@ -873,24 +873,15 @@ fn match_up(mut d: Desk, of: app.Target, changes: List[git.Change], inbox: Chan[
     let (Ok(old), Ok(new)) = (old, new) else { return }
     if old.is_empty() && new.is_empty() { return }
     let stamp = "{compress.crc32(old)} {old.len()} {compress.crc32(new)} {new.len()}"
-    let mut two: List[Option[pdf.Book]] = []
+    let mut two: List[Option[book.Book]] = []
     for b in [old, new] {
-        if b.is_empty() { two.push(None) } else if let Ok(b) = pdf.read(b) { two.push(Some(b)) } else { return }
+        if b.is_empty() { two.push(None) } else if let Ok(b) = book.read(changes[0].path, b) { two.push(Some(b)) } else { return }
     }
-    let mut prints: List[Str] = []
-    for i in 0..<2 {
-        let mut all = ""
-        if let Some(b) = two[i] {
-            let mut b = b
-            two[i] = None
-            for k in 0..<b.leaves.len() { all = all + b.print(k) + "\n" }
-            two[i] = Some(b)
-        }
-        prints.push(all)
-    }
-    let sizes = |b: Option[pdf.Book]| b.map(|b| b.leaves.map(|p| (p.width, p.height))) ?? []
+    let prints = two.map(|b| b.map(|b| b.prints().map(|s| "{s}\n").join("")) ?? "")
+    let sizes = |b: Option[book.Book]| b.map(|b| b.sizes()) ?? []
+    let words = |b: Option[book.Book]| b.map(|b| b.words()) ?? ""
     d.pair = Some(Pair { of: of, stamp: stamp, old: two[0], new: two[1] })
-    inbox.send(app.Msg.Paired(of, stamp, shelf.Both { old: sizes(two[0]), new: sizes(two[1]), runs: diff.runs(diff.text(prints[0]), diff.text(prints[1])) }))
+    inbox.send(app.Msg.Paired(of, stamp, shelf.Both { old: sizes(two[0]), new: sizes(two[1]), runs: diff.runs(diff.text(prints[0]), diff.text(prints[1])), words: (words(two[0]), words(two[1])) }))
 }
 
 // A page of either side, as the platform draws it: the odd ones are the old.
@@ -899,9 +890,8 @@ fn half(mut d: Desk, desk: Ui, of: app.Target, changes: List[git.Change], stamp:
     let Some(p) = d.pair else { return None }
     if p.of != of || p.stamp != stamp { return None }
     let Some(b) = if i % 2 == 1 { p.old } else { p.new } else { return None }
-    if i / 2 >= b.leaves.len() { return None }
-    let mut b = b
-    ui.photo(desk, b.only(i / 2, long.to_float())).ok()
+    if i / 2 >= b.sizes().len() { return None }
+    ui.photo(desk, b.only(i / 2, long)).ok()
 }
 
 // A text that a file of LaTeX takes in. It is called from beside the file that
@@ -1546,4 +1536,15 @@ test "a file's history goes on as commits are made" (fs: virtual Fs, clock: virt
     assert_eq(answer(mut d, make("Shorter"), inbox), Ok(()))
     finish(mut d, inbox)
     assert_eq(titles(heard(inbox)), ["Shorter c.txt", "Moved a.txt", "First a.txt"])
+}
+
+test "an image is known by its size" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(1000)
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let gif = |w: Int| bytes("GIF89a".to_bytes().to_list() + [w, 0, 9, 0, 0, 0, 0]).to_str()
+    assert_eq(fs.write("a.gif", gif(7)), Ok(()))
+    let _ = heard(inbox)
+    assert_eq(answer(mut d, app.Ask.Read("a.gif"), inbox), Ok(()))
+    assert(heard(inbox).any(|m| if let Shelved("a.gif", _, Ok(all)) = m { all == [(7.0, 9.0)] } else { false }))
 }

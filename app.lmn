@@ -2,6 +2,7 @@
 // what each thing the user does changes. It touches no file. What it needs
 // from outside it puts in `asks`, and the answers come back as messages.
 use agents
+use book
 use chat
 use diff
 use doc
@@ -2218,7 +2219,7 @@ fn zoom(a: App) -> Float { a.size / 12.5 }
 fn shelve(mut a: App, path: Str, stamp: Str, all: Result[List[(Float, Float)], Str]) {
     let was = a.shelves.get(path)
     let now = match all {
-        Ok(leaves) => shelf.new(stamp, leaves, ""),
+        Ok(leaves) => if book.is_image(path) && leaves.len() == 1 { shelf.image(stamp, leaves[0]) } else { shelf.new(stamp, leaves, "") },
         // one that is being written has no end yet
         Err(_) if was.map(|s| s.leaves.len() > 0) == Some(true) => { return },
         Err(e) => shelf.new(stamp, [], e),
@@ -3454,7 +3455,7 @@ fn choices(a: App, text: Str) -> List[Choice] {
     }
     if text.starts_with(":") {
         let path = this_file(a)
-        let what = if shelf_of(a).is_some() { "page" } else { "line" }
+        let what = if shelf_of(a).map(|s| !s.1.image) == Some(true) { "page" } else { "line" }
         return match line {
             Some(n) if n >= 0 => [Choice { text: "Go to {what} {n + 1}", marked: [], note: "", does: Some(ToLine(n)) }],
             _ => [Choice { text: "Type a {what}'s number to go to it", marked: [], note: base(path), does: None }],
@@ -7723,7 +7724,7 @@ test "a PDF that changed has its old pages beside the new ones" {
     t.tell(Loaded(of, [c], [doc.said("a.pdf", "a.pdf", "M", "Binary file, 2 KB before and 3 KB now")]))
     let pages = (0..<9).map(|_| (400.0, 600.0))
     let run = |same: Bool, a: Int, n: Int| diff.Run { same: same, a: a, b: a, n: n, m: n }
-    let both = shelf.Both { old: pages, new: pages, runs: [run(true, 0, 4), run(false, 4, 1), run(true, 5, 3), run(false, 8, 1)] }
+    let both = shelf.Both { old: pages, new: pages, runs: [run(true, 0, 4), run(false, 4, 1), run(true, 5, 3), run(false, 8, 1)], words: ("", "") }
     t.tell(Paired(of, "one", both))
     assert_eq(status(t.state), "a.pdf, 2 pages changed")
     let Some(Halves(_, from, "one", sharp, keys)) = t.state.asks.last() else { panic("no pages") }
