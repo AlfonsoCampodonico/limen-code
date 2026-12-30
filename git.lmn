@@ -1052,8 +1052,10 @@ pub struct Status {
     pub head: Head,
     pub staged: List[Change],
     pub changed: List[Change],
-    // every file but the ignored ones
+    // every file but the ignored ones, and those: of a folder that is ignored
+    // only its own path, which ends in a slash
     pub files: List[Str],
+    pub ignored: List[Str],
     // the other folders there are to it
     pub near: List[Near],
     // there are other repositories in it that it does not know of
@@ -1279,8 +1281,9 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
     let head = self.head()?
     if self.bare {
         let mut inner = false
-        let files = if self.own == self.at { [] } else { untracked(self.work, ignore.none(), map([(base(self.own), true)]), mut inner) }
-        return Ok({ nothing() with head: head, files: files, near: self.near([]) })
+        let mut ignored: List[Str] = []
+        let files = if self.own == self.at { [] } else { untracked(self.work, ignore.none(), map([(base(self.own), true)]), mut ignored, mut inner) }
+        return Ok({ nothing() with head: head, files: files, ignored: ignored, near: self.near([]) })
     }
     let index = self.index()?
     let mut inside: List[Str] = []
@@ -1312,7 +1315,8 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         }
     }
     staged = staged.filter(|c| !torn.contains(c.path))
-    let fresh = untracked(self.work, ignore.none().with_file("", self.own_says.map(|o| o.ignore) ?? "").with_file("", self.common.read("info/exclude") ?? ""), known, mut inner)
+    let mut ignored: List[Str] = []
+    let fresh = untracked(self.work, ignore.none().with_file("", self.own_says.map(|o| o.ignore) ?? "").with_file("", self.common.read("info/exclude") ?? ""), known, mut ignored, mut inner)
     let new = stats(self.work, fresh)
     for path in fresh {
         let Some(i) = new.get(path) else { continue }
@@ -1323,6 +1327,7 @@ pub fn status(mut self: Repo) -> Result[Status, Str] {
         staged: staged.sort_by(|c| c.path),
         changed: changed.sort_by(|c| c.path),
         files: (known.keys() + fresh).sort(),
+        ignored: ignored.sort(),
         near: self.near(inside),
         inner: inner,
         busy: self.busy(),
@@ -1620,10 +1625,11 @@ fn module(mut self: Repo, f: Known, unseen: Str) -> Option[Change] {
     Some({ there with new: "{s.head.commit}{if dirty { "-dirty" } else { "" }}" })
 }
 
-// Files git does not know of and was not told to ignore.
-fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool], mut inner: Bool) -> List[Str] {
+// Files git does not know of and was not told to ignore, and in `ignored` those
+// that it was.
+fn untracked(work: Fs, rules: ignore.Rules, known: Map[Str, Bool], mut ignored: List[Str], mut inner: Bool) -> List[Str] {
     let mut out: List[Str] = []
-    look_in(work, "", rules, known, mut out, mut inner)
+    look_in(work, "", rules, known, mut out, mut ignored, mut inner)
     out
 }
 
@@ -1654,7 +1660,7 @@ pub fn ignoring(self: Repo) -> fn(Str) -> Bool {
     }
 }
 
-fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str], mut inner: Bool) {
+fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut out: List[Str], mut ignored: List[Str], mut inner: Bool) {
     let names = work.list(under) ?? []
     let mut rules = rules
     if names.contains(".gitignore") {
@@ -1669,23 +1675,37 @@ fn look_in(work: Fs, under: Str, rules: ignore.Rules, known: Map[Str, Bool], mut
         // where git knows a file there can be a folder now
         if let Some(whole) = known.get(path) && (whole || !folder(path)) { continue }
         let folder = folder(path)
-        if rules.ignores(path, folder) { continue }
+        if rules.ignores(path, folder) {
+            // the Finder's own are of no use to anybody
+            if name != ".DS_Store" && ignored.len() < enough() { ignored.push(if folder { "{path}/" } else { path }) }
+            continue
+        }
         if !folder {
             out.push(path)
         } else if work.exists("{path}/.git") {
             inner = true
         } else {
-            look_in(work, "{path}/", rules, known, mut out, mut inner)
+            look_in(work, "{path}/", rules, known, mut out, mut ignored, mut inner)
         }
     }
 }
 
-// Every file of a folder that is no repository, but for the ignored ones.
-pub fn files(work: Fs) -> List[Str] {
+// Every file of a folder that is no repository, but for the ignored ones, and
+// those, as `Status` has them.
+pub fn files(work: Fs) -> (List[Str], List[Str]) {
     let mut out: List[Str] = []
+    let mut ignored: List[Str] = []
     let mut inner = false
-    look_in(work.read_only(), "", ignore.none(), map(), mut out, mut inner)
-    out
+    look_in(work.read_only(), "", ignore.none(), map(), mut out, mut ignored, mut inner)
+    (out, ignored)
+}
+
+// What is directly in a folder that is ignored, by path, a folder's with a
+// slash at its end. It is only looked into when it is asked for: there can be
+// very much in it.
+pub fn inside(work: Fs, under: Str) -> List[Str] {
+    let all = path.items(work, under) ?? []
+    all.filter(|i| i.name != ".DS_Store" && i.name != ".git").take(enough()).map(|i| "{under}{i.name}{if i.is_dir && !i.is_link { "/" } else { "" }}")
 }
 
 // ---------- tests ----------
@@ -1734,5 +1754,5 @@ test "children come before their parents, whatever their times" {
 pub fn made_up(how: How, path: Str) -> Change { change(how, path, ("", 0), ("", 0)) }
 
 pub fn nothing() -> Status {
-    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], near: [], inner: false, busy: "", message: "", up: None, remotes: [] }
+    Status { head: Head { branch: "", commit: "" }, staged: [], changed: [], files: [], ignored: [], near: [], inner: false, busy: "", message: "", up: None, remotes: [] }
 }

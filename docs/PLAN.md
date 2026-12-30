@@ -71,11 +71,12 @@ to the reader of `.git`.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 22. Nushell, or another shell, in the terminals.
+23. The last folder and its files at the start, renaming and deleting, ignored files.
+24. Replacing in a file and in all of them, and long lines in several rows.
 
 ## Next
 
 1. Compare two branches or commits.
 2. A history of one file.
-3. Rename and delete files in the explorer.
-4. A first release of the packages that `dev/release` makes: a notarised image,
+3. A first release of the packages that `dev/release` makes: a notarised image,
    Homebrew, and Linux, where Limen's `ui` uses GTK 4 and draws no PDFs yet.

@@ -12,6 +12,7 @@ use git
 use gitwork
 use ground
 use json
+use path
 use pdf
 use pulls
 use record
@@ -34,6 +35,11 @@ pub struct Desk {
     // what the window was last told
     told: Option[git.Status],
     files: List[Str],
+    // the folders of ignored files that are unfolded, and what was last seen
+    // in them
+    peeks: List[(Str, List[Str])],
+    // files as they were before something was replaced in them, and with that
+    swaps: List[(Str, Str, Str)],
     // the branches as the tree of commits was last made of them, and how many
     // commits of it were asked for
     refs: List[git.Ref],
@@ -268,6 +274,51 @@ fn jot(d: Desk, r: git.Repo, n: Int, notes: List[pulls.Note]) -> Result[(), Str]
     w.shared.write(notes_at(n), json.stringify(pulls.notes_to(notes))).map_error(bad)
 }
 
+// Where a worktree keeps which files are open, and the repository which of its
+// worktrees was the last one: in git's folders, as those are no commit's.
+fn open_at() -> Str { "limen-code/open.json" }
+fn last_at() -> Str { "limen-code/last" }
+
+// Writes a small file there, if it is another by now. What can't be kept is no
+// trouble: the next start is as one always was.
+fn keep_small(fs: Fs, path: Str, text: Str) {
+    if fs.read(path) == Ok(text) || !fs.is_dir("limen-code") && fs.make_dir("limen-code").is_err() { return }
+    let _ = fs.write(path, text)
+}
+
+fn stand(d: Desk, files: List[(Str, Int)], at: Int) {
+    let Some(Ok(w)) = d.repo.map(|r| r.place(d.held, "")) else { return }
+    let all = files.map(|f| json.Value.Obj([json.field("path", json.Value.Str(f.0)), json.field("line", json.Value.Int(f.1))]))
+    keep_small(w.git, open_at(), json.stringify(json.Value.Obj([json.field("files", json.Value.Arr(all)), json.field("at", json.Value.Int(at))])))
+}
+
+// Tells which files were open here, and keeps that this is the last worktree.
+fn stood(d: Desk, inbox: Chan[app.Msg]) {
+    let Some(Ok(w)) = d.repo.map(|r| r.place(d.held, "")) else { return }
+    keep_small(w.shared, last_at(), d.at)
+    let Ok(s) = w.git.read(open_at()) else { return }
+    let Ok(v) = json.parse(s) else { return }
+    let files = (v.get("files").flat_map(|x| x.as_list()) ?? []).map(|f| (f.get("path").flat_map(|x| x.as_str()) ?? "", f.get("line").flat_map(|x| x.as_int()) ?? 0))
+    if files.len() > 0 { inbox.send(app.Msg.Stood(files, v.get("at").flat_map(|x| x.as_int()) ?? 0)) }
+}
+
+// Opens the folder that was open the last time, and in it the worktree. One
+// that is gone is no trouble: there is the start screen then.
+fn again(desk: Ui, clock: Clock, mut held: ground.Ground, inbox: Chan[app.Msg]) -> Option[Desk] {
+    // the folders of agents are picked too, but not to be looked at
+    let path = (ui.recent_folders(desk) ?? []).find(|p| !app.is_agents(p))?
+    let f = ui.open_recent(desk, path).ok()?
+    held = held.with(f.path, f.fs)
+    let (at, fs) = last_tree(f.fs, f.path, held)
+    open(fs, at, clock, held, inbox)
+}
+
+// The worktree that was open last of the repository in a folder.
+fn last_tree(fs: Fs, at: Str, held: ground.Ground) -> (Str, Fs) {
+    if let Ok(Here(r)) = git.open(fs.read_only(), at, held) && let Ok(last) = r.shared().read(last_at()) && last != at && let Some(to) = held.reach(last) && to.exists(".git") { return (last, to) }
+    (at, fs)
+}
+
 // Looks a little further for who wrote the lines, and says whether there is
 // more to look at.
 pub fn look_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
@@ -467,6 +518,9 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     if let Some((at, fs)) = here {
         held = held.with(at, fs)
         on = open(fs, at, clock, held, inbox)
+    } else {
+        on = again(desk, clock, mut held, inbox)
+        tell_before(desk, inbox)
     }
     let mut ears = ears(homes)
     let mut waiting: List[app.Ask] = []
@@ -850,7 +904,7 @@ fn lent(fs: Fs, path: Str, name: Str) -> Option[Str] {
 }
 
 fn is_search(a: app.Ask) -> Bool {
-    if let Search(_) = a { true } else { false }
+    if let Search(..) = a { true } else { false }
 }
 
 fn opens(a: app.Ask) -> Bool {
@@ -861,11 +915,10 @@ fn opens(a: app.Ask) -> Bool {
 }
 
 // So many lines are found at most: nobody reads more of them.
-fn enough_lines() -> Int { 5000 }
+fn enough_lines() -> Int { app.most_lines() }
 
 // Every file that has the text, some at a time.
-fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
-    let low = text.to_lower()
+fn search(fs: Fs, files: List[Str], text: Str, exact: Bool) -> List[find.Found] {
     let lines = atomic(0)
     group g {
         for some in files.chunks((files.len() / 16).max(16)) {
@@ -874,7 +927,7 @@ fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
                 for path in some {
                     if lines.get() > enough_lines() { break }
                     let Ok(data) = fs.read(path) else { continue }
-                    if let Some(f) = find.in_file(path, data.to_bytes(), low) {
+                    if let Some(f) = find.in_file(path, data.to_bytes(), text, exact) {
                         let _ = lines.add(f.lines.len())
                         out.push(f)
                     }
@@ -902,12 +955,13 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], swaps: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+    stood(d, inbox)
     Some(d)
 }
 
@@ -926,13 +980,127 @@ fn save(d: Desk, path: Str, text: Str, base: Option[Str], version: Int, inbox: C
 // Makes an empty file, and the folders it is in.
 fn create(d: Desk, path: Str) -> Result[(), Str] {
     if d.fs.exists(path) { return Err("{path} is there already") }
+    make_way(d, path)?
+    d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+}
+
+// Makes the folders that a file is to be in.
+fn make_way(d: Desk, path: Str) -> Result[(), Str] {
     let mut end = 0
     while let Some(i) = path.slice(end, path.len()).index_of("/") {
         let under = path.slice(0, end + i)
         if !d.fs.is_dir(under) { d.full.make_dir(under).map_error(|e| e.message())? }
         end = end + i + 1
     }
-    d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+    Ok(())
+}
+
+// What the folder has at a path, also a link that leads nowhere.
+fn entry(d: Desk, at: Str) -> Option[path.Item] {
+    let i = at.last_index_of("/") ?? -1
+    let name = at.slice(i + 1, at.len())
+    (path.items(d.fs, at.slice(0, i.max(0))) ?? []).find(|x| x.name == name)
+}
+
+fn bare(path: Str) -> Str { if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path } }
+
+// The first repository in a folder, by what it has for ".git": a folder, or a
+// file, which says where that is.
+fn inner(d: Desk, under: Str) -> Option[(Str, Bool)] {
+    for i in path.items(d.fs, under) ?? [] {
+        if i.name == ".git" { return Some((under, i.is_dir)) }
+        if i.is_dir && !i.is_link && let Some(x) = inner(d, "{under}/{i.name}") { return Some(x) }
+    }
+    None
+}
+
+// Has a file or a folder at another path. Nothing that is there is lost.
+fn move(d: Desk, from: Str, to: Str) -> Result[(), Str] {
+    let (from, to) = (bare(from), bare(to))
+    let Some(it) = entry(d, from) else { return Err("{from} is not there any more") }
+    // on a Mac the same name in other letters is the same file
+    if entry(d, to).is_some() || d.fs.exists(to) && from.to_lower() != to.to_lower() { return Err("{to} is there already") }
+    // these say in both places where the other is
+    if it.is_dir && !it.is_link && let Some((at, false)) = inner(d, from) { return Err("{at} is a worktree or a submodule, which git has to move") }
+    make_way(d, to)?
+    d.full.rename(from, to).map_error(|e| "{from} is not renamed: {e.message()}")
+}
+
+// Deletes a file or a folder with all that is in it. A link goes, not what it
+// leads to.
+fn remove(d: Desk, at: Str) -> Result[(), Str] {
+    let at = bare(at)
+    let Some(it) = entry(d, at) else { return Ok(()) }
+    if it.is_dir && !it.is_link {
+        if let Some((under, _)) = inner(d, at) { return Err("{under} is a repository of its own, which is not deleted here") }
+        return clear(d, at)
+    }
+    d.full.remove(at).map_error(|e| "{at} is not deleted: {e.message()}")
+}
+
+fn clear(d: Desk, at: Str) -> Result[(), Str] {
+    for i in path.items(d.fs, at).map_error(|e| "{at} is not deleted: {e.message()}")? {
+        let one = "{at}/{i.name}"
+        if i.is_dir && !i.is_link { clear(d, one)? } else { d.full.remove(one).map_error(|e| "{one} is not deleted: {e.message()}")? }
+    }
+    d.full.remove(at).map_error(|e| "{at} is not deleted: {e.message()}")
+}
+
+// Replaces a text in files, as they are now. Gives those that were written, in
+// how many places, and what went wrong.
+fn swap(mut d: Desk, what: Str, exact: Bool, other: Str, paths: List[Str], line: Int) -> (List[Str], Int, Str) {
+    let mut done: List[(Str, Str, Str)] = []
+    let mut times = 0
+    let mut why = ""
+    for path in paths {
+        let Ok(was) = d.fs.read(path) else { continue }
+        let (now, n) = find.replaced(was, what, exact, other, line)
+        if n == 0 { continue }
+        if let Err(e) = d.full.write(path, now) {
+            why = "{path} is not written: {e.message()}"
+            // the rest would fare no better
+            break
+        }
+        times = times + n
+        done.push((path, was, now))
+        if d.seen.contains(path) { d.seen[path] = stamp(d.fs, path) }
+    }
+    if done.len() > 0 { d.swaps = done }
+    (done.map(|x| x.0), times, why)
+}
+
+// Writes those files as they were before. One that is another by now stays so,
+// and is in the second list.
+fn swap_back(mut d: Desk) -> (List[Str], List[Str]) {
+    let mut done: List[Str] = []
+    let mut left: List[Str] = []
+    for (path, was, now) in d.swaps {
+        if d.fs.read(path) == Ok(now) && d.full.write(path, was).is_ok() { done.push(path) } else { left.push(path) }
+        if d.seen.contains(path) { d.seen[path] = stamp(d.fs, path) }
+    }
+    d.swaps = []
+    (done, left)
+}
+
+// Tells what is in folders of ignored files, where that is not what it was.
+fn peek(mut d: Desk, folders: List[Str], inbox: Chan[app.Msg]) {
+    let mut now: List[(Str, List[Str])] = []
+    for f in folders { now.push((f, git.inside(d.fs, f))) }
+    if now != d.peeks {
+        d.peeks = now
+        inbox.send(app.Msg.Peeked(now))
+    }
+}
+
+// Reads files again that were written since: those of a folder without a
+// repository, and ignored ones.
+fn look_again(mut d: Desk, inbox: Chan[app.Msg]) {
+    for (path, was) in d.seen.entries() {
+        let now = stamp(d.fs, path)
+        if now == was { continue }
+        d.seen[path] = now
+        if now != "" { inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])) }
+    }
 }
 
 pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
@@ -954,6 +1122,32 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
             return Ok(())
+        },
+        Swap_(what, exact, other, paths, line) => {
+            let (done, times, why) = swap(mut d, what, exact, other, paths, line)
+            inbox.send(app.Msg.Swapped(done, times, why))
+            return answer(mut d, app.Ask.Look, inbox)
+        },
+        SwapBack => {
+            let (done, left) = swap_back(mut d)
+            inbox.send(app.Msg.SwappedBack(done, left))
+            return answer(mut d, app.Ask.Look, inbox)
+        },
+        Stand(files, at) => {
+            stand(d, files, at)
+            return Ok(())
+        },
+        Move(from, to) => {
+            move(d, from, to)?
+            inbox.send(app.Msg.Moved(from, to))
+            return answer(mut d, app.Ask.Look, inbox)
+        },
+        Remove(path) => {
+            let done = remove(d, path)
+            if done.is_ok() { inbox.send(app.Msg.Removed(path)) }
+            // some of it may be gone also when not all is
+            let looked = answer(mut d, app.Ask.Look, inbox)
+            return if done.is_err() { done } else { looked }
         },
         Texts(path, names) => {
             inbox.send(app.Msg.Lent(path, names.map(|n| (n, lent(d.fs, path, n)))))
@@ -981,6 +1175,13 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             d.tend()
             // one that was written again, as LaTeX does, git may not tell of
             if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+            peek(mut d, d.peeks.map(|p| p.0), inbox)
+            // git tells of none of these
+            if d.repo.is_some() { look_again(mut d, inbox) }
+        },
+        Peek(folders) => {
+            peek(mut d, folders, inbox)
+            return Ok(())
         },
         WhoWrote(path, commit, was, text) => {
             let Some(r) = d.repo else { return Ok(()) }
@@ -994,26 +1195,22 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         },
         _ => {},
     }
-    if let Search(text) = ask {
+    if let Search(text, exact) = ask {
         let files = if d.repo.is_some() { d.told.map(|s| s.files) ?? [] } else { d.files }
-        inbox.send(app.Msg.Results(text, search(d.fs, files, text)))
+        inbox.send(app.Msg.Results(text, search(d.fs, files, text, exact)))
         return Ok(())
     }
     let Some(r) = d.repo else {
         match ask {
             Look => {
-                let files = git.files(d.fs)
+                let (files, ignored) = git.files(d.fs)
                 if d.told.is_none() || files != d.files {
                     d.files = files
                     inbox.send(app.Msg.FoundFiles(files))
-                    d.told = Some(git.nothing())
                 }
-                for (path, was) in d.seen.entries() {
-                    let now = stamp(d.fs, path)
-                    if now == was { continue }
-                    d.seen[path] = now
-                    if now != "" { inbox.send(app.Msg.Loaded(app.Target.Plain(path), [], [read(d.fs, path, None)])) }
-                }
+                if (d.told.map(|s| s.ignored) ?? []) != ignored { inbox.send(app.Msg.Dimmed(ignored)) }
+                d.told = Some({ git.nothing() with ignored: ignored })
+                look_again(mut d, inbox)
             },
             Read(path) => {
                 d.seen[path] = stamp(d.fs, path)
@@ -1076,6 +1273,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         if said != "" { inbox.send(app.Msg.Trouble(said)) }
         return Ok(())
     }
+    if let Read(path) = ask && d.told.map(|s| s.files.binary_search(path).is_none()) == Some(true) { d.seen[path] = stamp(d.fs, path) }
     let done = from(mut r, mut d.told, ask, inbox)
     if let Graph(n) = ask {
         d.tree = n
@@ -1315,6 +1513,79 @@ test "a folder without git is followed" (fs: virtual Fs, clock: virtual Clock) {
     let Loaded(Plain("a.txt"), _, [s]) = said[1] else { panic("not read again") }
     assert_eq(s.new.lines.len(), 1)
     assert_eq(said.len(), 2)
+}
+
+test "files and folders are renamed and deleted, and nothing else is" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for dir in ["a", "a/b", "sub", "sub/.git", "tree"] { assert(fs.make_dir(dir).is_ok()) }
+    for (path, text) in [("a/one", "1"), ("a/b/two", "2"), ("c", "3"), ("sub/.git/HEAD", "x"), ("tree/.git", "gitdir: x")] { assert(fs.write(path, text).is_ok()) }
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    assert_eq(answer(mut d, app.Ask.Move("a/", "n/m/"), inbox), Ok(()))
+    assert(heard(inbox).contains(app.Msg.Moved("a/", "n/m/")))
+    assert_eq((fs.read("n/m/b/two"), fs.exists("a")), (Ok("2"), false))
+    assert_eq(answer(mut d, app.Ask.Move("c", "n/m/one"), inbox), Err("n/m/one is there already"))
+    assert_eq(fs.read("n/m/one"), Ok("1"))
+    assert_eq(answer(mut d, app.Ask.Move("c", "C"), inbox), Ok(()))
+    assert_eq(fs.read("C"), Ok("3"))
+    assert(answer(mut d, app.Ask.Move("tree/", "wood/"), inbox).is_err())
+    assert(answer(mut d, app.Ask.Remove("sub/"), inbox).is_err())
+    assert(fs.exists("sub/.git/HEAD") && fs.exists("tree/.git"))
+    assert_eq(answer(mut d, app.Ask.Remove("n/m/"), inbox), Ok(()))
+    assert_eq((fs.exists("n/m"), fs.exists("n"), fs.exists("C")), (false, true, true))
+}
+
+test "what was open is kept in git's folder, for each worktree, and which of those was the last" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for dir in ["main", "main/.git", "main/.git/objects", "main/.git/refs", "main/.git/worktrees", "main/.git/worktrees/side", "side"] { assert(fs.make_dir(dir).is_ok()) }
+    for (path, text) in [("main/.git/HEAD", "ref: refs/heads/main\n"), ("main/a.txt", "a"), ("side/.git", "gitdir: /x/main/.git/worktrees/side\n"), ("main/.git/worktrees/side/HEAD", "ref: refs/heads/side\n"), ("main/.git/worktrees/side/commondir", "../..\n"), ("main/.git/worktrees/side/gitdir", "/x/side/.git\n")] { assert(fs.write(path, text).is_ok()) }
+    let held = ground.none().with("/x", fs)
+    let Some(d) = open(fs.under("main"), "/x/main", clock, held, inbox) else { panic("not open") }
+    let mut d = d
+    let stood = |all: List[app.Msg]| all.filter(|m| if let Stood(..) = m { true } else { false })
+    assert_eq(stood(heard(inbox)), [])
+    assert_eq(answer(mut d, app.Ask.Stand([("a.txt", 7)], 0), inbox), Ok(()))
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
+    assert(open(fs.under("side"), "/x/side", clock, held, inbox).is_some())
+    assert_eq(stood(heard(inbox)), [])
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/side")
+    // one that was removed is not gone to
+    assert(fs.remove("side/.git").is_ok())
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
+    assert(open(fs.under("main"), "/x/main", clock, held, inbox).is_some())
+    assert_eq(stood(heard(inbox)), [app.Msg.Stood([("a.txt", 7)], 0)])
+}
+
+test "a text is replaced in files, and back" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for (path, text) in [("a", "one two\nOne\n"), ("b", "none"), ("c", "x")] { assert(fs.write(path, text).is_ok()) }
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let _ = heard(inbox)
+    assert_eq(answer(mut d, app.Ask.Swap_("one", false, "1", ["a", "b", "c", "gone"], -1), inbox), Ok(()))
+    assert_eq(heard(inbox)[0], app.Msg.Swapped(["a", "b"], 3, ""))
+    assert_eq((fs.read("a"), fs.read("b"), fs.read("c")), (Ok("1 two\n1\n"), Ok("n1"), Ok("x")))
+    // what was changed since is not lost
+    assert(fs.write("b", "n1 more").is_ok())
+    assert_eq(answer(mut d, app.Ask.SwapBack, inbox), Ok(()))
+    assert_eq(heard(inbox)[0], app.Msg.SwappedBack(["a"], ["b"]))
+    assert_eq((fs.read("a"), fs.read("b")), (Ok("one two\nOne\n"), Ok("n1 more")))
+}
+
+test "ignored files are told of, and what is in their folders when that is asked for" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    assert(fs.write(".gitignore", "out/\n.env\n").is_ok() && fs.write(".env", "A=1").is_ok() && fs.make_dir("out").is_ok() && fs.make_dir("out/deep").is_ok() && fs.write("out/deep/x.o", "x").is_ok())
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let said = heard(inbox)
+    assert(said.contains(app.Msg.FoundFiles([".gitignore"])))
+    assert(said.contains(app.Msg.Dimmed([".env", "out/"])))
+    assert_eq(answer(mut d, app.Ask.Peek(["out/"]), inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.Peeked([("out/", ["out/deep/"])])])
+    // and what is new there is seen
+    assert(fs.write("out/y.o", "y").is_ok())
+    assert_eq(answer(mut d, app.Ask.Look, inbox), Ok(()))
+    assert_eq(heard(inbox), [app.Msg.Peeked([("out/", ["out/deep/", "out/y.o"])])])
 }
 
 test "when a remote is looked at, and what waits for it" (fs: virtual Fs, clock: virtual Clock) {
