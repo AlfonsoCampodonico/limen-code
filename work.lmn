@@ -1316,6 +1316,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             inbox.send(app.Msg.SwappedBack(done, left))
             return answer(mut d, app.Ask.Look, inbox)
         },
+        Tidy => {
+            inbox.send(app.Msg.Tidied)
+            return Ok(())
+        },
         Stand(files, at) => {
             stand(d, files, at)
             return Ok(())

@@ -627,6 +627,8 @@ pub enum Ask {
     Remove(Str),
     // the files that are to be open the next time
     Stand(List[(Str, Int)], Int),
+    // to say Tidied once all that was asked before is done
+    Tidy,
     // to the index and back
     Stage(List[git.Change]),
     Unstage(List[git.Change]),
@@ -931,6 +933,7 @@ pub enum Msg {
     Removed(Str),
     // which files were open the last time, where in each, and the one shown
     Stood(List[(Str, Int)], Int),
+    Tidied,
     // a commit's first letters and its title
     Committed(Str, Str),
     Nameless(Commit),
@@ -1666,8 +1669,9 @@ fn inked(marks: Map[Str, Str], path: Str, p: ui.Place) -> ui.Place {
     }
 }
 
-// One that git ignores is there, and no more.
-fn dimmed(yes: Bool, p: ui.Place) -> ui.Place { if yes { ui.Inked(ui.Faint, p) } else { p } }
+// One that git ignores is there, and no more. The others' icons are faint
+// already on a Mac.
+fn dimmed(yes: Bool, p: ui.Place) -> ui.Place { if yes { ui.Inked(ui.Sheer(ui.Grey, 0.55), p) } else { p } }
 
 // The entries of one folder, whose files are `from` to `to` in the list:
 // folders first, then files. `dim` is whether it is ignored.
@@ -3454,12 +3458,20 @@ fn in_sight(h: Float, o: Over) -> Int {
     ((h - 60.0) / (pick_tall() + if o.title == "" { 0.0 } else { 6.0 })).to_int().max(1).min(12).min(o.list.len())
 }
 
+// A question may come from the sidebar, which has the keys then. macOS gives
+// them to a field as it comes, so there is one, out of sight. Only one of the
+// other kind is a new one where the terminal's was.
+fn question_field(a: App) -> ui.Edit {
+    { ui.edit(-8.0, 0.0, 2.0, 16.0, "", 0, 0) with bezel: a.low && a.typing, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab"] }
+}
+
 fn field(a: App) -> Option[ui.Edit] {
     if aside_types(a) { return field(lifted(a)).map(|e| { e with x: e.x + a.window.0 - aside_room(a), y: e.y + head() }) }
     if types_in_shell(a) { return shell_field(a) }
     if a.over.is_none() { return box_field(a) }
     let o = a.over?
-    if !o.typing || o.title != "" { return None }
+    if o.title != "" { return Some(question_field(a)) }
+    if !o.typing { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - beside_field() }
     if let Some(s) = o.swap && s.typing {
@@ -4253,6 +4265,8 @@ fn replace_all(mut a: App) {
     a.tabs[a.at].kept = true
     a.said = "Replaced {if times == 1 { "1 match" } else { "{times:,} matches" }}{if files > 1 { " in {many(files, "file")}" } else { "" }}"
     match_again(mut a)
+    // the text has the keys, so that Undo is about it and not about the field
+    if let Some(o) = a.over { a.over = Some({ o with typing: false }) }
 }
 
 fn matches(t: Tab, low: Str, exact: Bool) -> List[Match] {
@@ -4277,6 +4291,8 @@ fn match_again(mut a: App) {
         (Some(o), Some(t)) if !o.picks => matches(t, o.text, a.exact),
         _ => [],
     }
+    // what was there before can't be replaced, and is not counted then
+    if a.over.flat_map(|o| o.swap).is_some() { a.matches = a.matches.filter(|m| !m.old) }
     if let Some(o) = a.over && !o.picks { a.over = Some({ o with at: o.at.min(a.matches.len() - 1).max(0) }) }
 }
 
@@ -5703,6 +5719,8 @@ fn hear(mut a: App, what: ui.Input) {
     if shell_hears(mut a, what) { return }
     if let Some(o) = a.over {
         match what {
+            // a question has no text
+            ui.Edited(..) if o.title != "" => { return },
             ui.Edited(text, from, to) => {
                 if let Some(s) = o.swap && s.typing {
                     a.over = Some({ o with swap: Some({ s with text: text, from: from, to: to }) })
@@ -5845,6 +5863,14 @@ fn keep_standing(mut a: App, now_and_then: Bool) {
     a.stood = now
     // before the rest, which has the last word
     a.asks = [Stand(now.0, now.1)] + a.asks
+}
+
+// What is to be kept as the window goes.
+pub fn at_the_end(self: App) -> List[Ask] {
+    let mut a = self
+    a.asks = []
+    keep_standing(mut a, true)
+    if a.asks.is_empty() { [] } else { a.asks + [Tidy] }
 }
 
 // Opens the files that were open the last time, unless there is more to see.
@@ -6702,6 +6728,7 @@ fn act_on(mut a: App, m: Msg) {
         RemoveIt(path) => a.asks.push(Remove(path)),
         Removed(path) => removed(mut a, path),
         Stood(files, at) => stand_again(mut a, files, at),
+        Tidied => {},
         Created(path) => {
             visit(mut a, path, None)
             if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
@@ -7605,6 +7632,7 @@ fn aside_hears(mut a: App, what: ui.Input) -> Bool {
 fn pane_hears(mut a: App, what: ui.Input) {
     if let Some(o) = a.over {
         match what {
+            ui.Edited(..) if o.title != "" => { return },
             ui.Edited(text, from, to) => {
                 if text != o.text { ask_for(mut a, o.what, text) }
                 if let Some(p) = a.over { a.over = Some({ p with from: from, to: to }) }
@@ -8630,10 +8658,12 @@ test "the files that were open are open again" {
     let text = "a\nb\nc\nd\n".to_bytes()
     t.tell(Loaded(Plain("b.yaml"), [], [doc.live("b.yaml", "b.yaml", "", text, text)]))
     assert_eq(standing_at(t.state), ([("src/a.go", 0), ("b.yaml", 2)], 1))
-    // where the caret is is only kept now and then
+    // where the caret is is only kept now and then, and at the end
     let n = t.state.asks.len()
+    assert_eq(t.state.at_the_end(), [])
     hears(mut t, ui.Pressed("Down", no_keys()))
     assert_eq(t.state.asks.len(), n)
+    assert_eq(t.state.at_the_end(), [Stand([("src/a.go", 0), ("b.yaml", 3)], 1), Tidy])
     t.tell(Now(60))
     assert_eq(t.state.asks.first(), Some(Stand([("src/a.go", 0), ("b.yaml", 3)], 1)))
     // and what the user opened first stays in front
@@ -8676,6 +8706,18 @@ test "find goes from match to match, also into what is folded" {
     assert_eq(t.state.matches.len(), 0)
 }
 
+test "a question has the keys, wherever they were" {
+    let mut t = opened()
+    t.state.over = Some(question("Go?", [("Go", All([]))]))
+    let f = field(t.state) ?? panic("no field")
+    assert(f.x + f.width < 0.0 && f.takes.contains("Escape") && f.takes.contains("Enter"))
+    // what is typed is no answer
+    hears(mut t, ui.Edited("x", 1, 1))
+    assert(t.state.over.is_some())
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert(t.state.over.is_none() && field(t.state).is_none())
+}
+
 test "what is found is replaced, one by one or all at once" {
     let mut t = writes("Name name\nother\nname")
     let types = |mut t: ui.Trial[App, Msg], s: Str| hears(mut t, ui.Edited(s, s.len(), s.len()))
@@ -8699,6 +8741,9 @@ test "what is found is replaced, one by one or all at once" {
     assert_eq(t.state.matches.len(), 2)
     hears(mut t, ui.Clicked(finds() + 7))
     assert_eq(written(t.state), "Name my name|other|my name")
+    // then the text has the keys, for Undo
+    assert(field(t.state).is_none() && t.state.over.is_some())
+    assert(t.state.matches.all(|m| !m.old))
     assert(!is_free(t.state, Match { section: 0, old: true, line: 0, from: 0, to: 1 }))
 }
 

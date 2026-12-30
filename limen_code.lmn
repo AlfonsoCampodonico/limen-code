@@ -57,7 +57,17 @@ fn main(root: Root) -> Result[(), IoError] {
             match left {
                 Ok(s) => {
                     // closed with something that is not saved, it comes back to ask
-                    if !s.has_unsaved() { break }
+                    if !s.has_unsaved() {
+                        let last = s.at_the_end()
+                        for ask in last { asks.send(ask) }
+                        // the window is gone, and what still works is not waited for
+                        if last.len() > 0 {
+                            let _ = group w until root.clock.after(400ms) {
+                                while let Some(m) = inbox.recv() { if let Tidied = m { break } }
+                            }
+                        }
+                        break
+                    }
                     state = s.asked_to_leave()
                 },
                 Err(e) => {
