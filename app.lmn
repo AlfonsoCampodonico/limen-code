@@ -4,6 +4,7 @@
 use agents
 use book
 use chat
+use clue
 use diff
 use doc
 use edit
@@ -267,8 +268,73 @@ pub struct App {
     wheel: Float,
     // where the pointer was when the wheel last turned
     wheel_at: Option[(Float, Float)],
+    // what language servers know of the code
+    wits: Wits,
     // what the worker is to do, in order
     pub asks: List[Ask],
+}
+
+// The language servers (clue.lmn), and what was asked of them.
+struct Wits {
+    // those that are on this computer, and the folders in which they may start
+    all: List[Str],
+    trusted: List[Str],
+    // how many there were, and those that run or ran, one for each language
+    ever: Int,
+    servers: List[clue.Server],
+    // whether a text may be another than they have, which file was in sight and
+    // how many tabs there were when that was last seen to, and whether files on
+    // the disk may be others
+    stale: Bool,
+    seen: (Str, Int),
+    moved: Bool,
+    // what to do once one is ready
+    next: List[Msg],
+    // where the caret was when something was asked: an answer that comes when
+    // it is elsewhere is not wanted any more
+    asked: Option[(Str, (Int, Int))],
+    // the names that can come at the caret, and those that were asked for
+    menu: Option[Menu],
+    hopes: Option[Menu],
+    // the file, as it was when a name was taken that can have more with it
+    due: Option[(Str, List[Str])],
+    // what is said about the name under the caret, line by line, and whether
+    // each is code
+    card: List[(Bool, Str)],
+    // how much is wrong in all files
+    wrong: Int,
+    // where the caret was before it was taken elsewhere, and which of those it
+    // is back at: past the last it is at none
+    trail: List[Stop],
+    back: Int,
+}
+
+struct Stop {
+    of: Target,
+    path: Str,
+    line: Int,
+    at: Int,
+}
+
+// Names to take in place of a word that is typed.
+struct Menu {
+    server: Int,
+    // the file, the line with its text and the byte that the caret was at when
+    // they were asked for, and the one where the word begins
+    path: Str,
+    line: Int,
+    text: Str,
+    at: Int,
+    word: Int,
+    // whether it was asked for by name, and whether there are others once more
+    // is typed
+    wanted: Bool,
+    more: Bool,
+    all: List[clue.Name],
+    // those that go with what is typed, with the letters that are
+    list: List[(clue.Name, List[Int])],
+    pick: Int,
+    top: Int,
 }
 
 // How a Markdown file is shown.
@@ -364,6 +430,10 @@ enum What {
     Replying(Int, Int),
     // what a review ends with: "APPROVE", "REQUEST_CHANGES" or "COMMENT"
     Verdict(Int, Str),
+    // places in files, the names in the one that is shown, and what is wrong
+    Spots(List[clue.Spot]),
+    Outline(Str, List[clue.Symbol]),
+    Wrongs,
 }
 
 struct Choice {
@@ -409,6 +479,8 @@ pub enum Target {
     PartOf(Str, Str),
     // a file as it is
     Plain(Str),
+    // one outside the folder, by its whole path, that a language server named
+    Far(Str),
     // the commits of every branch, as a tree
     Tree,
     // what an agent and its user said, by the session's name
@@ -531,7 +603,24 @@ pub struct Beginning {
     pub trusted: Bool,
 }
 
+// What a language server is to do, or the program that starts them.
+pub enum ToServer {
+    // of no server: which there are, and that they may start in a folder, or no
+    // longer, unless that is ""
+    Census(Str, Bool),
+    // which one, in a folder
+    Launch(Str, Str),
+    Utter(json.Value),
+    // the files it is to know of, as they are on the disk
+    Compass(List[Str]),
+    // the text of a file that it named
+    Fetch(Str),
+    Quit,
+}
+
 pub enum Ask {
+    // nor is this one
+    Speak(Int, ToServer),
     // these two are not to wait for the others
     Session(Int, ToChat),
     Shell(Int, ToShell),
@@ -909,6 +998,30 @@ pub enum Msg {
     // how much would be lost with a worktree
     Dirty(Str, Int),
     Trouble(Str),
+    // which language servers there are, and the folders in which they may start;
+    // what one said, and that it has ended, with why
+    Servers(List[Str], List[Str]),
+    Spoke(Int, json.Value),
+    Fell(Int, Str),
+    // that they may start here, or not, with what is to be done then; asks for
+    // that, and has one start again
+    Serve(Bool, List[Msg]),
+    AskServe,
+    Restart(Str),
+    // what they are asked about the name under the caret, or the file
+    Define,
+    Refer,
+    Inform,
+    ToOutline,
+    // the names that can come at the caret, and one of them
+    Suggest,
+    Accept(Int),
+    // what is wrong: all of it, or the next in this file
+    ListWrongs,
+    ToWrong(Int),
+    ToSpot(clue.Spot),
+    // to where the caret was before
+    Retrace(Bool),
 }
 
 pub fn first() -> App {
@@ -1052,8 +1165,13 @@ pub fn first() -> App {
         later: "",
         wheel: 0.0,
         wheel_at: None,
+        wits: no_wits(),
         asks: [],
     }
+}
+
+fn no_wits() -> Wits {
+    Wits { all: [], trusted: [], ever: 0, servers: [], stale: false, seen: ("", 0), moved: false, next: [], asked: None, menu: None, hopes: None, due: None, card: [], wrong: 0, trail: [], back: 0 }
 }
 
 // How many commits come at a time.
@@ -1655,7 +1773,7 @@ fn title(a: App, t: Target) -> Str {
         Pull(n) => "#{n}{a.reads.get(n).map(|r| " {r.0.pull.title}") ?? ""}",
         PartOf(id, path) => "{base(path)} ({versus.called(versus.read(id).map(|v| v.other) ?? id)})",
         Torn(path) => "{base(path)} (Conflicts)",
-        Plain(path) => base(path),
+        Plain(path) | Far(path) => base(path),
         Tree => "Git Graph",
         Talk(kind, _) => agent_of(a, t).map(|x| x.title) ?? agents.called(kind),
         Chat(n) => chat_of(a, n).map(|c| c.called()) ?? "Session",
@@ -1726,7 +1844,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
                 usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)),
                 usable(free_section(a).is_some() && !aside_types(a), ui.Item("Paste", "V", PasteHere)),
                 ui.Line,
-            ] + to_agent + [
+            ] + (if code_kind(a).is_some() { [ui.Item("Go to Definition", "", Define), ui.Item("Find References", "", Refer), ui.Item("Show Info", "", Inform), ui.Line] } else { [] }) + to_agent + [
                 ui.Item("Open File", "", OpenFile),
                 ui.Item("Show All Lines", "", Unfold),
                 ui.Line,
@@ -2073,6 +2191,8 @@ fn status(a: App) -> Str {
     if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
     let i = if t.sections.is_empty() { 0 } else { section_of(a, t) }
     let Some(s) = t.sections.get(i) else { return "No changes" }
+    if let Some(p) = problem_here(a) { return "{if p.from_whom == "" { "" } else { "{p.from_whom}: " }}{p.text.replace("\n", " ")}" }
+    if let Far(path) = t.of { return at_home(path) }
     if let Some(c) = caret_commit(a) { return c.map(|c| "{c.author}, {day(c)}: {c.title}") ?? "This line is not committed yet" }
     if let Some((_, x)) = shelf_of(a) {
         return if x.both.is_some() { "{s.path}, {x.summary()}" } else { s.path }
@@ -2135,6 +2255,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let prompts = keys && a.low && a.shells.get(a.shell).map(|s| !s.term.is_full()) ?? false
     let torn = conflict_here(a).is_some()
     let lined = lines_here(a).is_some()
+    let coded = keys && code_kind(a).is_some()
     // another computer can be asked
     let away = a.helped && a.remotes.len() > 0 && a.doing == ""
     let over = if a.busy == "" { "" } else { " {named(a.busy)}" }
@@ -2179,6 +2300,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Replace", "alt+F", can_replace(a), Replace),
             tick("Match Case", "alt+C", a.exact, Exact),
             line,
+            c("Complete Name", "I", free && code_kind(a).is_some(), Suggest),
+            line,
             c("Find in Files", "shift+F", folder, SearchAll),
             c("Replace in Files…", "", can_swap(a), ReplaceInFiles),
             c("Undo Replace in Files", "", a.swapped > 0, UnReplace),
@@ -2208,6 +2331,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             tick("Show as Page", "shift+V", paged(a) == Page, AsPage(true)),
             tick("Page Beside Text", "alt+V", paged(a) == Both, AsPage(false)),
+            line,
+            Command { title: "Code Intelligence", keys: "", on: a.helped && a.path != "", ticked: Some(serves(a)), does: Some(Serve(!serves(a), [])) },
             line,
             c("Zoom In", "=", true, Larger),
             c("Zoom Out", "-", true, Smaller),
@@ -2297,7 +2422,18 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Close Terminal", "", a.low && a.shells.len() > 0, CloseTerminal(a.shell)),
         ]),
         ("Go", [
+            c("Back", "alt+[", a.wits.back > 0, Retrace(true)),
+            c("Forward", "alt+]", a.wits.back + 1 < a.wits.trail.len(), Retrace(false)),
+            line,
             c("Go to Line…", "=:", tab, Quick(":")),
+            c("Go to Name in File…", "shift+O", coded, ToOutline),
+            c("Go to Definition", "=F12", coded, Define),
+            c("Find References", "=⇧F12", coded, Refer),
+            c("Show Info", "alt+I", coded, Inform),
+            line,
+            c("Next Problem", "=F8", a.wits.wrong > 0, ToWrong(1)),
+            c("Previous Problem", "=⇧F8", a.wits.wrong > 0, ToWrong(-1)),
+            c("Problems…", "", a.wits.wrong > 0, ListWrongs),
             line,
             c("Next Change", "]", tab || dirt(a) > 0, Next),
             c("Previous Change", "[", tab || dirt(a) > 0, Before),
@@ -2345,7 +2481,7 @@ fn this_file(a: App) -> Str {
     match t.of {
         Work(path, _) | PartOf(_, path) | Plain(path) | Torn(path) => path,
         // a resource is no file
-        Talk(..) | Chat(_) | Pull(_) | Rendered(..) => "",
+        Talk(..) | Chat(_) | Pull(_) | Rendered(..) | Far(_) => "",
         _ => if t.sections.is_empty() { "" } else { t.sections[section_of(a, t)].path },
     }
 }
@@ -2355,7 +2491,7 @@ fn this_file(a: App) -> Str {
 // Whether a tab is of one text, with no older one beside it.
 fn is_single(of: Target) -> Bool {
     match of {
-        Plain(_) | Talk(..) | Chat(_) | Pull(_) | Letter(_) => true,
+        Plain(_) | Far(_) | Talk(..) | Chat(_) | Pull(_) | Letter(_) => true,
         _ => false,
     }
 }
@@ -2802,6 +2938,7 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     } else {
         (counted(a, t), Next)
     }].filter(|w| w.0 != "")
+    if let Some(w) = server_word(a) { words.push(w) }
     let path = this_file(a)
     if path != "" { words.push((paint.name(path), Quick(">"))) }
     // where the tabs are not there to show it
@@ -2931,10 +3068,20 @@ pub fn controls(a: App) -> List[ui.Control] {
         let (w, h) = a.area
         out.push(ui.control(reviews(), ui.Main, w / 2.0 - 75.0, empty_top(h) + 50.0, 150.0, 28.0, "Review Changes"))
     }
+    if let Some(b) = wits_box(a) { out = clear_of(out, b) }
     over_controls(a, mut out)
     if !aside_shown(a) { return out }
     let edge = a.window.0 - aside_room(a)
     out + pane_controls(lifted(a)).map(|c| { c with id: outer(c.id), x: c.x + edge })
+}
+
+// Those that are not under a box.
+fn clear_of(some: List[ui.Control], box: (Float, Float, Float, Float)) -> List[ui.Control] {
+    let (left, top, wide, tall) = box
+    let is_act = |c: ui.Control| c.id == acts() || c.id == acts() + 1
+    let out = some.filter(|c| c.x >= left + wide || c.x + c.width <= left || c.y >= top + tall || c.y + c.height <= top)
+    // Stage and Discard are there together or not at all
+    if some.count(is_act) == 2 && out.count(is_act) == 1 { out.filter(|c| !is_act(c)) } else { out }
 }
 
 fn over_controls(a: App, mut out: List[ui.Control]) {
@@ -2942,10 +3089,7 @@ fn over_controls(a: App, mut out: List[ui.Control]) {
     let Some(o) = a.over else { return }
     // what stands over the text hides what is under it
     let (left, top, wide, tall) = over_box(a, o)
-    let both = out.count(|c| c.id == acts() || c.id == acts() + 1) == 2
-    out = out.filter(|c| c.x >= left + wide || c.x + c.width <= left || c.y >= top + tall || c.y + c.height <= top)
-    // Stage and Discard are there together or not at all
-    if both && out.count(|c| c.id == acts() || c.id == acts() + 1) == 1 { out = out.filter(|c| c.id != acts() && c.id != acts() + 1) }
+    out = clear_of(out, (left, top, wide, tall))
     if o.title != "" {
         for r in 0..<in_sight(a.area.1, o) {
             let i = o.top + r
@@ -3068,6 +3212,7 @@ pub fn board(a: App) -> List[ui.Shape] {
         None => nothing_open(a),
     }
     if paged(a) != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
+    draw_wits(a, mut out)
     draw_shells(a, mut out)
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
@@ -3381,21 +3526,13 @@ fn field(a: App) -> Option[ui.Edit] {
     if let Some(s) = o.swap && s.typing {
         return Some({ ui.edit(x + 8.0, y + 40.0, room, 24.0, s.text, s.from, s.to) with bezel: true, hint: "Replace with", takes: ["Up", "Down", "Enter", "Escape", "Tab", "F7"] })
     }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else if let Manifests(of) = o.what { "A chart or a kustomization{if of == "" { "" } else { ", as {versus.read(of).map(|v| v.title()) ?? "{if of.starts_with("#") { of } else { versus.called(of) }} has it"}" }}" } else if o.what == Values { "Files of values, the last one wins" } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else if let Manifests(of) = o.what { "A chart or a kustomization{if of == "" { "" } else { ", as {versus.read(of).map(|v| v.title()) ?? "{if of.starts_with("#") { of } else { versus.called(of) }} has it"}" }}" } else if o.what == Values { "Files of values, the last one wins" } else if let Spots(_) = o.what { "Places by file" } else if let Outline(..) = o.what { "Names in this file" } else if o.what == Wrongs { "Problems by what they say" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
 fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
     let (x, y, wide, tall) = over_box(a, o)
-    // a line around it, and a ground a little off the text's
-    // many faint ones, so that no step is seen where one ends
-    for i in 0..<10 {
-        let by = i.to_float() + 1.0
-        out.push(native.round(x - by, y - by + 3.0, wide + by * 2.0, tall + by * 2.0, 10.0 + by, ui.Sheer(ui.Rgb(0, 0, 0), 0.014)))
-    }
-    out.push(native.round(x, y, wide, tall, 10.0, ui.Paper))
-    out.push(native.round(x, y, wide, tall, 10.0, ui.Sheer(ui.Grey, 0.12)))
-    out.push(native.edge(x, y, wide, tall, 10.0, 1.0, ui.Sheer(ui.Grey, 0.45)))
+    raised(x, y, wide, tall, mut out)
     if o.title != "" {
         out.push(ui.Within(x, y, wide, 38.0, [ui.Lettered(x + 12.0, y + 20.0, o.title, 13.0, true, false, ui.Beside, ui.Plain)]))
         draw_picks(a, o, mut out)
@@ -3407,6 +3544,19 @@ fn draw_over(a: App, o: Over, mut out: List[ui.Shape]) {
         return
     }
     draw_picks(a, o, mut out)
+}
+
+// The ground of what stands over the text.
+fn raised(x: Float, y: Float, wide: Float, tall: Float, mut out: List[ui.Shape]) {
+    // a line around it, and a ground a little off the text's
+    // many faint ones, so that no step is seen where one ends
+    for i in 0..<10 {
+        let by = i.to_float() + 1.0
+        out.push(native.round(x - by, y - by + 3.0, wide + by * 2.0, tall + by * 2.0, 10.0 + by, ui.Sheer(ui.Rgb(0, 0, 0), 0.014)))
+    }
+    out.push(native.round(x, y, wide, tall, 10.0, ui.Paper))
+    out.push(native.round(x, y, wide, tall, 10.0, ui.Sheer(ui.Grey, 0.12)))
+    out.push(native.edge(x, y, wide, tall, 10.0, 1.0, ui.Sheer(ui.Grey, 0.45)))
 }
 
 fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
@@ -3423,7 +3573,7 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         let room = wide - 24.0 - (if c.note == "" { 0.0 } else { across(a, c.note, 12.0) + 12.0 })
         // a path's folder is fainter than its name
         // a question's answers are no paths
-        let name = if o.title != "" { 0 } else { (c.text.last_index_of("/") ?? -1) + 1 }
+        let name = if o.title != "" || !has_paths(o.what) { 0 } else { (c.text.last_index_of("/") ?? -1) + 1 }
         let mut words: List[ui.Shape] = []
         let left = x + 12.0
         words.push(ui.Words(left, middle, c.text.slice(0, name), 13.0, ui.Beside, ui.Faint))
@@ -3434,6 +3584,14 @@ fn draw_picks(a: App, o: Over, mut out: List[ui.Shape]) {
         }
         out.push(ui.Within(x, top, greater(room, 0.0), pick_tall(), words))
         if c.note != "" { out.push(ui.Words(x + wide - 12.0, middle, c.note, 12.0, ui.Before, ui.Faint)) }
+    }
+}
+
+// Whether its picks can be paths.
+fn has_paths(what: What) -> Bool {
+    match what {
+        Outline(..) | Wrongs => false,
+        _ => true,
     }
 }
 
@@ -3464,6 +3622,9 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
     let line = text.trim()
     match what {
         Any => choices(a, text),
+        Spots(some) => spot_picks(a, some, line),
+        Outline(path, some) => outline_picks(path, some, line),
+        Wrongs => wrong_picks(a, line),
         Title(rest) => {
             if line == "" {
                 return [said("Type another message for the last commit")]
@@ -4060,6 +4221,7 @@ fn shows_text(mut a: App, path: Str, lines: List[Str]) {
         }
         if touched { refit(mut a, j, { old with look: a.tabs[j].look }) }
     }
+    a.wits.stale = true
     if let Some(o) = a.over && !o.picks { match_again(mut a) }
 }
 
@@ -4295,6 +4457,7 @@ fn shapes(a: App, t: Tab) -> List[ui.Shape] {
         inside.push(ui.Placed(0.0, (k * draw.batch()).to_float() * f.tall - t.top, p))
     }
     marked(a, f, t, mut inside)
+    draw_wrongs(a, f, t, mut inside)
     if let Some(s) = t.selected { chosen(f, t, s, mut inside) }
     // the change that is looked at has a mark at its edge
     if !t.look.only && let Some(i) = block_here(t) {
@@ -4611,6 +4774,13 @@ fn go_to(mut a: App, of: Target) {
         Made(id) if a.touched.contains(id) => Load(of, a.touched[id]),
         Made(_) => Follow(a.followed.0, pull_of(of), false),
         PartOf(id, path) => Load(of, done_to(a, id, path)),
+        Far(path) => match a.wits.servers.find(|s| s.state == clue.State.Ready) {
+            Some(s) => Speak(s.id, Fetch(path)),
+            None => {
+                a.trouble = "{path} is outside this folder, and no language server runs that could show it"
+                return
+            },
+        },
         _ => Load(of, current(a, of)),
     }
     open(mut a, of, ask)
@@ -5295,7 +5465,7 @@ fn under(a: App, t: Tab, old: Bool, x: Float, y: Float) -> (Int, Int) {
     place_at(t, row, column, old, !f.split)
 }
 
-fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
+fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool, command: Bool) {
     let t = a.tabs[a.at]
     if t.rows.rows.is_empty() { return }
     let f = frame(a, t)
@@ -5363,6 +5533,10 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
                 } else {
                     Some(Selected { old: old, from: to, to: to })
                 },
+            }
+            if command && times == 1 && !shift {
+                a.drag = Nothing
+                act_on(mut a, Define)
             }
         },
         None => { a.tabs[a.at].selected = None },
@@ -5570,8 +5744,15 @@ fn key(mut a: App, k: Str, held: ui.Held) {
     let t = a.tabs[a.at]
     let f = frame(a, t)
     let screen = f.height - f.tall * 2.0
-    if free_section(a).is_some() && types(mut a, k, held) { return }
+    if menu_key(mut a, k, held) { return }
+    if free_section(a).is_some() && types(mut a, k, held) {
+        after_key(mut a, k, held)
+        return
+    }
     match k {
+        "Escape" if held.alt => act_on(mut a, Suggest),
+        "F12" => act_on(mut a, if held.shift { Refer } else { Define }),
+        "F8" => act_on(mut a, ToWrong(if held.shift { -1 } else { 1 })),
         "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Home" | "End" => move_caret(mut a, k, held),
         "Tab" => tab_by(mut a, if held.shift { -1 } else { 1 }),
         "F5" if held.alt => next_change(mut a, if held.shift { -1 } else { 1 }),
@@ -5608,6 +5789,7 @@ fn hear(mut a: App, what: ui.Input) {
         a.wheel_at = Some((x, y))
         return
     }
+    if wits_hear(mut a, what) { return }
     if aside_hears(mut a, what) { return }
     if shell_hears(mut a, what) { return }
     if let Some(o) = a.over {
@@ -5675,7 +5857,7 @@ fn hear(mut a: App, what: ui.Input) {
         },
         ui.Down(x, y, times, held) => {
             a.goal = -1
-            down(mut a, x, y, times, held.shift)
+            down(mut a, x, y, times, held.shift, held.command)
         },
         // the menu is about the line under the pointer, or about what is
         // selected, if that is there
@@ -5804,6 +5986,7 @@ fn found(mut a: App, s: git.Status) {
     a.message = s.message
     a.up = s.up
     a.remotes = s.remotes
+    a.wits.moved = true
     if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
@@ -5844,6 +6027,7 @@ fn put(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sectio
     // the tab may be gone by now
     let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) else { return }
     let i = p.0
+    a.wits.stale = true
     let anew = a.tabs[i].loaded
     if anew && a.tabs[i].sections.len() != sections.len() {
         a.tabs[i].look.open = map()
@@ -5897,9 +6081,12 @@ pub fn step(mut a: App, m: Msg) {
         a.nudged = if let To(_) = p.1 { false } else { true }
         if a.nudged { a.nudges = a.nudges + 1 }
     }
+    let stood = stop_here(a)
     act_on(mut a, m)
+    if jumps(m) { leave_stop(mut a, stood) }
     let now = a.tabs.get(a.at).map(|t| t.of)
     if now != was {
+        a.wits.card = []
         unfold_to(mut a)
         // one that was read while another was shown goes to its place now
         if let Some(t) = a.tabs.get(a.at) && t.loaded && t.land.is_none() && let Some(place) = t.wanted {
@@ -5910,7 +6097,7 @@ pub fn step(mut a: App, m: Msg) {
     keep_standing(mut a, if let Now(_) = m { true } else { false })
     // what only moves the text leaves the sidebar as it is
     let still = match m {
-        In(_) => now == was && a.tabs.len() == tabs,
+        In(_) | Spoke(..) => now == was && a.tabs.len() == tabs,
         _ => false,
     }
     watch(mut a)
@@ -5923,6 +6110,7 @@ pub fn step(mut a: App, m: Msg) {
         _ => now == was,
     }
     if !same || a.over.is_none() && a.matches.len() > 0 { match_again(mut a) }
+    mind(mut a)
     fit(mut a)
     prepare(mut a)
     prepare_shells(mut a)
@@ -6144,7 +6332,10 @@ fn act_on(mut a: App, m: Msg) {
             a.lacks = lacks
             a.met = true
         },
-        Helped(yes) => { a.helped = yes },
+        Helped(yes) => {
+            a.helped = yes
+            if yes { a.asks.push(Speak(0, Census("", false))) }
+        },
         Notifies => { a.notifies = !a.notifies },
         GoOn(kind, id) => go_on(mut a, kind, id),
         NewChat => new_chat(mut a, a.talker),
@@ -6541,6 +6732,8 @@ fn act_on(mut a: App, m: Msg) {
                 d.keep(version, text)
                 a.drafts[path] = d
             }
+            for i in 0..<a.wits.servers.len() { utter(mut a, i, a.wits.servers[i].saved(whole_path(a, path))) }
+            a.wits.moved = true
             if let Some((paths, next)) = a.after && !paths.any(|p| is_dirty(a, p)) {
                 a.after = None
                 act_on(mut a, next)
@@ -6608,7 +6801,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, talker: a.talker, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_blinks: a.aside_blinks, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + a.wits.servers.map(|s| Speak(s.id, Quit)) + if a.quiet { [Quiet(true)] } else { [] }, wits: { no_wits() with all: a.wits.all, trusted: a.wits.trusted, ever: a.wits.ever }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, talker: a.talker, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_blinks: a.aside_blinks, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -6617,6 +6810,7 @@ fn act_on(mut a: App, m: Msg) {
         Found(s) => found(mut a, s),
         FoundFiles(files) => {
             a.files = files
+            a.wits.moved = true
             put_together(mut a)
             if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
             resume(mut a)
@@ -6867,6 +7061,50 @@ fn act_on(mut a: App, m: Msg) {
             }
         },
         Loaded(of, from, sections) => loaded(mut a, of, from, sections),
+        Servers(all, trusted) => {
+            a.wits.all = all
+            a.wits.trusted = trusted
+            a.wits.stale = true
+        },
+        Spoke(id, v) => spoke(mut a, id, v),
+        Fell(id, why) => if let Some(i) = a.wits.servers.with_index().find(|s| s.1.id == id).map(|s| s.0) {
+            let s = a.wits.servers[i]
+            a.wits.servers[i] = { clue.new(id, s.kind, a.path, json.Value.Null) with state: clue.State.Gone(why) }
+            a.wits.next = []
+            a.trouble = why
+            count_wrongs(mut a)
+        },
+        Serve(yes, next) => {
+            a.asks.push(Speak(0, Census(a.path, yes)))
+            a.wits.next = next
+            if !yes {
+                for s in a.wits.servers { a.asks.push(Speak(s.id, Quit)) }
+                a.wits = { no_wits() with all: a.wits.all, trusted: a.wits.trusted.filter(|p| p != a.path), ever: a.wits.ever, trail: a.wits.trail, back: a.wits.back }
+            }
+        },
+        AskServe => if let Some(k) = code_kind(a) {
+            match server_of(a, k).map(|i| a.wits.servers[i]) {
+                None => { a.over = Some(ask_to_start(a, k, [])) },
+                Some(s) => match s.state {
+                    Gone(why) => { a.over = Some(told("{k.program} has stopped", [("Start It Again", Restart(k.name)), ("Cancel", All([]))], why)) },
+                    _ => { a.said = busy_words(s) },
+                },
+            }
+        },
+        Restart(name) => {
+            a.wits.servers = a.wits.servers.filter(|s| s.kind.name != name)
+            a.wits.stale = true
+        },
+        Define => ask_about(mut a, clue.Want.Definition, m),
+        Refer => ask_about(mut a, clue.Want.References, m),
+        Inform => ask_about(mut a, clue.Want.Info, m),
+        ToOutline => ask_about(mut a, clue.Want.Symbols, m),
+        Suggest => if free_section(a).is_some() && ready_server(mut a, m).is_some() { suggest(mut a, "", true) },
+        Accept(i) => accept(mut a, i),
+        ListWrongs => if a.wits.wrong > 0 { ask_for(mut a, Wrongs, "") },
+        ToWrong(by) => to_wrong(mut a, by),
+        ToSpot(s) => to_spot(mut a, s),
+        Retrace(back) => retrace(mut a, back),
         Trouble(s) => {
             // a folder that was asked for did not open
             a.seeking = false
@@ -6895,6 +7133,738 @@ fn resize(mut a: App, to: Float) {
         a.tabs[i].top = row * draw.frame(1.0, 1.0, size, true, false, 1, 0).tall
     }
     a.size = size
+}
+
+// ---------- what language servers know ----------
+
+// Whether they may start in this folder.
+fn serves(a: App) -> Bool { a.helped && a.path != "" && a.wits.trusted.contains(a.path) }
+
+fn whole_path(a: App, path: Str) -> Str { if path.starts_with("/") { path } else { "{a.path}/{path}" } }
+
+// A file by its place in the folder, if it is in that.
+fn own_path(a: App, path: Str) -> Option[Str] {
+    if a.path != "" && path.starts_with("{a.path}/") { Some(path.slice(a.path.len() + 1, path.len())) } else { None }
+}
+
+fn kind_at(a: App, path: Str) -> Option[clue.Kind] {
+    clue.kind_of(own_path(a, path) ?? path, a.places.filter(|p| p.chart).map(|p| p.dir))
+}
+
+// Whether the text of a file is the one on the disk, or is on its way there.
+fn is_code(t: Tab, s: doc.Section) -> Bool {
+    if let Far(_) = t.of { return s.note == "" }
+    s.free && s.note == "" && s.torn.is_none() && !is_letter(s.path)
+}
+
+// Where the caret is in such a file: its whole path, and a line and a byte.
+fn code_here(a: App) -> Option[(Str, (Int, Int))] {
+    if a.path == "" || only_page(a) { return None }
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    if s.old && is_split(a, t) { return None }
+    let l = t.rows.line(t.sections, s.to.0, false)?
+    let of = t.sections[l.section]
+    if is_code(t, of) { Some((whole_path(a, of.path), (l.at, s.to.1))) } else { None }
+}
+
+// The server that knows about it, whether or not there is one here.
+fn code_kind(a: App) -> Option[clue.Kind] {
+    if !a.helped { return None }
+    kind_at(a, (code_here(a)?).0)
+}
+
+fn server_of(a: App, k: clue.Kind) -> Option[Int] { a.wits.servers.with_index().find(|s| s.1.kind.name == k.name).map(|s| s.0) }
+
+fn text_at(a: App, at: Int) -> Str {
+    let Some(t) = a.tabs.get(a.at) else { return "" }
+    t.selected.flat_map(|s| t.rows.line(t.sections, s.to.0, false)).flat_map(|l| t.sections[l.section].new.lines.get(at)) ?? ""
+}
+
+fn utter(mut a: App, i: Int, some: List[json.Value]) {
+    for v in some { a.asks.push(Speak(a.wits.servers[i].id, Utter(v))) }
+}
+
+// The files that are shown and can be asked about, with their texts. Of a tab
+// with many only the one that is in sight, and those that were.
+fn texts_shown(a: App) -> List[(Str, List[Str])] {
+    let mut out: List[(Str, List[Str])] = []
+    for (i, t) in a.tabs.with_index() {
+        if !t.loaded { continue }
+        let many = t.sections.len() > 1
+        let at = if many && i == a.at { section_of(a, t) } else { -1 }
+        for (k, s) in t.sections.with_index() {
+            if !is_code(t, s) || s.new.lines.len() > 100_000 { continue }
+            let path = whole_path(a, s.path)
+            if many && k != at && !a.wits.servers.any(|x| x.knows(path)) || out.any(|x| x.0 == path) { continue }
+            out.push((path, s.new.lines))
+        }
+    }
+    out
+}
+
+// What a server is told at its start, and what it can ask for.
+fn server_settings(a: App, k: clue.Kind, shown: List[(Str, List[Str])]) -> (json.Value, json.Value) {
+    let obj = |some: List[(Str, json.Value)]| json.Value.Obj(some.map(|f| json.field(f.0, f.1)))
+    let list = |some: List[Str]| json.Value.Arr(some.map(|s| json.Value.Str(s)))
+    let none = json.Value.Null
+    match k.name {
+        "yaml" => {
+            // a manifest says itself that it is one, and its fields are known
+            let some = shown.filter(|x| (x.0.ends_with(".yaml") || x.0.ends_with(".yml")) && x.1.any(|l| l.starts_with("apiVersion:")) && x.1.any(|l| l.starts_with("kind:"))).map(|x| x.0).filter(|p| !["Chart.yaml", "kustomization.yaml", "kustomization.yml"].contains(base(p)))
+            let yaml = [("validate", json.Value.Bool(true)), ("hover", json.Value.Bool(true)), ("completion", json.Value.Bool(true)), ("schemaStore", obj([("enable", json.Value.Bool(true))])), ("schemas", if some.is_empty() { obj([]) } else { obj([("kubernetes", list(some))]) })]
+            (none, obj([("yaml", obj(yaml)), ("redhat", obj([("telemetry", obj([("enabled", json.Value.Bool(false))]))]))]))
+        },
+        "rust" => {
+            // it looks for no crate further down by itself
+            let all = a.files.filter(|f| base(f) == "Cargo.toml").map(|f| folder(f))
+            let tops = if all.contains("") { [] } else { all.filter(|d| !all.any(|x| x != d && d.starts_with("{x}/"))) }
+            let own = if tops.is_empty() { obj([]) } else { obj([("linkedProjects", list(tops.map(|d| "{a.path}/{d}/Cargo.toml")))]) }
+            (own, obj([("rust-analyzer", own)]))
+        },
+        _ => (none, obj([])),
+    }
+}
+
+// Has the servers know the texts as they are here, and starts those that these
+// need.
+fn tell_texts(mut a: App) {
+    a.wits.stale = false
+    let shown = texts_shown(a)
+    for (path, lines) in shown {
+        let Some(k) = kind_at(a, path) else { continue }
+        if let Some(i) = server_of(a, k) {
+            if a.wits.servers[i].state != Ready { continue }
+            if k.name == "yaml" {
+                let out = a.wits.servers[i].set(server_settings(a, k, shown).1)
+                utter(mut a, i, out)
+            }
+            let out = a.wits.servers[i].show(path, lines)
+            utter(mut a, i, out)
+        } else if serves(a) && a.wits.all.contains(k.name) && own_path(a, path).is_some() {
+            a.wits.ever = a.wits.ever + 1
+            let (first, config) = server_settings(a, k, shown)
+            let mut s = clue.new(a.wits.ever, k, a.path, config)
+            let hello = s.meet(first)
+            a.wits.servers.push(s)
+            a.asks.push(Speak(s.id, Launch(k.name, a.path)))
+            a.asks.push(Speak(s.id, Utter(hello)))
+        }
+    }
+    for i in 0..<a.wits.servers.len() {
+        for path in a.wits.servers[i].open_files() {
+            if shown.any(|x| x.0 == path) { continue }
+            let out = a.wits.servers[i].hide(path)
+            utter(mut a, i, out)
+        }
+    }
+    count_wrongs(mut a)
+}
+
+// Sees to it that they know what is shown and what is on the disk, and that
+// what stands at the caret still belongs there.
+fn mind(mut a: App) {
+    if a.wits.servers.is_empty() && !serves(a) { return }
+    let seen = (this_file(a), a.tabs.len())
+    if a.wits.stale || seen != a.wits.seen {
+        a.wits.seen = seen
+        tell_texts(mut a)
+    }
+    if a.wits.moved {
+        a.wits.moved = false
+        for s in a.wits.servers {
+            if s.state == Ready { a.asks.push(Speak(s.id, Compass(a.files.filter(|f| s.kind.cares(f)).take(30_000)))) }
+        }
+    }
+    if let Some(m) = a.wits.menu {
+        let here = code_here(a)
+        let fits = here.map(|h| h.0 == m.path && h.1.0 == m.line && word_start(text_at(a, m.line), h.1.1) == m.word) ?? false
+        if !fits || a.over.is_some() || a.typing || aside_types(a) { a.wits.menu = None }
+    }
+}
+
+fn word_start(line: Str, at: Int) -> Int {
+    let b = line.to_bytes()
+    let mut i = at.min(b.len())
+    while i > 0 && edit.is_word(b[i - 1]) { i = i - 1 }
+    i
+}
+
+fn ask_to_start(a: App, k: clue.Kind, next: List[Msg]) -> Over {
+    told("Start {k.program} for {a.name}?", [("Start {k.program}", Serve(true, next)), ("Not Now", All([]))], "It reads this folder, and may run code from it, as build scripts.\nOther languages here start theirs too, from now on.\nView > Code Intelligence turns them off.")
+}
+
+fn busy_words(s: clue.Server) -> Str {
+    let doing = s.doing()
+    if doing == "" { "{s.kind.program} is ready" } else if s.state == Ready { "{s.kind.program} is still at work: {doing}" } else { "{s.kind.program} is starting" }
+}
+
+// The server for the file that the caret is in, once it can be asked, by its
+// place among them. If it can't, it says why, and does `again` when it can.
+fn ready_server(mut a: App, again: Msg) -> Option[(Int, Str, (Int, Int))] {
+    let Some((path, at)) = code_here(a) else {
+        a.said = "Only a file as it is on the disk can be asked about"
+        return None
+    }
+    let Some(k) = kind_at(a, path) else {
+        a.said = "No language server is known for this file"
+        return None
+    }
+    if !a.helped { return None }
+    if !a.wits.all.contains(k.name) {
+        // it can be there by the next time
+        a.asks.push(Speak(0, Census("", false)))
+        a.over = Some(told("{k.program} is not installed", [("Copy How to Install It", Put(k.get)), ("Cancel", All([]))], "{k.get}\nLimen Code finds it where your shell does."))
+        return None
+    }
+    if !serves(a) {
+        a.over = Some(ask_to_start(a, k, [again]))
+        return None
+    }
+    tell_texts(mut a)
+    let Some(i) = server_of(a, k) else {
+        a.said = "{k.program} runs once a file of this folder is open"
+        return None
+    }
+    match a.wits.servers[i].state {
+        Ready => Some((i, path, at)),
+        Starting => {
+            a.wits.next = [again]
+            a.said = busy_words(a.wits.servers[i])
+            None
+        },
+        Gone(_) => {
+            act_on(mut a, AskServe)
+            None
+        },
+    }
+}
+
+fn ask_about(mut a: App, want: clue.Want, m: Msg) {
+    a.wits.menu = None
+    let Some((i, path, at)) = ready_server(mut a, m) else { return }
+    a.wits.asked = Some((path, at))
+    let out = if want == Symbols { a.wits.servers[i].symbols(path) } else { a.wits.servers[i].about(want, path, at) }
+    utter(mut a, i, out)
+}
+
+// Takes what a server says.
+fn spoke(mut a: App, id: Int, v: json.Value) {
+    let Some(i) = a.wits.servers.with_index().find(|s| s.1.id == id).map(|s| s.0) else { return }
+    if let Some(path) = v.get("file").flat_map(|x| x.as_str()) {
+        let text = v.get("text").flat_map(|x| x.as_str())
+        if let Some(s) = text { put(mut a, Far(path), [], [doc.whole(path, s.to_bytes())]) } else {
+            put(mut a, Far(path), [], [doc.said(path, path, "", "It cannot be read: {v.get("why").flat_map(|x| x.as_str()) ?? ""}")])
+        }
+        return
+    }
+    let (out, heard) = a.wits.servers[i].hear(v)
+    utter(mut a, i, out)
+    for h in heard { learned(mut a, i, h) }
+    if v.get("method").flat_map(|x| x.as_str()) != Some("$/progress") { count_wrongs(mut a) }
+}
+
+fn learned(mut a: App, i: Int, h: clue.Heard) {
+    let s = a.wits.servers[i]
+    // it knows more once it is done with what it does
+    let not_yet = |words: Str| if s.doing() == "" { words } else { busy_words(s) }
+    match h {
+        Ready_ => {
+            a.wits.moved = true
+            tell_texts(mut a)
+            let next = a.wits.next
+            a.wits.next = []
+            for m in next { act_on(mut a, m) }
+        },
+        Names_(all, more) => {
+            let Some(m) = a.wits.hopes else { return }
+            a.wits.hopes = None
+            if m.server == s.id { offer(mut a, { m with all: all, more: more }) }
+        },
+        More_(some) => with_more(mut a, s, some),
+        Places(want, some) if still_asked(a) => {
+            if some.is_empty() {
+                a.said = not_yet(if want == Definition { "No definition was found" } else { "No references were found" })
+            } else if want == Definition && some.len() == 1 {
+                let here = code_here(a)
+                let one = some[0]
+                // from there one asks who uses it
+                if here.map(|h| h.0 == one.path && h.1.0 == one.line && h.1.1 >= one.from && h.1.1 <= one.to) == Some(true) {
+                    act_on(mut a, Refer)
+                } else { to_spot(mut a, one) }
+            } else { ask_for(mut a, Spots(some), "") }
+        },
+        Info_(some) if still_asked(a) => if some.is_empty() { a.said = not_yet("Nothing is known about this") } else { a.wits.card = some },
+        Symbols_(_, some) if still_asked(a) => if some.is_empty() { a.said = not_yet("There are no names in this file") } else { ask_for(mut a, Outline(a.wits.asked.map(|x| x.0) ?? "", some), "") },
+        Nothing(want) => match want {
+            Definition | References | Info | Symbols if still_asked(a) => { a.said = not_yet("{s.kind.program} has no answer to that") },
+            _ => {},
+        },
+        _ => {},
+    }
+}
+
+fn still_asked(a: App) -> Bool { a.wits.asked.is_some() && a.wits.asked == code_here(a) }
+
+// Goes to a place that a server named: in the tab that is shown, if that has
+// the file, or else in a tab of its own.
+fn to_spot(mut a: App, s: clue.Spot) {
+    let of = if let Some(path) = own_path(a, s.path) {
+        if let Some(t) = a.tabs.get(a.at) && let Some(i) = t.sections.with_index().find(|x| is_code(t, x.1) && x.1.path == path).map(|x| x.0) && !only_page(a) { return go_line(mut a, i, false, s.line, s.from, s.from) }
+        return visit(mut a, path, Some((s.line, s.from, s.from)))
+    } else { Far(s.path) }
+    if a.tabs.get(a.at).map(|t| t.of) != Some(of) { go_to(mut a, of) }
+    if a.tabs.get(a.at).map(|t| t.of) != Some(of) { return }
+    let place = (s.line, s.from, s.from)
+    if a.tabs[a.at].loaded { go_wanted(mut a, place) } else { a.tabs[a.at].wanted = Some(place) }
+}
+
+fn spot_picks(a: App, some: List[clue.Spot], line: Str) -> List[Choice] {
+    let q = line.to_lower()
+    let all = some.map(|s| {
+        let path = own_path(a, s.path) ?? at_home(s.path)
+        let text = "{short(path, 44)}:{s.line + 1}"
+        (text, find.rank(text, q), Choice { text: text, marked: [], note: cut_to(s.text.trim().replace("\t", " "), 52), does: Some(ToSpot(s)) })
+    }).filter(|x| x.1.is_some())
+    if all.is_empty() { [Choice { text: "No such file", marked: [], note: "", does: None }] } else { all.map(|x| { x.2 with marked: x.1.map(|r| r.1) ?? [] }) }
+}
+
+fn cut_to(text: Str, n: Int) -> Str {
+    let all = text.chars()
+    if all.len() <= n { text } else { "{all.take(n - 1).join("")}…" }
+}
+
+fn outline_picks(path: Str, some: List[clue.Symbol], line: Str) -> List[Choice] {
+    let q = line.to_lower()
+    let mut out: List[(Int, Int, Choice)] = []
+    for x in some {
+        let Some((score, at)) = find.rank(x.name, q) else { continue }
+        // what is in another is under it, as long as all are there
+        let lead = if q == "" { (0..<x.depth.min(6)).map(|_| "    ").join("") } else { "" }
+        out.push((-score, out.len(), Choice { text: lead + x.name, marked: at.map(|i| i + lead.len()), note: "{x.line + 1}", does: Some(ToSpot(clue.Spot { path: path, line: x.line, from: x.from, to: x.from, text: "" })) }))
+    }
+    if out.is_empty() { return [Choice { text: "No such name", marked: [], note: "", does: None }] }
+    (if q == "" { out } else { out.sort_by(|x| (x.0, x.1)) }).map(|x| x.2)
+}
+
+// ---------- what is wrong ----------
+
+fn count_wrongs(mut a: App) { a.wits.wrong = a.wits.servers.sum_by(|s| s.troubled().filter(|p| own_path(a, p).is_some()).sum_by(|p| s.problems(p).len())) }
+
+// What is wrong in a file, with the server that says so.
+fn problems_of(a: App, path: Str) -> Option[(clue.Server, List[clue.Problem])] {
+    if a.wits.servers.is_empty() { return None }
+    let s = a.wits.servers[server_of(a, kind_at(a, path)?)?]
+    Some((s, s.problems(path)))
+}
+
+// What is wrong at the caret, or else in its line.
+fn problem_here(a: App) -> Option[clue.Problem] {
+    if a.wits.wrong == 0 { return None }
+    let (path, at) = code_here(a)?
+    let (s, all) = problems_of(a, path)?
+    let some = all.filter(|p| p.line <= at.0 && p.last >= at.0)
+    let text = text_at(a, at.0)
+    let under = some.find(|p| {
+        let (from, to) = s.bytes_in(p, at.0, text)
+        at.1 >= from && at.1 <= to
+    })
+    if under.is_some() { under } else { some.first() }
+}
+
+fn wrong_ink(level: Int) -> ui.Ink { if level == 1 { ui.Red } else if level == 2 { ui.Orange } else { ui.Blue } }
+
+// A line under each thing that is wrong and in sight.
+fn draw_wrongs(a: App, f: draw.Frame, t: Tab, mut out: List[ui.Shape]) {
+    if a.wits.wrong == 0 { return }
+    let first = (t.top / f.tall).to_int()
+    let last = ((t.top + f.height) / f.tall).to_int()
+    let (x, wide) = f.pane(false)
+    let mut boxes: List[ui.Shape] = []
+    let mut known: Map[Int, Option[(clue.Server, List[clue.Problem])]] = map()
+    for r in first..<last + 1 {
+        let Some((row, text, p)) = piece_of(t, r, false, !f.split) else { continue }
+        // a line that is gone has nothing wrong any more
+        let Some(l) = t.rows.line(t.sections, row, false) else { continue }
+        let of = t.sections[l.section]
+        if !is_code(t, of) { continue }
+        if !known.contains(l.section) { known[l.section] = problems_of(a, whole_path(a, of.path)) }
+        let Some((s, all)) = known[l.section] else { continue }
+        for w in all.reverse() {
+            if w.line > l.at || w.last < l.at { continue }
+            let (from, to) = s.bytes_in(w, l.at, text)
+            // the start of a line that it only goes on in is no part of it
+            let from = if w.line == l.at { from } else { from.max(text.index_of(text.trim()) ?? 0) }
+            if to <= p.from && p.from > 0 || from > p.to { continue }
+            let (c, d) = (on_row(p, text, from.max(p.from)), on_row(p, text, to.min(p.to)))
+            boxes.push(ui.Box(x + (c - f.left).to_float() * f.letter, (r + 1).to_float() * f.tall - t.top - 3.0, (d - c).max(1).to_float() * f.letter, 1.5, wrong_ink(w.level)))
+        }
+    }
+    if boxes.len() > 0 { out.push(ui.Within(x, 0.0, wide, f.height, boxes)) }
+}
+
+fn wrong_picks(a: App, line: Str) -> List[Choice] {
+    let q = line.to_lower()
+    let here = code_here(a).map(|h| h.0) ?? ""
+    let mut out: List[((Bool, Str, Int, Int), Choice)] = []
+    for s in a.wits.servers {
+        for path in s.troubled() {
+            // what is wrong in a library is for others
+            let Some(name) = own_path(a, path) else { continue }
+            for p in s.problems(path) {
+                let text = p.text.replace("\n", " ")
+                if q != "" && !has(text, q) && !has(name, q) { continue }
+                out.push(((path != here, name, p.level, p.line), Choice { text: text, marked: [], note: "{short(name, 28)}:{p.line + 1}", does: Some(ToSpot(clue.Spot { path: path, line: p.line, from: wrong_from(a, s, path, p), to: 0, text: "" })) }))
+            }
+        }
+    }
+    if out.is_empty() { return [Choice { text: "No such problems", marked: [], note: "", does: None }] }
+    // the file that is shown is first
+    out.sort_by(|x| x.0).take(500).map(|x| x.1)
+}
+
+// The byte where one begins, where the file's text is here to tell.
+fn wrong_from(a: App, s: clue.Server, path: Str, p: clue.Problem) -> Int {
+    for t in a.tabs {
+        for x in t.sections {
+            if is_code(t, x) && whole_path(a, x.path) == path && let Some(line) = x.new.lines.get(p.line) { return s.bytes_in(p, p.line, line).0 }
+        }
+    }
+    0
+}
+
+fn to_wrong(mut a: App, by: Int) {
+    let Some((path, at)) = code_here(a) else { return act_on(mut a, ListWrongs) }
+    let Some((s, all)) = problems_of(a, path) else { return act_on(mut a, ListWrongs) }
+    let spots = all.map(|p| (p.line, wrong_from(a, s, path, p))).sort()
+    if spots.is_empty() { return act_on(mut a, ListWrongs) }
+    let to = if by > 0 { spots.find(|p| p > at) ?? spots[0] } else { spots.filter(|p| p < at).last() ?? spots[spots.len() - 1] }
+    to_spot(mut a, clue.Spot { path: path, line: to.0, from: to.1, to: to.1, text: "" })
+}
+
+// What the bar says of the server for this file, and what a press on it does.
+fn server_word(a: App) -> Option[(Str, Msg)] {
+    let k = code_kind(a)?
+    if !a.wits.all.contains(k.name) { return None }
+    if !serves(a) { return Some(("Start {k.program}", AskServe)) }
+    let s = a.wits.servers[server_of(a, k)?]
+    match s.state {
+        Gone(_) => Some(("{k.program} Stopped", AskServe)),
+        _ if a.wits.wrong > 0 => Some((many(a.wits.wrong, "Problem"), ListWrongs)),
+        _ => if s.doing() == "" { None } else { Some(("{k.program}…", AskServe)) },
+    }
+}
+
+// ---------- names that can come ----------
+
+// Asks which can, after `sign` was typed, or once they are wanted.
+fn suggest(mut a: App, sign: Str, wanted: Bool) {
+    let Some((path, at)) = code_here(a) else { return }
+    let Some(i) = kind_at(a, path).flat_map(|k| server_of(a, k)) else { return }
+    if a.wits.servers[i].state != Ready { return }
+    tell_texts(mut a)
+    let text = text_at(a, at.0)
+    let id = a.wits.servers[i].id
+    a.wits.hopes = Some(Menu { server: id, path: path, line: at.0, text: text, at: at.1, word: word_start(text, at.1), wanted: wanted, more: false, all: [], list: [], pick: 0, top: 0 })
+    let out = a.wits.servers[i].next(path, at, sign)
+    utter(mut a, i, out)
+}
+
+// Shows those of them that go with what is typed by now.
+fn offer(mut a: App, m: Menu) {
+    a.wits.menu = None
+    let Some((path, at)) = code_here(a) else { return }
+    let text = text_at(a, at.0)
+    if path != m.path || at.0 != m.line || word_start(text, at.1) != m.word { return }
+    let typed = text.slice(m.word, at.1)
+    let list = clue.fitting(m.all, typed)
+    if list.is_empty() {
+        if m.wanted { a.said = "No names go here" }
+        return
+    }
+    // a word that is there already needs no help
+    if !m.wanted && list.len() == 1 && list[0].0.label == typed { return }
+    a.wits.menu = Some({ m with list: list, pick: 0, top: 0 })
+}
+
+// After something was typed: more of a name, or its first letter.
+fn after_key(mut a: App, k: Str, held: ui.Held) {
+    let was = a.wits.menu
+    let word = k.to_bytes().len() > 0 && k.chars().len() == 1 && edit.is_word(k.to_bytes()[0])
+    let Some((path, at)) = code_here(a) else { return }
+    let text = text_at(a, at.0)
+    let start = word_start(text, at.1)
+    if word || k == "Backspace" && !held.command && !held.alt {
+        if let Some(m) = was && m.path == path && m.line == at.0 && m.word == start && (start < at.1 || m.at == m.word) {
+            offer(mut a, m)
+            // the server left some out
+            if m.more { suggest(mut a, k, m.wanted) }
+            return
+        }
+        a.wits.menu = None
+        if !word { a.wits.hopes = None }
+        // a number is no name, and an answer that is on its way will do
+        let begins = text.slice(start, at.1).to_bytes()
+        if word && !(begins[0] >= 48 && begins[0] <= 57) && a.wits.hopes.map(|h| h.path == path && h.line == at.0 && h.word == start) != Some(true) { suggest(mut a, k, false) }
+        return
+    }
+    a.wits.menu = None
+    a.wits.hopes = None
+    let Some(i) = kind_at(a, path).flat_map(|k| server_of(a, k)) else { return }
+    if a.wits.servers[i].triggers_at(k) { suggest(mut a, k, false) }
+}
+
+// Whether a key was for the names at the caret.
+fn menu_key(mut a: App, k: Str, held: ui.Held) -> Bool {
+    let Some(m) = a.wits.menu else { return false }
+    let n = m.list.len()
+    let page = menu_rows(a, m)
+    let to = match k {
+        "Up" if !held.alt && !held.command => (m.pick + n - 1) % n,
+        "Down" if !held.alt && !held.command => (m.pick + 1) % n,
+        "PageUp" => (m.pick - page).max(0),
+        "PageDown" => (m.pick + page).min(n - 1),
+        "Enter" | "Tab" if !held.shift && !held.command && !held.alt => {
+            accept(mut a, m.pick)
+            return true
+        },
+        "Escape" => {
+            a.wits.menu = None
+            return true
+        },
+        _ => { return false },
+    }
+    a.wits.menu = Some({ m with pick: to, top: if to < m.top { to } else if to >= m.top + page { to - page + 1 } else { m.top } })
+    true
+}
+
+fn accept(mut a: App, i: Int) {
+    let Some(m) = a.wits.menu else { return }
+    a.wits.menu = None
+    let Some((n, _)) = m.list.get(i) else { return }
+    let Some(k) = a.wits.servers.with_index().find(|s| s.1.id == m.server).map(|s| s.0) else { return }
+    let s = a.wits.servers[k]
+    let Some(c) = free_section(a) else { return }
+    let (from, rest, text) = s.taken(n, m.text, m.at, m.word)
+    let edits = s.along(clue.with_it(n), a.tabs[a.at].sections[c].new.lines)
+    changing(mut a, |mut d: edit.Draft| {
+        let at = d.to
+        d.replace((at.0, from.min(at.1)), (at.0, (at.1 + rest).min(edit.length(d.lines[at.0]))), text)
+        for e in edits { d.also(e.0, e.1, e.2, true) }
+    })
+    a.wits.due = Some((m.path, a.tabs[a.at].sections[c].new.lines))
+    let out = a.wits.servers[k].ask_more(n)
+    utter(mut a, k, out)
+}
+
+// What else goes with the name that was taken, unless those lines are others
+// by now.
+fn with_more(mut a: App, s: clue.Server, some: List[((Int, Int), (Int, Int), Str)]) {
+    let Some((path, lines)) = a.wits.due else { return }
+    a.wits.due = None
+    let Some(c) = free_section(a) else { return }
+    let now = a.tabs[a.at].sections[c]
+    if some.is_empty() || whole_path(a, now.path) != path || now.new.lines.len() != lines.len() { return }
+    let edits = s.along(some, lines)
+    if !edits.all(|e| (e.0.0..<e.1.0 + 1).all(|l| now.new.lines[l] == lines[l])) { return }
+    let at_once = now.new.lines == lines
+    changing(mut a, |mut d: edit.Draft| {
+        for (i, e) in edits.with_index() { d.also(e.0, e.1, e.2, i > 0 || at_once) }
+    })
+}
+
+// ---------- what stands at the caret ----------
+
+// Where a byte of the caret's line is on the canvas, if that is in sight.
+fn caret_spot(a: App, at: Int) -> Option[(Float, Float, draw.Frame)] {
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    let f = frame(a, t)
+    let (row, col) = seen_at(t, (s.to.0, at), s.old, !f.split)
+    let y = row.to_float() * f.tall - t.top
+    if y < 0.0 || y + f.tall > f.height { return None }
+    Some((f.pane(s.old).0 + (col - f.left).to_float() * f.letter, y, f))
+}
+
+fn menu_tall(f: draw.Frame) -> Float { f.tall + 3.0 }
+
+// Under the caret, or over it where there is more room.
+fn by_caret(a: App, x: Float, y: Float, f: draw.Frame, wide: Float, tall: Float) -> (Float, Float, Float, Float) {
+    let left = greater(lesser(x, a.area.0 - wide - 8.0), 8.0)
+    let under = y + f.tall + 3.0
+    let below = under + tall <= a.area.1 - 4.0 || y < a.area.1 - under
+    (left, if below { under } else { y - tall - 3.0 }, wide, tall)
+}
+
+fn menu_rows(a: App, m: Menu) -> Int {
+    let Some((_, y, f)) = caret_spot(a, m.word) else { return 1 }
+    let room = greater(y, a.area.1 - y - f.tall) - 18.0
+    (room / menu_tall(f)).to_int().max(1).min(10).min(m.list.len())
+}
+
+fn menu_box(a: App, m: Menu) -> Option[(Float, Float, Float, Float)] {
+    let (x, y, f) = caret_spot(a, m.word)?
+    let wide = m.list.fold(0.0, |w, n| greater(w, n.0.label.chars().len().to_float() * f.letter + lesser(across(a, n.0.note, 12.0), 220.0)))
+    Some(by_caret(a, x - f.letter * 3.0, y, f, lesser(greater(wide + f.letter * 3.0 + 36.0, 220.0), lesser(a.area.0 - 16.0, 560.0)), menu_rows(a, m).to_float() * menu_tall(f) + 8.0))
+}
+
+fn card_row() -> Float { 19.0 }
+
+// The card's lines as they have room.
+fn card_lines(a: App) -> List[(Bool, Str)] {
+    let room = lesser(a.area.0 - 16.0, 600.0) - 28.0
+    let columns = (room / 7.2).to_int().max(10)
+    let mut out: List[(Bool, Str)] = []
+    for (code, text) in a.wits.card {
+        if out.len() > 40 { break }
+        if text == "" { out.push((code, "")) } else { for l in if code { doc.fold(text, columns) } else { wrapped(a, text, room) } { out.push((code, l)) } }
+    }
+    let most = ((a.area.1 - 60.0) / card_row()).to_int().max(1).min(18)
+    if out.len() > most { out.take(most - 1) + [(false, "…")] } else { out }
+}
+
+fn card_box(a: App) -> Option[(Float, Float, Float, Float)] {
+    if a.wits.card.is_empty() { return None }
+    let t = a.tabs.get(a.at)?
+    let (x, y, f) = caret_spot(a, (t.selected?).to.1)?
+    let some = card_lines(a)
+    let wide = some.fold(0.0, |w, l| greater(w, if l.0 { l.1.chars().len().to_float() * 7.2 } else { across(a, l.1, 13.0) }))
+    Some(by_caret(a, x - 12.0, y, f, wide + 28.0, some.len().to_float() * card_row() + 14.0))
+}
+
+// The one of them that is there.
+fn wits_box(a: App) -> Option[(Float, Float, Float, Float)] {
+    if a.at >= a.tabs.len() || a.wits.menu.is_none() && a.wits.card.is_empty() || in_tree(a) { return None }
+    match a.wits.menu {
+        Some(m) => menu_box(a, m),
+        None => card_box(a),
+    }
+}
+
+fn sign_ink(sign: Str) -> ui.Ink {
+    match sign {
+        "f" | "m" => ui.Purple,
+        "T" => ui.Teal,
+        "v" | "p" => ui.Blue,
+        "c" | "M" => ui.Orange,
+        _ => ui.Faint,
+    }
+}
+
+fn draw_wits(a: App, mut out: List[ui.Shape]) {
+    let Some((x, y, wide, tall)) = wits_box(a) else { return }
+    raised(x, y, wide, tall, mut out)
+    let mut some: List[ui.Shape] = []
+    if let Some(m) = a.wits.menu {
+        let f = frame(a, a.tabs[a.at])
+        let high = menu_tall(f)
+        for r in 0..<menu_rows(a, m) {
+            let Some((n, marks)) = m.list.get(m.top + r) else { break }
+            let top = y + 4.0 + r.to_float() * high
+            let middle = top + high / 2.0
+            if m.top + r == m.pick { some.push(native.round(x + 4.0, top, wide - 8.0, high, 6.0, ui.Sheer(ui.Accent, 0.28))) }
+            some.push(ui.Coded(x + 16.0, middle, n.sign, f.size - 1.0, true, false, ui.Around, sign_ink(n.sign)))
+            let left = x + 28.0
+            some.push(ui.Coded(left, middle, n.label, f.size, false, false, ui.Beside, ui.Plain))
+            for i in marks { some.push(ui.Box(left + doc.column(n.label, i).to_float() * f.letter, middle + f.size * 0.6, f.letter, 1.5, ui.Accent)) }
+            let room = wide - 44.0 - n.label.chars().len().to_float() * f.letter
+            if n.note != "" && room > 30.0 { some.push(ui.Words(x + wide - 12.0, middle, shortened(a, n.note, 12.0, room), 12.0, ui.Before, ui.Faint)) }
+        }
+    } else {
+        for (i, (code, text)) in card_lines(a).with_index() {
+            let middle = y + 7.0 + (i.to_float() + 0.5) * card_row()
+            some.push(if code { ui.Coded(x + 14.0, middle, text, 12.0, false, false, ui.Beside, ui.Plain) } else { ui.Words(x + 14.0, middle, text, 13.0, ui.Beside, ui.Plain) })
+        }
+    }
+    out.push(ui.Within(x, y, wide, tall, some))
+}
+
+// Whether something was for what stands at the caret.
+fn wits_hear(mut a: App, what: ui.Input) -> Bool {
+    if a.wits.menu.is_none() && a.wits.card.is_empty() { return false }
+    let within = |x: Float, y: Float| wits_box(a).map(|b| x >= b.0 && x < b.0 + b.2 && y >= b.1 && y < b.1 + b.3) ?? false
+    if a.wits.card.len() > 0 {
+        match what {
+            ui.Down(x, y, _, _) if within(x, y) => { return true },
+            ui.Pressed("Escape", _) => {
+                a.wits.card = []
+                return true
+            },
+            ui.Down(..) | ui.Pressed(..) | ui.Edited(..) | ui.Wheel(..) => { a.wits.card = [] },
+            _ => {},
+        }
+        return false
+    }
+    let Some(m) = a.wits.menu else { return false }
+    match what {
+        ui.Down(x, y, _, _) => {
+            if !within(x, y) {
+                a.wits.menu = None
+                return false
+            }
+            let top = wits_box(a).map(|b| b.1) ?? 0.0
+            let r = ((y - top - 4.0) / menu_tall(frame(a, a.tabs[a.at]))).to_int()
+            if y >= top + 4.0 && r < menu_rows(a, m) { accept(mut a, m.top + r) }
+            true
+        },
+        ui.Wheel(_, dy) => {
+            let Some((x, y)) = a.wheel_at else { return false }
+            if !within(x, y) { return false }
+            let rows = menu_rows(a, m)
+            a.wheel = a.wheel + dy
+            let by = (a.wheel / 20.0).to_int()
+            a.wheel = a.wheel - by.to_float() * 20.0
+            a.wits.menu = Some({ m with top: (m.top + by).max(0).min(m.list.len() - rows) })
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------- back to where one was ----------
+
+fn stop_here(a: App) -> Option[Stop] {
+    let t = a.tabs.get(a.at)?
+    if is_past(t.of) || !t.loaded { return None }
+    let s = t.selected?
+    let l = t.rows.line(t.sections, s.to.0, false)?
+    Some(Stop { of: t.of, path: t.sections[l.section].path, line: l.at, at: s.to.1 })
+}
+
+// Whether a message can take the caret elsewhere, by what the user did.
+fn jumps(m: Msg) -> Bool {
+    match m {
+        In(ui.Down(..)) | In(ui.Clicked(_)) | Visit(..) | Reveal(_) | Go(_) | ToLine(_) | ToSpot(_) | ToWrong(_) | Spoke(..) | OpenFile | ToTab(_) | TabBy(_) | Next | Before | NextFile | BeforeFile => true,
+        In(ui.Pressed(k, _)) => k == "Enter" || k == "F7" || k == "F8" || k == "F12",
+        _ => false,
+    }
+}
+
+// Remembers where the caret was, if it is far from there now.
+fn leave_stop(mut a: App, was: Option[Stop]) {
+    let Some(s) = was else { return }
+    let of = a.tabs.get(a.at).map(|t| t.of)
+    if of == Some(s.of) && (stop_here(a).map(|n| n.path == s.path && (n.line - s.line).abs() <= 10) ?? true) && a.tabs[a.at].wanted.is_none() { return }
+    let known = a.wits.trail.take(a.wits.back)
+    let known = if known.last() == Some(s) { known } else { known + [s] }
+    a.wits.trail = known.skip((known.len() - 50).max(0))
+    a.wits.back = a.wits.trail.len()
+}
+
+fn retrace(mut a: App, back: Bool) {
+    let mut trail = a.wits.trail
+    let to = if back { a.wits.back - 1 } else { a.wits.back + 1 }
+    // from past the last one, this place is there to come back to
+    if back && a.wits.back == trail.len() && let Some(s) = stop_here(a) { trail.push(s) }
+    let Some(s) = trail.get(to) else { return }
+    if to < 0 { return }
+    a.wits.trail = trail
+    a.wits.back = to
+    let place = (s.line, s.at, s.at)
+    if a.tabs.get(a.at).map(|t| t.of) != Some(s.of) { go_to(mut a, s.of) }
+    if a.tabs.get(a.at).map(|t| t.of) != Some(s.of) { return }
+    a.tabs[a.at].inside = s.path
+    if a.tabs[a.at].loaded { go_wanted(mut a, place) } else { a.tabs[a.at].wanted = Some(place) }
 }
 
 // ---------- the sessions held here ----------
@@ -10334,4 +11304,261 @@ test "one change is taken back, and undone" {
     // all of it staged, nothing is left here, also of what was written in it
     t.tell(Found({ git.nothing() with head: t.state.head, staged: t.state.changed.take(1), files: t.state.files }))
     assert_eq(t.state.asks.last(), Some(Load(Work("a.go", false), [])))
+}
+
+// ---------- tests of what language servers know ----------
+
+// What the servers were told since the last look, by its method, or as a word
+// where it is no message.
+fn told_servers(mut t: ui.Trial[App, Msg]) -> List[Str] {
+    let some = t.state.asks.flat_map(|x| if let Speak(_, what) = x {
+        [match what {
+            Utter(v) => v.get("method").flat_map(|x| x.as_str()) ?? "answer",
+            Launch(name, at) => "launch {name} {at}",
+            Census(folder, yes) => "census {folder} {yes}",
+            Compass(files) => "look {files.join(",")}",
+            Fetch(path) => "fetch {path}",
+            Quit => "quit",
+        }]
+    } else { [] })
+    t.state.asks = []
+    some
+}
+
+fn from_server(mut t: ui.Trial[App, Msg], text: Str) { t.tell(Spoke(1, json.parse(text) ?? panic("no JSON: {text}"))) }
+
+// A file of Go that is written in, and gopls that has started.
+fn helped_by(text: Str) -> ui.Trial[App, Msg] {
+    let mut t = writes(text)
+    t.tell(At("/w"))
+    t.tell(Helped(true))
+    assert_eq(told_servers(mut t).last(), Some("census  false"))
+    t.tell(Servers(["go"], ["/w"]))
+    assert_eq(told_servers(mut t), ["launch go /w", "initialize"])
+    from_server(mut t, `{"id": 1, "result": {"capabilities": {"positionEncoding": "utf-8", "textDocumentSync": 2, "completionProvider": {"triggerCharacters": ["."], "resolveProvider": true}}}}`)
+    assert_eq(told_servers(mut t), ["textDocument/didOpen", "initialized", "workspace/didChangeConfiguration", "look src/a.go,src/deep/c.go"].sort_by(|s| if s == "textDocument/didOpen" { 2 } else if s.starts_with("look") { 3 } else { 1 }))
+    t
+}
+
+fn caret(a: App) -> (Int, Int) { (code_here(a) ?? panic("no caret in code")).1 }
+
+test "a language server starts in a folder only once that is said" {
+    let mut t = writes("one\ntwo\n")
+    t.tell(At("/w"))
+    t.tell(Helped(true))
+    let _ = told_servers(mut t)
+    // one that is not there
+    t.tell(Servers([], []))
+    assert_eq(server_word(t.state), None)
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    assert(question_of(t).contains("gopls is not installed"))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("go install golang.org/x/tools/gopls@latest")))
+    let _ = told_servers(mut t)
+    t.tell(Servers(["go"], ["/elsewhere"]))
+    assert_eq(told_servers(mut t), [])
+    assert_eq(server_word(t.state).map(|w| w.0), Some("Start gopls"))
+    // nothing is started before the answer, and "Not Now" is one
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert_eq(told_servers(mut t), [])
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(told_servers(mut t), ["census /w true"])
+    t.tell(Servers(["go"], ["/w", "/elsewhere"]))
+    assert_eq(told_servers(mut t), ["launch go /w", "initialize"])
+    // what was asked for first comes once it is ready
+    from_server(mut t, `{"id": 1, "result": {"capabilities": {"textDocumentSync": 1}}}`)
+    assert(told_servers(mut t).contains("textDocument/definition"))
+    // off again
+    assert(t.menu("Code Intelligence"))
+    assert_eq(told_servers(mut t), ["census /w false", "quit"])
+    assert(!serves(t.state) && t.state.wits.servers.is_empty())
+}
+
+test "another folder ends the servers of this one" {
+    let mut t = helped_by("one\n")
+    t.tell(Opened("other", true))
+    assert_eq(told_servers(mut t), ["quit"])
+    t.tell(At("/other"))
+    assert_eq(server_word(t.state), None)
+    // one that ends late says nothing any more
+    t.tell(Fell(1, "ended"))
+    assert_eq(t.state.trouble, "")
+}
+
+test "one that has ended is started again when asked" {
+    let mut t = helped_by("one\n")
+    t.tell(Fell(1, "gopls: it broke"))
+    assert_eq((t.state.trouble, server_word(t.state).map(|w| w.0)), ("gopls: it broke", Some("gopls Stopped")))
+    hears(mut t, ui.Pressed("x", no_keys()))
+    assert_eq(told_servers(mut t), [])
+    t.tell(AskServe)
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(told_servers(mut t), ["launch go /w", "initialize"])
+}
+
+test "to a definition here, in another file and outside the folder, and back" {
+    let mut t = helped_by("func f()\n\nf()\n{(0..<40).map(|i| "x{i}\n").join("")}")
+    t.tell(ToLine(2))
+    let _ = told_servers(mut t)
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    assert_eq(told_servers(mut t), ["textDocument/definition"])
+    let at = |id: Int, path: Str, line: Int| `{"id": ID, "result": [{"uri": "file://PATH", "text": "a line", "range": {"start": {"line": LINE, "character": 5}, "end": {"line": LINE, "character": 6}}}]}`.replace("ID", "{id}").replace("PATH", path).replace("LINE", "{line}")
+    from_server(mut t, at(2, "/w/src/a.go", 0))
+    assert_eq(caret(t.state), (0, 5))
+    // at the definition itself, it is who uses it that one asks for
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    from_server(mut t, at(3, "/w/src/a.go", 0))
+    assert(told_servers(mut t).contains("textDocument/references"))
+    from_server(mut t, at(4, "/w/src/deep/c.go", 7))
+    assert(question_of(t).contains("src/deep/c.go:8"))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.filter(|x| x == Read("src/deep/c.go")).len(), 1)
+    t.tell(Loaded(Plain("src/deep/c.go"), [], [doc.live("src/deep/c.go", "src/deep/c.go", "", bytes([]), text(20, -1))]))
+    assert_eq(caret(t.state), (7, 5))
+    assert(told_servers(mut t).contains("textDocument/didOpen"))
+    // an answer that comes when the caret is elsewhere is left alone
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    from_server(mut t, at(5, "/w/src/a.go", 0))
+    assert_eq(caret(t.state).0, 8)
+    // a library's file is shown as the runner reads it, and not to write in
+    let _ = told_servers(mut t)
+    hears(mut t, ui.Pressed("F12", no_keys()))
+    from_server(mut t, at(6, "/go/src/fmt/print.go", 3))
+    assert_eq(told_servers(mut t), ["textDocument/definition", "fetch /go/src/fmt/print.go", "textDocument/didClose"])
+    from_server(mut t, `{"file": "/go/src/fmt/print.go", "text": "package fmt\n\n\nfunc Print()\n"}`)
+    assert_eq((caret(t.state), free_section(t.state)), ((3, 5), None))
+    assert_eq(told_servers(mut t), ["textDocument/didOpen"])
+    assert(t.menu("Back"))
+    t.tell(Loaded(Plain("src/deep/c.go"), [], [doc.live("src/deep/c.go", "src/deep/c.go", "", bytes([]), text(20, -1))]))
+    assert_eq((t.state.tabs[t.state.at].of, caret(t.state).0), (Plain("src/deep/c.go"), 8))
+    assert(t.menu("Forward"))
+    assert_eq(t.state.tabs[t.state.at].of, Far("/go/src/fmt/print.go"))
+}
+
+test "a press with the command key goes to the definition" {
+    let mut t = helped_by("func f()\n\nf()\n")
+    let _ = told_servers(mut t)
+    hears(mut t, ui.Down(120.0, 50.0, 1, ui.held(false, false, true)))
+    assert_eq(told_servers(mut t), ["textDocument/definition"])
+    assert_eq(t.state.drag == Nothing, true)
+}
+
+test "names come as one types, and the one that is taken brings its import" {
+    let mut t = helped_by("import a\n\n\n")
+    t.tell(ToLine(2))
+    let _ = told_servers(mut t)
+    let press = |mut t: ui.Trial[App, Msg], k: Str| hears(mut t, ui.Pressed(k, no_keys()))
+    press(mut t, "x")
+    assert_eq(told_servers(mut t), ["textDocument/didChange", "textDocument/completion"])
+    // the next letter waits for the same answer
+    press(mut t, "y")
+    assert_eq(told_servers(mut t), ["textDocument/didChange"])
+    from_server(mut t, `{"id": 2, "result": [{"label": "xylem", "kind": 6}, {"label": "xy", "kind": 6}, {"label": "other", "kind": 6}]}`)
+    assert_eq(t.state.wits.menu.map(|m| m.list.map(|n| n.0.label)), Some(["xy", "xylem"]))
+    press(mut t, "Escape")
+    assert(t.state.wits.menu.is_none())
+    // after a sign that says so, all of them
+    press(mut t, ".")
+    assert_eq(told_servers(mut t), ["textDocument/didChange", "textDocument/completion"])
+    from_server(mut t, `{"id": 3, "result": {"isIncomplete": false, "items": [{"label": "Print", "kind": 3, "detail": "func()"}, {"label": "Println", "kind": 3}, {"label": "Scan", "kind": 3}]}}`)
+    assert_eq(t.state.wits.menu.map(|m| m.list.len()), Some(3))
+    assert("{board(t.state)}".contains("Println"))
+    press(mut t, "p")
+    press(mut t, "Down")
+    let _ = told_servers(mut t)
+    press(mut t, "Tab")
+    assert_eq(written(t.state), "import a||xy.Println|")
+    assert_eq(told_servers(mut t), ["completionItem/resolve", "textDocument/didChange"])
+    // the import comes a moment later, and the caret stays where it is
+    press(mut t, "(")
+    from_server(mut t, `{"id": 4, "result": {"label": "Println", "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 8}, "end": {"line": 0, "character": 8}}, "newText": "\nimport fmt"}]}}`)
+    assert_eq(written(t.state), "import a|import fmt||xy.Println(|")
+    assert_eq(caret(t.state), (3, 11))
+    // numbers bring none, and neither does an answer for another place
+    press(mut t, "7")
+    assert_eq(told_servers(mut t).contains("textDocument/completion"), false)
+    assert(t.menu("Complete Name"))
+    press(mut t, "Up")
+    from_server(mut t, `{"id": 5, "result": [{"label": "x"}]}`)
+    assert(t.state.wits.menu.is_none())
+}
+
+test "Backspace narrows the names less, and goes on without them" {
+    let mut t = helped_by("\n")
+    let press = |mut t: ui.Trial[App, Msg], k: Str| hears(mut t, ui.Pressed(k, no_keys()))
+    press(mut t, "a")
+    press(mut t, "b")
+    from_server(mut t, `{"id": 2, "result": [{"label": "abc"}, {"label": "axe"}]}`)
+    let some = |a: App| a.wits.menu.map(|m| m.list.map(|n| n.0.label).sort()) ?? []
+    assert_eq(some(t.state), ["abc"])
+    press(mut t, "Backspace")
+    assert_eq(some(t.state), ["abc", "axe"])
+    press(mut t, "Backspace")
+    assert_eq(some(t.state), [])
+    press(mut t, "a")
+    from_server(mut t, `{"id": 3, "result": [{"label": "abc"}, {"label": "axe"}]}`)
+    // a press on one takes it
+    let Some((x, y, _, _)) = wits_box(t.state) else { panic("no names") }
+    hears(mut t, ui.Down(x + 40.0, y + 8.0, 1, no_keys()))
+    assert_eq(written(t.state), "abc|")
+}
+
+test "what is wrong is marked, said and gone to" {
+    let mut t = helped_by("one\ntwo\nthree\n")
+    let wrong = `{"method": "textDocument/publishDiagnostics", "params": {"uri": "file:///w/PATH", "diagnostics": [{"range": {"start": {"line": 1, "character": 1}, "end": {"line": 1, "character": 3}}, "severity": 1, "message": "undefined: wo", "source": "compiler"}]}}`
+    from_server(mut t, wrong.replace("PATH", "src/a.go"))
+    from_server(mut t, wrong.replace("PATH", "src/deep/c.go"))
+    assert_eq(server_word(t.state).map(|w| w.0), Some("2 Problems"))
+    let mut boxes: List[ui.Shape] = []
+    let tab = t.state.tabs[t.state.at]
+    draw_wrongs(t.state, frame(t.state, tab), tab, mut boxes)
+    assert_eq(boxes.len(), 1)
+    assert(problem_here(t.state).is_none())
+    hears(mut t, ui.Pressed("F8", no_keys()))
+    assert_eq((caret(t.state), status(t.state)), ((1, 1), "compiler: undefined: wo"))
+    // it goes along with its line, until it is said anew
+    hears(mut t, ui.Pressed("Home", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(caret(t.state), (2, 0))
+    assert(problem_here(t.state).is_some())
+    assert(t.menu("Problems…"))
+    assert(question_of(t).contains("src/deep/c.go:2"))
+    hears(mut t, ui.Edited("deep", 4, 4))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.contains(Read("src/deep/c.go")), true)
+}
+
+test "what a name is stands under it, until something else is done" {
+    let mut t = helped_by("one\ntwo\n")
+    assert(t.menu("Show Info"))
+    from_server(mut t, `{"id": 2, "result": {"contents": {"kind": "markdown", "value": "TTTgo\nvar one int\nTTT\nIt counts."}}}`.replace("TTT", "```"))
+    assert(card_box(t.state).is_some())
+    let seen = "{board(t.state)}"
+    assert(seen.contains("var one int") && seen.contains("It counts."))
+    hears(mut t, ui.Pressed("Right", no_keys()))
+    assert(card_box(t.state).is_none())
+    assert(t.menu("Go to Name in File…"))
+    from_server(mut t, `{"id": 3, "result": [{"name": "T", "kind": 23, "selectionRange": {"start": {"line": 0, "character": 0}}, "children": [{"name": "Do", "kind": 6, "selectionRange": {"start": {"line": 1, "character": 2}}}]}]}`)
+    hears(mut t, ui.Edited("do", 2, 2))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(caret(t.state), (1, 2))
+}
+
+test "a manifest is shown to the YAML server as Kubernetes' own, a template of Helm's is not" {
+    let mut t = writes("x\n")
+    t.tell(At("/w"))
+    t.tell(Helped(true))
+    t.tell(Servers(["yaml", "helm"], ["/w"]))
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["b.yaml", "web/Chart.yaml", "web/templates/a.yaml"] }))
+    t.tell(Visit("b.yaml", -1, 0, 0))
+    let _ = told_servers(mut t)
+    t.tell(Loaded(Plain("b.yaml"), [], [doc.live("b.yaml", "b.yaml", "", bytes([]), "apiVersion: v1\nkind: Pod\n".to_bytes())]))
+    assert_eq(code_kind(t.state).map(|k| k.name), Some("yaml"))
+    assert("{server_settings(t.state, clue.kind("yaml") ?? panic(""), texts_shown(t.state))}".contains("/w/b.yaml"))
+    t.tell(Visit("web/templates/a.yaml", -1, 0, 0))
+    t.tell(Loaded(Plain("web/templates/a.yaml"), [], [doc.live("web/templates/a.yaml", "web/templates/a.yaml", "", bytes([]), "apiVersion: v1\n".to_bytes())]))
+    assert_eq(code_kind(t.state).map(|k| k.name), Some("helm"))
 }

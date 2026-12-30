@@ -136,6 +136,15 @@ Apple silicon comes first, and it runs on Linux too.
   puts its cursor there.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
+- **Code intelligence**, from the language servers that other editors use too: *Go to
+  Definition* (F12, or ⌘ and a press), also inside a diff and into a library, *Find
+  References* (⇧F12), *Show Info* (⌥⌘I), the names in a file (⇧⌘O), names to pick
+  from as you type (⌘I asks for them), with their import, and what is wrong underlined
+  in the text and counted in the status bar (F8 goes to the next). ⌥⌘[ goes back to
+  where you were. It knows Go, Rust, TypeScript and JavaScript, Python, YAML, where a
+  Kubernetes manifest is held against Kubernetes' own schema, Helm's templates,
+  Terraform, C, shell, PHP and Limen, each once its server is installed. None starts
+  in a folder before you said so there.
 - **Replace** in a file (⌥⌘F), one by one with ↩ or all of them, or in the whole
   folder from the search: a line, a file, or everything after a question, which
   *Undo Replace in Files* takes back. *Match Case* (⌥⌘C) counts for both.
@@ -167,7 +176,7 @@ your files, your settings and the network. What holds it is a short list. It can
 start `git`, `gh`, `claude`, `codex`, `opencode`, what shows a notification, and
 [a script](dev/app/render) that renders with `helm`, `kustomize` or `kubectl kustomize`, and
 nothing else of its own accord, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
-[hubwork.lmn](hubwork.lmn), [renderwork.lmn](renderwork.lmn) and
+[hubwork.lmn](hubwork.lmn), [renderwork.lmn](renderwork.lmn), [cluework.lmn](cluework.lmn) and
 [chatwork.lmn](chatwork.lmn) know, not for a command.
 A terminal is the exception: the shell in it is started when you open one, runs
 as you, and can do all that you can. The window sends it what you type and paste
@@ -180,6 +189,13 @@ out in a folder for the while, so nothing of yours is written to. Charts that a
 commit's chart depends on are taken from its `charts` folder on your disk while they
 are the same, and else fetched by `helm dependency build`. A kustomization that names
 something on the web has Kustomize fetch it.
+A language server is started by [another script](dev/app/speak), which knows them by
+name, in a folder that you said yes to, and ends with the app or when you go to
+another folder. It can do all that you can: some run code of the folder, as build
+scripts, or fetch what they need, as the YAML one does with schemas. That is why each folder is
+asked about, a worktree too, and *Code Intelligence* in the View menu turns it off
+again. The folders are kept beside the shell's choice, in `servers`. Of files outside
+the folder the window sees only those that a server named.
 GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
 is asked only while the list or a pull request shows, and then once a minute, and
 told only what you send: a new pull request, a reply, a review or a merge.

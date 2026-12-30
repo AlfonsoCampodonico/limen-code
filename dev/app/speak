@@ -1,0 +1,63 @@
+#!/bin/sh
+# speak SERVER FOLDER: a language server for a folder, talked with through this
+# program's own ends. clue.lmn has which files each is for.
+# speak which: the servers that are installed, a name each line.
+has() { command -v "$1" > /dev/null 2>&1; }
+
+# Since its version 7 TypeScript is a server itself, and before that it takes one.
+seven() {
+  v=$("$1" --version 2> /dev/null) && v=${v#Version } && [ "${v%%.*}" -ge 7 ] 2> /dev/null
+}
+
+# what starts it, or nothing
+line() {
+  case $1 in
+    go) has gopls && echo gopls ;;
+    # rustup puts one there also where it was not asked for: it only says so
+    rust) has rust-analyzer && rust-analyzer --version > /dev/null 2>&1 && echo rust-analyzer ;;
+    typescript)
+      # the folder's own, if it has one
+      own=node_modules/.bin/tsc
+      if [ -n "$2" ] && [ -x $own ]; then
+        if seven $own; then echo "$own --lsp --stdio"; return; fi
+      elif has tsc && seven tsc; then
+        echo "tsc --lsp --stdio"
+        return
+      fi
+      has typescript-language-server && echo "typescript-language-server --stdio" ;;
+    python)
+      if has pyright-langserver; then echo "pyright-langserver --stdio"
+      elif has basedpyright-langserver; then echo "basedpyright-langserver --stdio"
+      elif has ty; then echo "ty server"
+      elif has pylsp; then echo pylsp; fi ;;
+    yaml) has yaml-language-server && echo "yaml-language-server --stdio" ;;
+    helm) if has helm_ls; then echo "helm_ls serve"; elif has helm-ls; then echo "helm-ls serve"; fi ;;
+    terraform) has terraform-ls && echo "terraform-ls serve" ;;
+    limen) has limen && echo "limen lsp" ;;
+    c) has clangd && echo clangd ;;
+    shell) has bash-language-server && echo "bash-language-server start" ;;
+    php)
+      if has intelephense; then echo "intelephense --stdio"
+      elif has phpactor; then echo "phpactor language-server"; fi ;;
+  esac
+}
+
+if [ "$1" = which ]; then
+  for name in go rust typescript python yaml helm terraform limen c shell php; do
+    [ -z "$(line $name)" ] || echo $name
+  done
+  exit 0
+fi
+cd "$2" || exit 126
+# Python's packages are those of the folder's own environment
+for venv in .venv venv; do
+  if [ -x "$venv/bin/python" ]; then
+    PATH=$PWD/$venv/bin:$PATH
+    export PATH
+    break
+  fi
+done
+what=$(line "$1" here)
+[ -n "$what" ] || exit 127
+# in this program's place, so that it is what is stopped
+exec $what

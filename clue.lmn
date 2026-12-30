@@ -1,0 +1,909 @@
+// What a language server knows of the code: where a name is from, who uses it,
+// what it is, what can come next, and what is wrong. The servers are the ones
+// that every editor uses, each for its languages, and they talk JSON-RPC (the
+// Language Server Protocol). Here is which there are, what is to be sent to one,
+// and what is made of what it says. No I/O: cluework.lmn starts them.
+//
+// A place in a file is a line and a byte in it, as everywhere here. The servers
+// count a line in other units, mostly UTF-16's.
+use find
+use json
+
+pub struct Kind {
+    // what cluework.lmn starts it by
+    pub name: Str,
+    pub program: Str,
+    // the endings of its files, and what the protocol calls their languages
+    files: List[(Str, Str)],
+    // other files whose change it is to hear of
+    others: List[Str],
+    // how to get it
+    pub get: Str,
+}
+
+pub fn kinds() -> List[Kind] {
+    [
+        Kind { name: "go", program: "gopls", files: [("go", "go")], others: ["go.mod", "go.sum", "go.work"], get: "go install golang.org/x/tools/gopls@latest" },
+        Kind { name: "rust", program: "rust-analyzer", files: [("rs", "rust")], others: ["Cargo.toml", "Cargo.lock"], get: "rustup component add rust-analyzer" },
+        Kind { name: "typescript", program: "TypeScript", files: [("ts", "typescript"), ("tsx", "typescriptreact"), ("mts", "typescript"), ("cts", "typescript"), ("js", "javascript"), ("jsx", "javascriptreact"), ("mjs", "javascript"), ("cjs", "javascript")], others: ["package.json", "tsconfig.json", "jsconfig.json"], get: "npm install -g typescript typescript-language-server" },
+        Kind { name: "python", program: "Pyright", files: [("py", "python"), ("pyi", "python")], others: ["pyproject.toml", "pyrightconfig.json"], get: "npm install -g pyright" },
+        Kind { name: "yaml", program: "yaml-language-server", files: [("yaml", "yaml"), ("yml", "yaml")], others: [], get: "npm install -g yaml-language-server" },
+        Kind { name: "helm", program: "helm_ls", files: [], others: ["Chart.yaml", "values.yaml"], get: "brew install helm-ls" },
+        Kind { name: "terraform", program: "terraform-ls", files: [("tf", "terraform"), ("tfvars", "terraform-vars")], others: [], get: "brew install hashicorp/tap/terraform-ls" },
+        Kind { name: "limen", program: "limen", files: [("lmn", "limen")], others: ["limen.toml"], get: "brew install limen" },
+        Kind { name: "c", program: "clangd", files: [("c", "c"), ("h", "c"), ("cc", "cpp"), ("cpp", "cpp"), ("cxx", "cpp"), ("hpp", "cpp"), ("hh", "cpp"), ("m", "objective-c"), ("mm", "objective-cpp")], others: ["compile_commands.json", "compile_flags.txt"], get: "brew install llvm" },
+        Kind { name: "shell", program: "bash-language-server", files: [("sh", "shellscript"), ("bash", "shellscript")], others: [], get: "npm install -g bash-language-server" },
+        Kind { name: "php", program: "Intelephense", files: [("php", "php")], others: ["composer.json"], get: "npm install -g intelephense" },
+    ]
+}
+
+pub fn kind(name: Str) -> Option[Kind] { kinds().find(|k| k.name == name) }
+
+fn last_part(path: Str) -> Str { path.slice((path.last_index_of("/") ?? -1) + 1, path.len()) }
+
+fn ending(path: Str) -> Str {
+    let name = last_part(path)
+    name.last_index_of(".").map(|i| name.slice(i + 1, name.len()).to_lower()) ?? ""
+}
+
+// Which server a file is for. `charts` are the folders of Helm's charts: a
+// template there is no YAML yet.
+pub fn kind_of(path: Str, charts: List[Str]) -> Option[Kind] {
+    let end = ending(path)
+    if (end == "yaml" || end == "yml" || end == "tpl") && charts.any(|c| path.starts_with(if c == "" { "templates/" } else { "{c}/templates/" })) { return kind("helm") }
+    kinds().find(|k| k.files.any(|f| f.0 == end))
+}
+
+fn language(self: Kind, path: Str) -> Str { self.files.find(|f| f.0 == ending(path)).map(|f| f.1) ?? self.name }
+
+// Whether a change of this file on the disk can be news to it.
+pub fn cares(self: Kind, path: Str) -> Bool {
+    let end = ending(path)
+    self.files.any(|f| f.0 == end) || self.others.contains(last_part(path)) || self.name == "helm" && (end == "yaml" || end == "tpl")
+}
+
+// ---------- places ----------
+
+pub fn uri(path: Str) -> Str {
+    let mut out: List[Str] = ["file://"]
+    let mut from = 0
+    for (i, c) in path.to_bytes().to_list().with_index() {
+        if c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 45 && c <= 57 || c == 95 || c == 126 { continue }
+        out.push(path.slice(from, i))
+        out.push("%{digit(c / 16)}{digit(c % 16)}")
+        from = i + 1
+    }
+    out.push(path.slice(from, path.len()))
+    out.join("")
+}
+
+fn digit(n: Int) -> Str { "0123456789ABCDEF".slice(n, n + 1) }
+
+// The path in one, "" where it names no file.
+pub fn path_of(uri: Str) -> Str {
+    if !uri.starts_with("file:///") { return "" }
+    let s = uri.slice(7, uri.len())
+    if !s.contains("%") { return s }
+    let b = s.to_bytes()
+    let mut out = bytes([])
+    let mut i = 0
+    while i < b.len() {
+        if b[i] == 37 && i + 2 < b.len() && let Some(n) = hex(b[i + 1]) && let Some(m) = hex(b[i + 2]) {
+            out.push(n * 16 + m)
+            i = i + 3
+        } else {
+            out.push(b[i])
+            i = i + 1
+        }
+    }
+    out.to_str()
+}
+
+fn hex(c: Int) -> Option[Int] {
+    if c >= 48 && c <= 57 { Some(c - 48) } else if c >= 65 && c <= 70 { Some(c - 55) } else if c >= 97 && c <= 102 { Some(c - 87) } else { None }
+}
+
+// How far a byte of a line is in the server's units, and the other way round.
+fn units(line: Str, at: Int, utf8: Bool) -> Int {
+    let at = at.min(line.len())
+    if utf8 { return at }
+    let mut n = 0
+    for c in line.slice(0, at).to_bytes().to_list() {
+        if c & 0xc0 != 0x80 { n = n + if c >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+fn byte(line: Str, n: Int, utf8: Bool) -> Int {
+    if utf8 { return n.max(0).min(line.len()) }
+    let b = line.to_bytes()
+    let mut left = n
+    let mut i = 0
+    while i < b.len() && left > 0 {
+        left = left - if b[i] >= 0xf0 { 2 } else { 1 }
+        i = i + 1
+        while i < b.len() && b[i] & 0xc0 == 0x80 { i = i + 1 }
+    }
+    i
+}
+
+test "places in a line, by bytes and by UTF-16" {
+    let s = "aé😀b"
+    for (at, n) in [(0, 0), (1, 1), (3, 2), (7, 4), (8, 5)] {
+        assert_eq((units(s, at, false), byte(s, n, false)), (n, at))
+        assert_eq((units(s, at, true), byte(s, at, true)), (at, at))
+    }
+    assert_eq(byte(s, 99, false), 8)
+    let p = "/w/a b/é@x-1.go"
+    assert_eq(uri(p), "file:///w/a%20b/%C3%A9%40x-1.go")
+    assert_eq(path_of(uri(p)), p)
+    assert_eq(path_of("untitled:1"), "")
+}
+
+// ---------- a server ----------
+
+pub enum State {
+    Starting,
+    Ready,
+    // its program is gone, and why
+    Gone(Str),
+}
+
+pub struct Server {
+    // by which its program is known to the runner
+    pub id: Int,
+    pub kind: Kind,
+    root: Str,
+    pub state: State,
+    utf8: Bool,
+    // 0 when it wants no text, 1 for all of it at each change, 2 for the change
+    sync: Int,
+    triggers: List[Str],
+    resolves: Bool,
+    // it is asked what is wrong, and does not say it by itself
+    pulls: Bool,
+    count: Int,
+    asked: List[(Int, Want)],
+    docs: Map[Str, Doc],
+    // what it said by itself is wrong, by path, and what it said when asked
+    pushed: Map[Str, List[Problem]],
+    pulled: Map[Str, List[Problem]],
+    // what it is busy with
+    works: List[(Str, Str)],
+    config: json.Value,
+}
+
+struct Doc {
+    lines: List[Str],
+    version: Int,
+}
+
+pub enum Want {
+    Meet,
+    Definition,
+    References,
+    Info,
+    // the names that can come at a place
+    Names,
+    More,
+    Symbols,
+    Wrong(Str),
+}
+
+pub struct Problem {
+    pub line: Int,
+    from: Int,
+    pub last: Int,
+    to: Int,
+    // 1 for an error, 2 for a warning, 3 and 4 for less
+    pub level: Int,
+    pub text: Str,
+    pub from_whom: Str,
+}
+
+// A part of a file.
+pub struct Spot {
+    pub path: Str,
+    pub line: Int,
+    pub from: Int,
+    pub to: Int,
+    // the line itself, as far as it is known
+    pub text: Str,
+}
+
+// Another text for a part of a file, whose ends are in the server's units.
+struct Change {
+    from: (Int, Int),
+    to: (Int, Int),
+    text: Str,
+}
+
+// A name that can come next.
+pub struct Name {
+    pub label: Str,
+    // a letter for what it is
+    pub sign: Str,
+    pub note: Str,
+    sort: Str,
+    filter: Str,
+    text: Str,
+    change: Option[Change],
+    more: List[Change],
+    whole: json.Value,
+}
+
+pub struct Symbol {
+    pub name: Str,
+    pub sign: Str,
+    pub depth: Int,
+    pub line: Int,
+    pub from: Int,
+}
+
+pub enum Heard {
+    Ready_,
+    Places(Want, List[Spot]),
+    Info_(List[(Bool, Str)]),
+    // and whether there are more once more is typed
+    Names_(List[Name], Bool),
+    // what else goes with one that was taken, in bytes: from, to and the text
+    More_(List[((Int, Int), (Int, Int), Str)]),
+    Symbols_(Str, List[Symbol]),
+    // it cannot say
+    Nothing(Want),
+}
+
+fn obj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Obj(fields.map(|f| json.field(f.0, f.1))) }
+
+fn str(s: Str) -> json.Value { json.Value.Str(s) }
+
+fn int(n: Int) -> json.Value { json.Value.Int(n) }
+
+fn yes(b: Bool) -> json.Value { json.Value.Bool(b) }
+
+fn word(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+fn number(v: json.Value, key: Str) -> Int { v.get(key).flat_map(|x| x.as_int()) ?? 0 }
+
+fn items(v: json.Value, key: Str) -> List[json.Value] { v.get(key).flat_map(|x| x.as_list()) ?? [] }
+
+fn part(v: json.Value, key: Str) -> json.Value { v.get(key) ?? json.Value.Null }
+
+fn is_on(v: json.Value, key: Str) -> Bool {
+    match part(v, key) {
+        Null => false,
+        Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub fn new(id: Int, kind: Kind, root: Str, config: json.Value) -> Server {
+    Server { id: id, kind: kind, root: root, state: Starting, utf8: false, sync: 1, triggers: [], resolves: false, pulls: false, count: 0, asked: [], docs: map(), pushed: map(), pulled: map(), works: [], config: config }
+}
+
+fn ask(mut self: Server, method: Str, want: Want, params: json.Value) -> json.Value {
+    self.count = self.count + 1
+    self.asked.push((self.count, want))
+    obj([("jsonrpc", str("2.0")), ("id", int(self.count)), ("method", str(method)), ("params", params)])
+}
+
+fn tell(method: Str, params: json.Value) -> json.Value { obj([("jsonrpc", str("2.0")), ("method", str(method)), ("params", params)]) }
+
+fn doc_id(path: Str) -> (Str, json.Value) { ("textDocument", obj([("uri", str(uri(path)))])) }
+
+// The first thing it is told: what it may expect of this editor.
+pub fn meet(mut self: Server, first: json.Value) -> json.Value {
+    let folder = obj([("uri", str(uri(self.root))), ("name", str(last_part(self.root)))])
+    let can = obj([
+        ("general", obj([("positionEncodings", json.Value.Arr([str("utf-8"), str("utf-16")]))])),
+        ("window", obj([("workDoneProgress", yes(true))])),
+        ("workspace", obj([("configuration", yes(true)), ("workspaceFolders", yes(true)), ("didChangeConfiguration", obj([("dynamicRegistration", yes(true))])), ("didChangeWatchedFiles", obj([("dynamicRegistration", yes(true))])), ("diagnostics", obj([("refreshSupport", yes(true))]))])),
+        ("textDocument", obj([
+            ("synchronization", obj([("didSave", yes(true))])),
+            ("hover", obj([("contentFormat", json.Value.Arr([str("markdown"), str("plaintext")]))])),
+            ("definition", obj([("linkSupport", yes(false))])),
+            ("references", obj([])),
+            ("documentSymbol", obj([("hierarchicalDocumentSymbolSupport", yes(true))])),
+            ("publishDiagnostics", obj([])),
+            ("diagnostic", obj([])),
+            ("completion", obj([("contextSupport", yes(true)), ("completionItem", obj([("snippetSupport", yes(false)), ("labelDetailsSupport", yes(true)), ("resolveSupport", obj([("properties", json.Value.Arr([str("additionalTextEdits")]))]))]))])),
+        ])),
+    ])
+    self.ask("initialize", Meet, obj([("processId", json.Value.Null), ("clientInfo", obj([("name", str("Limen Code"))])), ("rootPath", str(self.root)), ("rootUri", str(uri(self.root))), ("workspaceFolders", json.Value.Arr([folder])), ("capabilities", can), ("initializationOptions", first)]))
+}
+
+// ---------- texts ----------
+
+pub fn knows(self: Server, path: Str) -> Bool { self.docs.contains(path) }
+
+pub fn open_files(self: Server) -> List[Str] { self.docs.keys() }
+
+// Tells it the text that a file has here, saved or not, if that is news.
+pub fn show(mut self: Server, path: Str, lines: List[Str]) -> List[json.Value] {
+    if self.state != Ready { return [] }
+    let mut out: List[json.Value] = []
+    match self.docs.get(path) {
+        None => {
+            self.docs[path] = Doc { lines: lines, version: 1 }
+            out.push(tell("textDocument/didOpen", obj([("textDocument", obj([("uri", str(uri(path))), ("languageId", str(self.kind.language(path))), ("version", int(1)), ("text", str(lines.join("\n")))]))])))
+        },
+        Some(d) => {
+            let Some((at, gone, came)) = apart(d.lines, lines) else { return [] }
+            self.docs[path] = Doc { lines: lines, version: d.version + 1 }
+            for all in [false, true] {
+                let some = if all { self.pulled } else { self.pushed }
+                let moved = moved(some.get(path) ?? [], at, gone, came)
+                if all { self.pulled[path] = moved } else { self.pushed[path] = moved }
+            }
+            if self.sync == 0 { return [] }
+            let what = if self.sync == 2 { self.change(d.lines, lines, at, gone, came) } else { obj([("text", str(lines.join("\n")))]) }
+            out.push(tell("textDocument/didChange", obj([("textDocument", obj([("uri", str(uri(path))), ("version", int(d.version + 1))])), ("contentChanges", json.Value.Arr([what]))])))
+        },
+    }
+    out + self.pull(path)
+}
+
+// What is wrong there, for one that has to be asked.
+fn pull(mut self: Server, path: Str) -> List[json.Value] {
+    if !self.pulls { return [] }
+    self.drop(Wrong(path)) + [self.ask("textDocument/diagnostic", Wrong(path), obj([doc_id(path)]))]
+}
+
+// An answer that is not waited for any more.
+fn drop(mut self: Server, want: Want) -> List[json.Value] {
+    let old = self.asked.filter(|a| a.1 == want)
+    self.asked = self.asked.filter(|a| a.1 != want)
+    old.map(|a| tell("$/cancelRequest", obj([("id", int(a.0))])))
+}
+
+pub fn hide(mut self: Server, path: Str) -> List[json.Value] {
+    if !self.docs.contains(path) { return [] }
+    self.docs.remove(path)
+    self.pulled.remove(path)
+    self.drop(Wrong(path)) + [tell("textDocument/didClose", obj([doc_id(path)]))]
+}
+
+pub fn saved(self: Server, path: Str) -> List[json.Value] {
+    if self.docs.contains(path) { [tell("textDocument/didSave", obj([doc_id(path)]))] } else { [] }
+}
+
+// Other settings from now on.
+pub fn set(mut self: Server, config: json.Value) -> List[json.Value] {
+    if self.config == config { return [] }
+    self.config = config
+    if self.state == Ready { [tell("workspace/didChangeConfiguration", obj([("settings", config)]))] } else { [] }
+}
+
+// Where two texts differ: from which line, how many lines of the first, and how
+// many of the second. None when they do not.
+fn apart(a: List[Str], b: List[Str]) -> Option[(Int, Int, Int)] {
+    let least = a.len().min(b.len())
+    let mut i = 0
+    while i < least && a[i] == b[i] { i = i + 1 }
+    if i == a.len() && i == b.len() { return None }
+    let mut n = 0
+    while n < least - i && a[a.len() - 1 - n] == b[b.len() - 1 - n] { n = n + 1 }
+    Some((i, a.len() - n - i, b.len() - n - i))
+}
+
+fn change(self: Server, old: List[Str], new: List[Str], at: Int, gone: Int, came: Int) -> json.Value {
+    let end = |i: Int| (i, units(old[i], old[i].len(), self.utf8))
+    let text = new.skip(at).take(came).join("\n")
+    let (from, to, text) = if at + gone < old.len() {
+        ((at, 0), (at + gone, 0), if came == 0 { "" } else { "{text}\n" })
+    } else if gone == 0 {
+        // after the last line
+        (end(at - 1), end(at - 1), "\n{text}")
+    } else if came == 0 && at > 0 {
+        (end(at - 1), end(old.len() - 1), "")
+    } else {
+        ((at, 0), end(old.len() - 1), text)
+    }
+    obj([("range", obj([("start", place(from)), ("end", place(to))])), ("text", str(text))])
+}
+
+fn place(p: (Int, Int)) -> json.Value { obj([("line", int(p.0)), ("character", int(p.1))]) }
+
+// Problems go along with their lines until it says anew what is wrong.
+fn moved(some: List[Problem], at: Int, gone: Int, came: Int) -> List[Problem] {
+    let by = |line: Int| if line >= at + gone { line + came - gone } else { line }
+    some.map(|p| if p.last < at { p } else { { p with line: by(p.line), last: by(p.last) } })
+}
+
+// ---------- questions ----------
+
+fn at_place(self: Server, path: Str, at: (Int, Int)) -> List[(Str, json.Value)] {
+    let line = self.docs.get(path).flat_map(|d| d.lines.get(at.0)) ?? ""
+    [doc_id(path), ("position", place((at.0, units(line, at.1, self.utf8))))]
+}
+
+// Asks about a place in a file that it was shown. A question of the same kind
+// that has no answer yet is taken back.
+pub fn about(mut self: Server, want: Want, path: Str, at: (Int, Int)) -> List[json.Value] {
+    if self.state != Ready || !self.docs.contains(path) { return [] }
+    let with = self.at_place(path, at)
+    let (method, more) = match want {
+        Definition => ("definition", []),
+        References => ("references", [("context", obj([("includeDeclaration", yes(true))]))]),
+        Info => ("hover", []),
+        _ => { return [] },
+    }
+    self.drop(want) + [self.ask("textDocument/{method}", want, obj(with + more))]
+}
+
+// What can come at a place, after `sign` was typed there if it is one that says
+// so, or else in a word.
+pub fn next(mut self: Server, path: Str, at: (Int, Int), sign: Str) -> List[json.Value] {
+    if self.state != Ready || !self.docs.contains(path) { return [] }
+    let why = if self.triggers.contains(sign) { obj([("triggerKind", int(2)), ("triggerCharacter", str(sign))]) } else { obj([("triggerKind", int(1))]) }
+    let with = self.at_place(path, at)
+    self.drop(Names) + [self.ask("textDocument/completion", Names, obj(with + [("context", why)]))]
+}
+
+pub fn triggers_at(self: Server, sign: Str) -> Bool { sign.trim() != "" && self.triggers.contains(sign) }
+
+pub fn symbols(mut self: Server, path: Str) -> List[json.Value] {
+    if self.state != Ready || !self.docs.contains(path) { return [] }
+    self.drop(Symbols) + [self.ask("textDocument/documentSymbol", Symbols, obj([doc_id(path)]))]
+}
+
+// ---------- answers ----------
+
+// Takes a message from it: what to send back, and what it says.
+pub fn hear(mut self: Server, v: json.Value) -> (List[json.Value], List[Heard]) {
+    let method = word(v, "method")
+    let id = v.get("id")
+    let params = part(v, "params")
+    if method != "" && let Some(id) = id { return self.serve(id, method, params) }
+    if method != "" {
+        self.note(method, params)
+        return ([], [])
+    }
+    let Some(n) = id.flat_map(|x| x.as_int()) else { return ([], []) }
+    // one that was taken back is answered too
+    let Some((_, want)) = self.asked.find(|a| a.0 == n) else { return ([], []) }
+    self.asked = self.asked.filter(|a| a.0 != n)
+    let r = part(v, "result")
+    if let Some(e) = v.get("error") {
+        if want == Meet { self.state = Gone(word(e, "message")) }
+        return ([], if let Wrong(_) = want { [] } else { [Nothing(want)] })
+    }
+    match want {
+        Meet => {
+            self.learn(part(r, "capabilities"))
+            self.state = Ready
+            ([tell("initialized", obj([])), tell("workspace/didChangeConfiguration", obj([("settings", self.config)]))], [Ready_])
+        },
+        Definition | References => ([], [Places(want, self.spots(r))]),
+        Info => ([], [Info_(read_info(part(r, "contents")))]),
+        Names => {
+            let all = r.as_list() ?? items(r, "items")
+            ([], [Names_(all.map(|x| self.name(x)), is_on(r, "isIncomplete"))])
+        },
+        More => ([], [More_(self.name(r).more.map(|c| (c.from, c.to, c.text)))]),
+        Symbols => {
+            let mut out: List[Symbol] = []
+            self.gather(r.as_list() ?? [], 0, mut out)
+            ([], [Symbols_("", out)])
+        },
+        Wrong(path) => {
+            if word(r, "kind") != "unchanged" { self.pulled[path] = items(r, "items").map(read_problem) }
+            ([], [])
+        },
+    }
+}
+
+fn learn(mut self: Server, can: json.Value) {
+    self.utf8 = word(can, "positionEncoding") == "utf-8"
+    let sync = part(can, "textDocumentSync")
+    self.sync = sync.as_int() ?? number(sync, "change")
+    let names = part(can, "completionProvider")
+    self.triggers = items(names, "triggerCharacters").flat_map(|x| if let Some(s) = x.as_str() { [s] } else { [] })
+    self.resolves = is_on(names, "resolveProvider")
+    self.pulls = is_on(can, "diagnosticProvider")
+}
+
+// What it asks of the editor. Every question has an answer, or it would wait.
+fn serve(mut self: Server, id: json.Value, method: Str, params: json.Value) -> (List[json.Value], List[Heard]) {
+    let answer = |v: json.Value| obj([("jsonrpc", str("2.0")), ("id", id), ("result", v)])
+    match method {
+        "workspace/configuration" => ([answer(json.Value.Arr(items(params, "items").map(|x| self.setting(word(x, "section")))))], []),
+        "workspace/workspaceFolders" => ([answer(json.Value.Arr([obj([("uri", str(uri(self.root))), ("name", str(last_part(self.root)))])]))], []),
+        "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => ([answer(json.Value.Null)], []),
+        "workspace/diagnostic/refresh" => {
+            let mut out = [answer(json.Value.Null)]
+            for path in self.docs.keys() { out = out + self.pull(path) }
+            (out, [])
+        },
+        // nothing is changed that was not asked for here
+        "workspace/applyEdit" => ([answer(obj([("applied", yes(false))]))], []),
+        "window/showDocument" => ([answer(obj([("success", yes(false))]))], []),
+        _ => ([obj([("jsonrpc", str("2.0")), ("id", id), ("error", obj([("code", int(-32601)), ("message", str("not known here"))]))])], []),
+    }
+}
+
+fn setting(self: Server, section: Str) -> json.Value {
+    let mut v = self.config
+    for key in section.split(".") {
+        if key != "" { v = part(v, key) }
+    }
+    v
+}
+
+fn note(mut self: Server, method: Str, params: json.Value) {
+    match method {
+        "textDocument/publishDiagnostics" => {
+            let path = path_of(word(params, "uri"))
+            let some = items(params, "diagnostics")
+            if path == "" { return }
+            if some.is_empty() { self.pushed.remove(path) } else { self.pushed[path] = some.map(read_problem) }
+        },
+        "$/progress" => {
+            let key = json.stringify(part(params, "token"))
+            let v = part(params, "value")
+            match word(v, "kind") {
+                "begin" => self.works.push((key, word(v, "title"))),
+                "end" => { self.works = self.works.filter(|w| w.0 != key) },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+}
+
+// What it does now, "" when it only waits.
+pub fn doing(self: Server) -> Str {
+    match self.state {
+        Starting => "starting",
+        Ready => self.works.last().map(|w| w.1) ?? "",
+        Gone(_) => "",
+    }
+}
+
+fn read_problem(v: json.Value) -> Problem {
+    let r = part(v, "range")
+    let (a, b) = (read_place(part(r, "start")), read_place(part(r, "end")))
+    let level = number(v, "severity")
+    Problem { line: a.0, from: a.1, last: b.0, to: b.1, level: if level == 0 { 1 } else { level }, text: word(v, "message"), from_whom: word(v, "source") }
+}
+
+fn read_place(v: json.Value) -> (Int, Int) { (number(v, "line"), number(v, "character")) }
+
+// What is wrong in a file, by lines, the worst first in each. Hints are left out.
+pub fn problems(self: Server, path: Str) -> List[Problem] {
+    ((self.pushed.get(path) ?? []) + (self.pulled.get(path) ?? [])).filter(|p| p.level < 4).sort_by(|p| (p.line, p.level, p.from))
+}
+
+pub fn troubled(self: Server) -> List[Str] {
+    let mut out = self.pushed.keys()
+    for p in self.pulled.keys() {
+        if !out.contains(p) { out.push(p) }
+    }
+    out.filter(|p| self.problems(p).len() > 0).sort()
+}
+
+// Which bytes of a line one is about: at least one of them.
+pub fn bytes_in(self: Server, p: Problem, line: Int, text: Str) -> (Int, Int) {
+    let from = if line == p.line { byte(text, p.from, self.utf8) } else { 0 }
+    let to = if line == p.last { byte(text, p.to, self.utf8) } else { text.len() }
+    if to > from { (from, to) } else if from < text.len() { (from, byte(text, units(text, from, false) + 1, false)) } else { ((from - 1).max(0), from.max(1)) }
+}
+
+fn spots(self: Server, r: json.Value) -> List[Spot] {
+    let all = match r {
+        Arr(some) => some,
+        Null => [],
+        _ => [r],
+    }
+    let mut out: List[Spot] = []
+    for x in all {
+        let path = path_of(word(x, "uri"))
+        if path == "" { continue }
+        let (a, b) = (read_place(part(part(x, "range"), "start")), read_place(part(part(x, "range"), "end")))
+        // the runner put the line there, but here it may be another by now
+        let text = self.docs.get(path).flat_map(|d| d.lines.get(a.0)) ?? word(x, "text")
+        let from = byte(text, a.1, self.utf8)
+        let s = Spot { path: path, line: a.0, from: from, to: if a.0 == b.0 { byte(text, b.1, self.utf8) } else { from }, text: text }
+        if !out.contains(s) { out.push(s) }
+    }
+    out
+}
+
+// What it says of a name: lines, and whether each is code.
+fn read_info(v: json.Value) -> List[(Bool, Str)] {
+    let text = |x: json.Value| match x {
+        Str(s) => s,
+        _ => if x.get("language").is_some() { "```\n{word(x, "value")}\n```" } else if word(x, "kind") == "plaintext" { "```\n{word(x, "value")}\n```" } else { word(x, "value") },
+    }
+    let all = match v {
+        Arr(some) => some.map(text).filter(|s| s.trim() != "").join("\n\n"),
+        _ => text(v),
+    }
+    let mut out: List[(Bool, Str)] = []
+    let mut code = false
+    for line in all.split("\n") {
+        let line = if line.ends_with("\r") { line.slice(0, line.len() - 1) } else { line }
+        if line.trim().starts_with("```") {
+            code = !code
+            continue
+        }
+        let s = if code { line.replace("\t", "    ") } else { plain(line.trim()) }
+        // one empty line between two parts is enough
+        if s.trim() == "" && (out.last().map(|l| l.1.trim() == "") ?? true) { continue }
+        out.push((code, s))
+    }
+    while let Some(l) = out.last() && l.1.trim() == "" { let _ = out.pop() }
+    out
+}
+
+// Markdown's text without its signs.
+fn plain(line: Str) -> Str {
+    if line.len() > 2 && line.replace("-", "").replace("*", "").replace("_", "") == "" { return "" }
+    let mut s = line
+    while s.starts_with("#") { s = s.slice(1, s.len()) }
+    s = s.replace("**", "").replace("`", "").replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+    for sign in ["__", "_", "*"] { s = unslanted(s, sign) }
+    // a link is its words
+    let mut out = ""
+    while let Some(i) = s.index_of("](") && let Some(from) = s.slice(0, i).last_index_of("[") && let Some(n) = s.slice(i, s.len()).index_of(")") {
+        out = "{out}{s.slice(0, from)}{s.slice(from + 1, i)}"
+        s = s.slice(i + n + 1, s.len())
+    }
+    s = "{out}{s}"
+    for c in ["_", "*", "[", "]", "(", ")", "#", "-", ".", "<", ">", "\{", "\}", "!", "+", "|", "\\"] { s = s.replace("\\{c}", c) }
+    s.trim()
+}
+
+// Without the signs around words that Markdown has bold or slanted, which are
+// also in names, but there they stand between letters.
+fn unslanted(line: Str, sign: Str) -> Str {
+    if !line.contains(sign) { return line }
+    let parts = line.split(sign)
+    let ends = |s: Str, last: Bool| {
+        let b = s.to_bytes()
+        if b.is_empty() { return true }
+        let c = if last { b[b.len() - 1] } else { b[0] }
+        !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128)
+    }
+    let mut out = parts[0]
+    let mut i = 1
+    while i < parts.len() {
+        // words between two signs, with none of theirs next to a space
+        if i + 1 < parts.len() && parts[i].trim() == parts[i] && parts[i] != "" && ends(parts[i - 1], true) && ends(parts[i + 1], false) {
+            out = "{out}{parts[i]}{parts[i + 1]}"
+            i = i + 2
+        } else {
+            out = "{out}{sign}{parts[i]}"
+            i = i + 1
+        }
+    }
+    out
+}
+
+test "words that are slanted lose their signs, and names keep theirs" for (line, to) in [("__greet__", "greet"), ("_@param_ string $n", "@param string $n"), ("f - *defined on line 2*", "f - defined on line 2"), ("a snake_case_name", "a snake_case_name"), ("2 * 3 * 4", "2 * 3 * 4"), ("_one", "_one"), ("*a* and *b*", "a and b")] {
+    assert_eq(plain(line), to)
+}
+
+fn gather(self: Server, some: List[json.Value], depth: Int, mut out: List[Symbol]) {
+    for x in some {
+        // the older form has a place in a file, and no others in it
+        let r = if x.get("selectionRange").is_some() { part(x, "selectionRange") } else { part(part(x, "location"), "range") }
+        let (line, from) = read_place(part(r, "start"))
+        out.push(Symbol { name: word(x, "name"), sign: symbol_sign(number(x, "kind")), depth: depth, line: line, from: from })
+        self.gather(items(x, "children"), depth + 1, mut out)
+    }
+}
+
+fn symbol_sign(n: Int) -> Str {
+    match n {
+        5 | 10 | 11 | 23 | 26 => "T",
+        6 | 9 => "m",
+        12 => "f",
+        7 | 8 | 20 | 22 => "p",
+        14 => "c",
+        2 | 3 | 4 => "M",
+        _ => "v",
+    }
+}
+
+// ---------- names that can come ----------
+
+fn read_change(v: json.Value) -> Change {
+    // one with two ranges says what to insert, and what to replace
+    let r = v.get("range") ?? part(v, "insert")
+    Change { from: read_place(part(r, "start")), to: read_place(part(r, "end")), text: word(v, "newText") }
+}
+
+fn name(self: Server, v: json.Value) -> Name {
+    let label = word(v, "label")
+    let or = |s: Str, other: Str| if s == "" { other } else { s }
+    let beside = part(v, "labelDetails")
+    let sign = match number(v, "kind") {
+        2 | 4 => "m",
+        3 => "f",
+        5 | 10 | 12 | 20 => "p",
+        7 | 8 | 13 | 22 | 25 => "T",
+        9 | 17 | 19 => "M",
+        14 | 15 => "k",
+        21 => "c",
+        6 => "v",
+        _ => "",
+    }
+    Name {
+        label: label,
+        sign: sign,
+        note: or(word(v, "detail"), or(word(beside, "description"), word(beside, "detail"))).replace("\n", " "),
+        sort: or(word(v, "sortText"), label),
+        filter: or(word(v, "filterText"), label),
+        text: or(word(v, "insertText"), label),
+        change: v.get("textEdit").map(read_change),
+        more: items(v, "additionalTextEdits").map(read_change),
+        whole: v,
+    }
+}
+
+// Those that go with what was typed, the best first, with the letters of each
+// label that were typed.
+pub fn fitting(names: List[Name], typed: Str) -> List[(Name, List[Int])] {
+    let low = typed.to_lower()
+    let mut out: List[((Int, Str, Str), Name, List[Int])] = []
+    for n in names {
+        let Some((score, _)) = find.rank(n.filter, low) else { continue }
+        let marks = find.rank(n.label, low).map(|r| r.1) ?? []
+        out.push(((-(score + 499) / 500, n.sort, n.label), n, marks))
+    }
+    out.sort_by(|x| x.0).take(200).map(|x| (x.1, x.2))
+}
+
+// What taking one does. It was asked for at the byte `at` of `line`, in a word
+// that begins at `word`: from which byte on there is another text, how many
+// bytes after the caret that takes the place of too, and the text.
+pub fn taken(self: Server, n: Name, line: Str, at: Int, word: Int) -> (Int, Int, Str) {
+    match n.change {
+        Some(c) => (byte(line, c.from.1, self.utf8), (byte(line, c.to.1, self.utf8) - at).max(0), c.text),
+        None => (word, 0, n.text),
+    }
+}
+
+// What else goes with it, as an import at the top of the file, in bytes of
+// these lines.
+pub fn along(self: Server, some: List[((Int, Int), (Int, Int), Str)], lines: List[Str]) -> List[((Int, Int), (Int, Int), Str)] {
+    let there = |p: (Int, Int)| {
+        // one past the last line is its end
+        if p.0 >= lines.len() { (lines.len() - 1, lines[lines.len() - 1].len()) } else { (p.0, byte(lines[p.0], p.1, self.utf8)) }
+    }
+    // from the end on, so that none moves the next
+    some.map(|c| (there(c.0), there(c.1), c.2)).sort_by(|c| c.0).reverse()
+}
+
+pub fn with_it(n: Name) -> List[((Int, Int), (Int, Int), Str)] { n.more.map(|c| (c.from, c.to, c.text)) }
+
+// Asks what else goes with one, where it did not say so at once.
+pub fn ask_more(mut self: Server, n: Name) -> List[json.Value] {
+    if !self.resolves || n.more.len() > 0 || self.state != Ready { return [] }
+    self.drop(More) + [self.ask("completionItem/resolve", More, n.whole)]
+}
+
+// ---------- tests ----------
+
+fn started(can: Str) -> Server {
+    let mut s = new(1, kinds()[0], "/w", json.parse(`{"a": {"b": 7}}`) ?? json.Value.Null)
+    let first = s.meet(json.Value.Null)
+    assert_eq(word(first, "method"), "initialize")
+    assert_eq(s.show("/w/a.go", ["x"]), [])
+    let (sent, said) = s.hear(json.parse("\{\"id\": 1, \"result\": \{\"capabilities\": {can}\}\}") ?? json.Value.Null)
+    assert_eq(said, [Ready_])
+    assert_eq(word(sent[0], "method"), "initialized")
+    s
+}
+
+fn said(s: Str) -> json.Value { json.parse(s) ?? panic("no JSON: {s}") }
+
+// What a server makes of a change, to hold against the text there is.
+fn applied(lines: List[Str], change: json.Value) -> List[Str] {
+    let text = lines.join("\n")
+    let at = |p: (Int, Int)| lines.take(p.0).sum_by(|l| l.len() + 1) + byte(lines[p.0], p.1, false)
+    let r = part(change, "range")
+    let (from, to) = (at(read_place(part(r, "start"))), at(read_place(part(r, "end"))))
+    "{text.slice(0, from)}{word(change, "text")}{text.slice(to, text.len())}".split("\n")
+}
+
+test "a server hears of each change, and only of that" {
+    let mut s = started(`{"textDocumentSync": 2}`)
+    let mut was = ["one", "zwei é", "three", ""]
+    assert_eq(s.show("/w/a.go", was).map(|m| word(m, "method")), ["textDocument/didOpen"])
+    assert_eq(s.show("/w/a.go", was), [])
+    for now in [["one", "zwei é!", "three", ""], ["zwei é!", "three", ""], ["zwei é!", "three", "", "", "é"], ["zwei é!"], ["é😀"], ["é😀", "a"], [""], ["a", "b"], ["a", "a", "b"]] {
+        let sent = s.show("/w/a.go", now)
+        assert_eq(sent.len(), 1)
+        assert_eq(applied(was, items(part(sent[0], "params"), "contentChanges")[0]), now)
+        was = now
+    }
+    assert_eq(s.hide("/w/a.go").len(), 1)
+    assert(!s.knows("/w/a.go"))
+}
+
+test "one that wants the whole text gets that, and is asked what is wrong" {
+    let mut s = started(`{"textDocumentSync": {"openClose": true, "change": 1}, "diagnosticProvider": {"interFileDependencies": true}, "positionEncoding": "utf-8"}`)
+    assert_eq(s.show("/w/a.go", ["é x"]).map(|m| word(m, "method")), ["textDocument/didOpen", "textDocument/diagnostic"])
+    let sent = s.show("/w/a.go", ["", "é x"])
+    // the older question is taken back, and its answer is passed over
+    assert_eq(sent.map(|m| word(m, "method")), ["textDocument/didChange", "$/cancelRequest", "textDocument/diagnostic"])
+    assert_eq(word(items(part(sent[0], "params"), "contentChanges")[0], "text"), "\né x")
+    let _ = s.hear(said(`{"id": 2, "result": {"kind": "full", "items": [{"range": {}, "message": "old"}]}}`))
+    assert_eq(s.problems("/w/a.go").len(), 0)
+    let _ = s.hear(said(`{"id": 3, "result": {"kind": "full", "items": [{"range": {"start": {"line": 1, "character": 3}, "end": {"line": 1, "character": 4}}, "message": "no x"}]}}`))
+    let p = s.problems("/w/a.go")[0]
+    assert_eq((p.line, p.level, p.text, s.bytes_in(p, 1, "é x")), (1, 1, "no x", (3, 4)))
+    // it stays at its line until there is news
+    let _ = s.show("/w/a.go", ["a", "b", "", "é x"])
+    assert_eq(s.problems("/w/a.go")[0].line, 3)
+    assert_eq(s.troubled(), ["/w/a.go"])
+}
+
+test "what a server asks is answered" {
+    let mut s = started("\{\}")
+    let (sent, _) = s.hear(said(`{"id": "x", "method": "workspace/configuration", "params": {"items": [{"section": "a.b"}, {"section": "c"}, {}]}}`))
+    assert_eq(json.stringify(part(sent[0], "result")), `[7,null,{"a":{"b":7}}]`)
+    let (sent, _) = s.hear(said(`{"id": 9, "method": "workspace/applyEdit", "params": {}}`))
+    assert_eq(json.stringify(sent[0]), `{"jsonrpc":"2.0","id":9,"result":{"applied":false}}`)
+    let (sent, _) = s.hear(said(`{"id": 9, "method": "what/ever"}`))
+    assert(sent[0].get("error").is_some())
+    let _ = s.hear(said(`{"method": "$/progress", "params": {"token": 1, "value": {"kind": "begin", "title": "Loading"}}}`))
+    assert_eq(s.doing(), "Loading")
+    let _ = s.hear(said(`{"method": "$/progress", "params": {"token": 1, "value": {"kind": "end"}}}`))
+    assert_eq(s.doing(), "")
+}
+
+test "places, words about them and symbols" {
+    let mut s = started("\{\}")
+    let _ = s.show("/w/a.go", ["é := f()"])
+    let sent = s.about(Definition, "/w/a.go", (0, 6))
+    assert_eq(json.stringify(part(part(sent[0], "params"), "position")), `{"line":0,"character":5}`)
+    let (_, heard) = s.hear(said(`{"id": 2, "result": {"uri": "file:///go/x.go", "text": "é f", "range": {"start": {"line": 4, "character": 2}, "end": {"line": 4, "character": 3}}}}`))
+    assert_eq(heard, [Places(Definition, [Spot { path: "/go/x.go", line: 4, from: 3, to: 4, text: "é f" }])])
+    let _ = s.about(Info, "/w/a.go", (0, 6))
+    let (_, heard) = s.hear(said("\{\"id\": 3, \"result\": \{\"contents\": \{\"kind\": \"markdown\", \"value\": \"```go\\nfunc f()\\n```\\n---\\n\\nDoes **it**, see [g](http://x) and `a\\\\_b`\"\}\}\}"))
+    assert_eq(heard, [Info_([(true, "func f()"), (false, ""), (false, "Does it, see g and a_b")])])
+    let _ = s.symbols("/w/a.go")
+    let (_, heard) = s.hear(said(`{"id": 4, "result": [{"name": "T", "kind": 23, "selectionRange": {"start": {"line": 1, "character": 5}}, "children": [{"name": "x", "kind": 8, "selectionRange": {"start": {"line": 2, "character": 1}}}]}]}`))
+    let Symbols_(_, some) = heard[0] else { panic("no symbols") }
+    assert_eq(some.map(|x| (x.name, x.sign, x.depth, x.line)), [("T", "T", 0, 1), ("x", "p", 1, 2)])
+    let _ = s.about(References, "/w/a.go", (0, 6))
+    assert_eq(s.hear(said(`{"id": 5, "error": {"code": 1, "message": "no"}}`)).1, [Nothing(References)])
+}
+
+test "names that go with what was typed" {
+    let mut s = started(`{"completionProvider": {"triggerCharacters": ["."], "resolveProvider": true}}`)
+    assert(s.triggers_at(".") && !s.triggers_at("x"))
+    let _ = s.show("/w/a.go", ["é.Pr"])
+    let sent = s.next("/w/a.go", (0, 3), ".")
+    assert_eq(number(part(part(sent[0], "params"), "context"), "triggerKind"), 2)
+    let (_, heard) = s.hear(said(`{"id": 2, "result": {"isIncomplete": true, "items": [
+        {"label": "Sprint", "kind": 3, "sortText": "0"},
+        {"label": "Println", "kind": 3, "sortText": "2", "detail": "func(a ...any)"},
+        {"label": "Print", "kind": 3, "sortText": "1", "textEdit": {"range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 4}}, "newText": "Print"}},
+        {"label": "Other", "kind": 3}]}}`))
+    let Names_(all, more) = heard[0] else { panic("no names") }
+    assert(more)
+    let some = fitting(all, "pr")
+    assert_eq(some.map(|n| n.0.label), ["Print", "Println", "Sprint"])
+    assert_eq(some[2].1, [1, 2])
+    assert_eq(s.taken(some[0].0, "é.Pr", 5, 3), (3, 0, "Print"))
+    assert_eq(s.taken(some[1].0, "é.Pr", 5, 3), (3, 0, "Println"))
+    // asked in the middle of a word, the rest of that goes too
+    assert_eq(s.taken(some[0].0, "é.Pr", 4, 3), (3, if some[0].0.change.is_some() { 1 } else { 0 }, "Print"))
+    // an import that goes with it, as it says once it is asked
+    assert_eq(word(s.ask_more(some[0].0)[0], "method"), "completionItem/resolve")
+    let (_, heard) = s.hear(said(`{"id": 3, "result": {"label": "Print", "additionalTextEdits": [{"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}, "newText": "import\n"}, {"range": {"start": {"line": 9, "character": 0}, "end": {"line": 9, "character": 0}}, "newText": "end"}]}}`))
+    let More_(more) = heard[0] else { panic("nothing goes with it") }
+    assert_eq(s.along(more, ["é.Pr"]), [((0, 5), (0, 5), "end"), ((0, 0), (0, 0), "import\n")])
+}
+
+test "which server a file is for" {
+    let of = |p: Str| kind_of(p, ["deploy/web"]).map(|k| k.name) ?? ""
+    assert_eq(["a/b.go", "x.TSX", "a.yaml", "deploy/web/templates/a.yaml", "deploy/web/values.yaml", "README.md", "go"].map(of), ["go", "typescript", "yaml", "helm", "yaml", "", ""])
+    let go = kinds()[0]
+    assert(go.cares("a/go.mod") && go.cares("b.go") && !go.cares("b.rs"))
+    assert_eq(kinds()[2].language("a.tsx"), "typescriptreact")
+}

@@ -51,7 +51,7 @@ fn main(root: Root) -> Result[(), IoError] {
                 app.step(mut a, m)
                 for ask in a.asks {
                     match ask {
-                        Shell(..) | Session(..) | Blink => keys.send(ask),
+                        Shell(..) | Session(..) | Speak(..) | Blink => keys.send(ask),
                         _ => asks.send(ask),
                     }
                 }

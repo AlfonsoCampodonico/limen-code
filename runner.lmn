@@ -4,18 +4,20 @@
 // system's sandbox: what holds it is that it may start only the programs it was
 // granted, and does only what is listed in `answer`.
 //
-//   runner --no-sandbox --grant fs=/ --grant 'exec=./in claude' --grant 'exec=./talk claude|codex|opencode' --grant exec=./notify --grant exec=./render --grant exec=git --grant exec=gh --grant exec=./seat --grant foreign=c -- SCRATCH
+//   runner --no-sandbox --grant fs=/ --grant 'exec=./in claude' --grant 'exec=./talk claude|codex|opencode' --grant exec=./notify --grant exec=./render --grant 'exec=./speak which|go|rust|…' --grant exec=git --grant exec=gh --grant exec=./seat --grant foreign=c -- SCRATCH
 //
 // It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
 // program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
 // a notification. `talk claude DIR FOLDER ARGS...` is `in` for one that is
 // talked with (chatwork.lmn). `render` starts Helm or Kustomize, only to write
-// down what they make of a folder (renderwork.lmn). `seat TERMINAL FOLDER SHELL` is the user's shell in a terminal
+// down what they make of a folder (renderwork.lmn), and `speak` a language server
+// in a folder that was said yes to (cluework.lmn). `seat TERMINAL FOLDER SHELL` is the user's shell in a terminal
 // (seat.lmn), of those that shells.lmn finds, and `foreign` is for termwork.lmn alone, to make terminals and pipes.
 // What is typed there can start anything, so what holds the rest to the list
 // does not hold that. SCRATCH is a folder of its own, for texts that a program
 // reads from a file.
 use chatwork
+use cluework
 use errands
 use gitwork
 use hubwork
@@ -49,6 +51,8 @@ fn answer(h: Hands, what: Str, ask: json.Value, hear: Chan[json.Value], say: fn(
         "render" => renderwork.answer(h.exec, h.disk, h.scratch, ask, |s| say(json.Value.Str(s))),
         "terminal" => termwork.answer(h.exec, h.c, shells.chosen(h.shells), ask, hear, |s| say(json.Value.Str(s))),
         "shells" => shells.answer(h.shells, text(ask, "pick")),
+        "servers" => cluework.which(h.exec, h.shells, text(ask, "folder"), ask.get("yes").flat_map(|x| x.as_bool()) ?? false),
+        "server" => cluework.answer(h.exec, h.disk, h.shells, ask, hear, say),
         "chat" => chatwork.answer(h.exec, h.c, h.disk, h.scratch, h.settings, ask, hear, |s| say(json.Value.Str(s))),
         _ => Err("it does not know how to {what}"),
     }

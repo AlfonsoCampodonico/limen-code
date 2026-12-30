@@ -42,6 +42,15 @@ to the reader of `.git`.
 - **Rendered text is compared by resource**, its kind, namespace and name, as Helm
   and Kustomize put them in another order when one is added. The letters at the end
   of a ConfigMap's name that say what is in it are left out of that.
+- **Language servers know the code**, and the app does not try to: `clue.lmn` is
+  what an editor says to one and makes of its answers, `cluework.lmn` starts it
+  beside the window. They are told the text as it is in the window, saved or not, of
+  the files that are shown, so a diff's new side has all of it. An answer that comes
+  once the caret is elsewhere is dropped. There is no renaming, no formatting and
+  nothing under a resting pointer: a canvas hears of the pointer only while it is
+  pressed.
+- **A folder is trusted by its path** for that, not its repository, so that the
+  worktree of somebody's pull request is asked about anew.
 - **Nushell starts through another shell**, `zsh -l -c` for most, as it reads none
   of the files that say where Homebrew's programs are. `$SHELL` stays the user's
   own, for programs that give it a line of `sh`.
@@ -85,6 +94,8 @@ to the reader of `.git`.
 26. Staging single lines, and leaving out changes of nothing but spaces.
 27. Images, before and after.
 28. What Helm and Kustomize make of a change, resource by resource.
+29. Definitions, references, names as one types and what is wrong, through language
+    servers.
 
 ## Next
 

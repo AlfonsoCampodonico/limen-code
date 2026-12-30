@@ -1,0 +1,238 @@
+// Language servers beside the window: started for a folder that the user said
+// yes to, once for each. What clue.lmn sends one and what that says cross as
+// they are, but for what the window has no use for. Each message has its length
+// before it.
+use clue
+use json
+use shells
+
+// The folders in which they may start, a line each.
+fn trusted(p: shells.Places) -> List[Str] { shells.kept(p, "servers").lines().filter(|l| l.starts_with("/")) }
+
+// Which servers there are, and in which folders they may start, after `folder`
+// was added to those or taken out, where that is not "".
+pub fn which(exec: Exec, p: shells.Places, folder: Str, yes: Bool) -> Result[json.Value, Str] {
+    if folder != "" {
+        if !folder.starts_with("/") || folder.contains("\n") { return Err("`{folder}` is no folder") }
+        let others = trusted(p).filter(|l| l != folder)
+        let now = if yes { [folder] + others } else { others }
+        shells.keep(p, "servers", now.map(|l| "{l}\n").join(""))?
+    }
+    let r = exec.run("./speak", ["which"]).map_error(|e| e.message())?
+    let list = |some: List[Str]| json.Value.Arr(some.map(|s| json.Value.Str(s)))
+    Ok(json.Value.Obj([json.field("all", list(r.stdout.lines().filter(|l| l != ""))), json.field("trusted", list(trusted(p)))]))
+}
+
+fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+// Starts the server `name` in the folder `at`, until it ends or is stopped.
+// `hear` brings
+//   {"tell": message}   for it
+//   {"look": [paths]}   which files of the folder it is to know as they are on
+//                       the disk: it is told of those that are others by now
+//   {"read": path}      a file that it named, wherever that is
+// and `say` takes its messages, and {"file": path, "text": ...} for the last.
+pub fn answer(exec: Exec, disk: Fs, p: shells.Places, ask: json.Value, hear: Chan[json.Value], say: fn(json.Value)) -> Result[json.Value, Str] {
+    let (name, at) = (text(ask, "name"), text(ask, "at"))
+    let Some(kind) = clue.kind(name) else { return Err("it is not known how to start that") }
+    if !trusted(p).contains(at) { return Err("This folder is not trusted yet") }
+    let server = exec.start("./speak", [name, at]).map_error(|e| "{kind.program} cannot be started: {e.message()}")?
+    // the files that it named, which are all that is read for the window
+    let named: Shared[Map[Str, Bool]] = shared(map())
+    let over: Chan[()] = channel(0)
+    let _ = group g interleaved until over.recv() {
+        g.go(|| {
+            let mut known: Option[Map[Str, Str]] = None
+            while let Some(v) = hear.recv() {
+                if let Some(m) = v.get("tell") {
+                    if server.write(framed(json.stringify(m))).is_err() { break }
+                } else if let Some(all) = v.get("look").flat_map(|x| x.as_list()) {
+                    let now = stamps(disk, at, all.flat_map(|x| if let Some(s) = x.as_str() { [s] } else { [] }))
+                    let news = known.map(|k| differing(k, now)) ?? []
+                    known = Some(now)
+                    if news.len() > 0 && server.write(framed(json.stringify(watched(at, news)))).is_err() { break }
+                } else if let Some(path) = v.get("read").flat_map(|x| x.as_str()) {
+                    let found = if named.get().contains(path) { disk.read(inner(path)).map_error(|e| e.message()) } else { Err("it was not asked for") }
+                    say(json.Value.Obj([json.field("file", json.Value.Str(path)), match found {
+                        Ok(s) => json.field("text", json.Value.Str(s)),
+                        Err(why) => json.field("why", json.Value.Str(why)),
+                    }]))
+                }
+            }
+        })
+        g.go(|| {
+            messages(|| server.read().map_error(|e| e.message()), |n| server.read_full(n).map_error(|e| e.message()), |body| {
+                if let Ok(v) = json.parse(body) && let Some(v) = useful(v, disk, named) { say(v) }
+            })
+            over.close()
+        })
+    }
+    let r = server.wait().map_error(|e| e.message())?
+    if r.code == 127 { return Err("{kind.program} is not installed, or not where your shell finds it") }
+    let said = r.stderr.trim().lines().filter(|l| l.trim() != "").last() ?? ""
+    Err(if said == "" { "{kind.program} has ended" } else { "{kind.program}: {said.trim()}" })
+}
+
+fn inner(path: Str) -> Str { path.slice(1, path.len()) }
+
+fn framed(body: Str) -> Str { "Content-Length: {body.len()}\r\n\r\n{body}" }
+
+// Takes the messages out of what comes, until it ends or makes no sense.
+fn messages(some: fn() -> Result[Str, Str], exactly: fn(Int) -> Result[Str, Str], each: fn(Str)) {
+    let mut had = ""
+    while true {
+        let Some(end) = had.index_of("\r\n\r\n") else {
+            let Ok(more) = some() else { return }
+            // no header is that long
+            if more == "" || had.len() > 65536 { return }
+            had = had + more
+            continue
+        }
+        let long = had.slice(0, end).split("\r\n").find(|l| l.to_lower().starts_with("content-length:")).flat_map(|l| l.slice(15, l.len()).trim().parse_int()) ?? -1
+        if long < 0 || long > 64 * 1024 * 1024 { return }
+        let from = end + 4
+        if had.len() - from >= long {
+            each(had.slice(from, from + long))
+            had = had.slice(from + long, had.len())
+        } else {
+            let begun = had.slice(from, had.len())
+            let Ok(rest) = exactly(long - begun.len()) else { return }
+            if begun.len() + rest.len() < long { return }
+            each(begun + rest)
+            had = ""
+        }
+    }
+}
+
+// ---------- what crosses ----------
+
+// A message without what the window does not show, and with the lines of the
+// places in it. None for one that is of no use at all.
+fn useful(v: json.Value, disk: Fs, named: Shared[Map[Str, Bool]]) -> Option[json.Value] {
+    if let "window/logMessage" | "$/logTrace" | "telemetry/event" | "window/showMessage" = text(v, "method") { return None }
+    let Some(r) = v.get("result") else { return Some(v) }
+    let mut texts: Map[Str, List[Str]] = map()
+    let now = match r {
+        Arr(some) => json.Value.Arr(all_lighter(some, disk, named, mut texts)),
+        Obj(_) => match r.get("items") {
+            Some(Arr(some)) => {
+                // what is left out is there once more of the name is typed
+                let cut = some.len() > most()
+                let r = with(r, "items", json.Value.Arr(all_lighter(some, disk, named, mut texts)))
+                if cut { with(r, "isIncomplete", json.Value.Bool(true)) } else { r }
+            },
+            _ => lighter(r, disk, named, mut texts),
+        },
+        _ => r,
+    }
+    Some(with(v, "result", now))
+}
+
+fn most() -> Int { 2000 }
+
+fn all_lighter(some: List[json.Value], disk: Fs, named: Shared[Map[Str, Bool]], mut texts: Map[Str, List[Str]]) -> List[json.Value] {
+    let mut out: List[json.Value] = []
+    for x in some.take(most()) { out.push(lighter(x, disk, named, mut texts)) }
+    out
+}
+
+fn lighter(x: json.Value, disk: Fs, named: Shared[Map[Str, Bool]], mut texts: Map[Str, List[Str]]) -> json.Value {
+    // a name that can come, which can have a page about it
+    if x.get("label").is_some() { return without(x, "documentation") }
+    let path = clue.path_of(text(x, "uri"))
+    let line = x.get("range").flat_map(|r| r.get("start")).flat_map(|p| p.get("line")).flat_map(|n| n.as_int())
+    let Some(line) = line else { return x }
+    if path == "" { return x }
+    if !texts.contains(path) {
+        let _ = named.update(|m| {
+            let mut m = m
+            m[path] = true
+            m
+        })
+        let small = disk.info(inner(path)).map(|i| i.size < 8 * 1024 * 1024) ?? false
+        texts[path] = if small { (disk.read(inner(path)) ?? "").split("\n") } else { [] }
+    }
+    let said = texts[path].get(line) ?? ""
+    // a line of a file that a program made can be the whole of it
+    with(x, "text", json.Value.Str(said.slice(0, 2000)))
+}
+
+fn without(v: json.Value, key: Str) -> json.Value { if let Obj(all) = v { json.Value.Obj(all.filter(|f| f.key != key)) } else { v } }
+
+fn with(v: json.Value, key: Str, to: json.Value) -> json.Value {
+    let Obj(all) = v else { return v }
+    if !all.any(|f| f.key == key) { return json.Value.Obj(all + [json.field(key, to)]) }
+    json.Value.Obj(all.map(|f| if f.key == key { json.field(key, to) } else { f }))
+}
+
+// ---------- the disk ----------
+
+fn stamps(disk: Fs, at: Str, paths: List[Str]) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    for p in paths {
+        if let Ok(i) = disk.info("{inner(at)}/{p}") { out[p] = "{i.modified_ms.value()} {i.size}" }
+    }
+    out
+}
+
+// The files that came, 1, are others, 2, or are gone, 3.
+fn differing(was: Map[Str, Str], now: Map[Str, Str]) -> List[(Str, Int)] {
+    let mut out: List[(Str, Int)] = []
+    for (p, s) in now.entries() {
+        match was.get(p) {
+            None => out.push((p, 1)),
+            Some(old) => if old != s { out.push((p, 2)) },
+        }
+    }
+    for p in was.keys() {
+        if !now.contains(p) { out.push((p, 3)) }
+    }
+    out
+}
+
+fn watched(at: Str, news: List[(Str, Int)]) -> json.Value {
+    let changes = news.map(|n| json.Value.Obj([json.field("uri", json.Value.Str(clue.uri("{at}/{n.0}"))), json.field("type", json.Value.Int(n.1))]))
+    json.Value.Obj([json.field("jsonrpc", json.Value.Str("2.0")), json.field("method", json.Value.Str("workspace/didChangeWatchedFiles")), json.field("params", json.Value.Obj([json.field("changes", json.Value.Arr(changes))]))])
+}
+
+// ---------- tests ----------
+
+test "messages are taken out of what comes, however it comes" for size in [1, 3, 7, 20, 1000] {
+    let bodies = ["\{\}", "\{\"a\": \"é😀\"\}", "[1, 2, 3]"]
+    let all = shared(bodies.map(framed).join("") + "Content-Length: 5\r\n\r\nab")
+    let take = |n: Int| {
+        let s = all.get()
+        all.set(s.slice(n, s.len()))
+        s.slice(0, n)
+    }
+    let heard: Shared[List[Str]] = shared([])
+    messages(|| Ok(take(size)), |n| Ok(take(n)), |s| {
+        let _ = heard.update(|l| l + [s])
+    })
+    assert_eq(heard.get(), bodies)
+}
+
+test "only what a server named is read for the window" (fs: virtual Fs) {
+    assert(fs.make_dir("go").is_ok())
+    assert(fs.write("go/x.go", "package x\nfunc F()\n").is_ok())
+    let named: Shared[Map[Str, Bool]] = shared(map())
+    let Ok(v) = json.parse(`{"id": 1, "result": [{"uri": "file:///go/x.go", "range": {"start": {"line": 1, "character": 5}}}]}`) else { panic("no JSON") }
+    let Some(now) = useful(v, fs, named) else { panic("nothing") }
+    assert(json.stringify(now).contains("func F()"))
+    assert_eq(named.get().keys(), ["/go/x.go"])
+    let Ok(v) = json.parse(`{"id": 1, "result": {"items": [{"label": "x", "documentation": "long"}]}}`) else { panic("no JSON") }
+    assert_eq(useful(v, fs, named).map(|x| json.stringify(x)), Some(`{"id":1,"result":{"items":[{"label":"x"}]}}`))
+    let Ok(v) = json.parse(`{"method": "window/logMessage"}`) else { panic("no JSON") }
+    assert_eq(useful(v, fs, named), None)
+}
+
+test "files that are others by now" (fs: virtual Fs) {
+    assert(fs.make_dir("w").is_ok())
+    for f in ["w/a", "w/b", "w/c"] { assert(fs.write(f, "one").is_ok()) }
+    let was = stamps(fs, "/w", ["a", "b", "c"])
+    assert(fs.write("w/b", "another").is_ok())
+    assert(fs.write("w/d", "").is_ok())
+    assert(fs.remove("w/c").is_ok())
+    assert_eq(differing(was, stamps(fs, "/w", ["a", "b", "c", "d"])), [("b", 2), ("d", 1), ("c", 3)])
+    assert(json.stringify(watched("/w", [("b", 2)])).contains(`{"uri":"file:///w/b","type":2}`))
+}

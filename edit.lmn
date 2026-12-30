@@ -27,6 +27,8 @@ struct Step {
     was: ((Int, Int), (Int, Int)),
     // letters typed one after the other are one step
     typed: Bool,
+    // it is taken back together with the one before
+    joined: Bool,
 }
 
 pub fn draft(lines: List[Str]) -> Draft {
@@ -132,7 +134,7 @@ fn put_lines(mut self: Draft, from: (Int, Int), to: (Int, Int), came: List[Str],
         self.done[self.done.len() - 1] = { s with came: [s.came[0] + came[0]], number: self.steps }
         return
     }
-    self.done.push(Step { number: self.steps, from: from, gone: gone, came: came, was: was, typed: typed && came.len() == 1 })
+    self.done.push(Step { number: self.steps, from: from, gone: gone, came: came, was: was, typed: typed && came.len() == 1, joined: false })
 }
 
 // Has other lines in the place of `n` from `at` on, as one step, with the caret
@@ -167,6 +169,7 @@ pub fn undo(mut self: Draft) {
     self.from = s.was.0
     self.to = s.was.1
     self.undone.push(s)
+    if s.joined { self.undo() }
 }
 
 pub fn redo(mut self: Draft) {
@@ -175,6 +178,7 @@ pub fn redo(mut self: Draft) {
     self.from = end_of(s.from, s.came)
     self.to = self.from
     self.done.push({ s with typed: false })
+    if self.undone.last().map(|n| n.joined) == Some(true) { self.redo() }
 }
 
 pub fn can_undo(self: Draft) -> Bool { !self.done.is_empty() }
@@ -185,6 +189,25 @@ pub fn can_redo(self: Draft) -> Bool { !self.undone.is_empty() }
 pub fn write(mut self: Draft, text: Str) {
     let (from, to) = self.sorted()
     self.put(from, to, text, text.len() < 5)
+}
+
+// Has a text in the place of what is from one place to another, with the caret
+// after it.
+pub fn replace(mut self: Draft, from: (Int, Int), to: (Int, Int), text: Str) { self.put(from, to, text, false) }
+
+// The same elsewhere, with the caret where it is in the text, as an import that
+// goes with a name.
+// `joined` has it taken back together with what was done before.
+pub fn also(mut self: Draft, from: (Int, Int), to: (Int, Int), text: Str, joined: Bool) {
+    let was = self.to
+    let lines = self.lines.len()
+    let steps = self.done.len()
+    self.put(from, to, text, false)
+    if joined && self.done.len() > steps && steps > 0 { self.done[steps] = { self.done[steps] with joined: true } }
+    let after = self.to
+    let now = if was < to { was } else if was.0 == to.0 { (after.0, after.1 + was.1 - to.1) } else { (was.0 + self.lines.len() - lines, was.1) }
+    self.from = now
+    self.to = now
 }
 
 // What a line is moved in by: a tab, or as many spaces as the file has.
@@ -462,4 +485,19 @@ test "lines in the place of others" for (at, n, others, want) in [
     assert_eq(d.lines.join("|"), want)
     d.undo()
     assert_eq(d.lines.join("|"), "a|b|c")
+}
+
+test "a name takes the place of what was typed, and an import comes with it" {
+    let mut d = draft(["import a", "", "x.Pr()"])
+    d.replace((2, 2), (2, 4), "Print")
+    assert_eq((d.lines[2], d.to), ("x.Print()", (2, 7)))
+    d.also((0, 8), (0, 8), "\nimport b", true)
+    assert_eq((d.text(), d.from, d.to), ("import a\nimport b\n\nx.Print()", (3, 7), (3, 7)))
+    d.also((3, 0), (3, 1), "yy", false)
+    assert_eq((d.lines[3], d.to), ("yy.Print()", (3, 8)))
+    d.undo()
+    d.undo()
+    assert_eq(d.text(), "import a\n\nx.Pr()")
+    d.redo()
+    assert_eq(d.text(), "import a\nimport b\n\nx.Print()")
 }

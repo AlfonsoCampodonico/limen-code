@@ -17,7 +17,7 @@ mkdir -p "$usr/bin" "$lib/runner" "$usr/share/applications" "$usr/share/doc/lime
 "$limen" build runner.lmn -o "$lib/runner/limen-code-runner"
 "$limen" build seat.lmn -o "$lib/runner/limen-code-seat"
 strip "$lib/limen-code" "$lib/runner/limen-code-runner" "$lib/runner/limen-code-seat"
-for f in start run in talk notify render seat; do install -m 755 "dev/app/$f" "$lib/runner/"; done
+for f in start run in talk notify render speak seat; do install -m 755 "dev/app/$f" "$lib/runner/"; done
 install -m 755 dev/app/limen-code "$lib/open"
 ln -s ../lib/limen-code/open "$usr/bin/limen-code"
 

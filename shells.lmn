@@ -55,10 +55,23 @@ pub fn all(p: Places) -> List[Str] {
     out
 }
 
+// What is kept from one run to the next under a name, "" for nothing.
+pub fn kept(p: Places, name: Str) -> Str { p.home.1.read("{kept_in()}/{name}") ?? "" }
+
+pub fn keep(p: Places, name: Str, text: Str) -> Result[(), Str] {
+    let mut at = ""
+    for part in kept_in().split("/") {
+        at = if at == "" { part } else { "{at}/{part}" }
+        // it can be there already, and else writing says what is wrong
+        let _ = p.home.1.make_dir(at)
+    }
+    p.home.1.write("{kept_in()}/{name}", text).map_error(|e| "What you chose cannot be kept: {e.message()}")
+}
+
 // The one that new terminals have: the user's own, "", unless another was
 // chosen and is still there.
 pub fn chosen(p: Places) -> Str {
-    let was = (p.home.1.read("{kept_in()}/shell") ?? "").trim()
+    let was = kept(p, "shell").trim()
     if was != "" && all(p).contains(was) { was } else { "" }
 }
 
@@ -67,13 +80,7 @@ pub fn answer(p: Places, pick: Str) -> Result[json.Value, Str] {
     let list = all(p)
     if pick != "" {
         if !list.contains(pick) { return Err("`{pick}` is no shell that is known here") }
-        let mut at = ""
-        for part in kept_in().split("/") {
-            at = if at == "" { part } else { "{at}/{part}" }
-            // it can be there already, and else writing says what is wrong
-            let _ = p.home.1.make_dir(at)
-        }
-        p.home.1.write("{kept_in()}/shell", if pick == p.login { "" } else { "{pick}\n" }).map_error(|e| "What you chose cannot be kept: {e.message()}")?
+        keep(p, "shell", if pick == p.login { "" } else { "{pick}\n" })?
     }
     let now = chosen(p)
     let now = if now == "" { list.get(0) ?? "" } else { now }

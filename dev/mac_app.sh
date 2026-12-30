@@ -37,7 +37,7 @@ sign --entitlements dev/release/limen-code.entitlements "$runner/limen-code-runn
 # and what a terminal's shell starts as
 "$limen" build seat.lmn -o "$runner/limen-code-seat"
 sign "$runner/limen-code-seat"
-cp dev/app/start dev/app/run dev/app/in dev/app/talk dev/app/notify dev/app/render dev/app/seat "$runner/"
+cp dev/app/start dev/app/run dev/app/in dev/app/talk dev/app/notify dev/app/render dev/app/speak dev/app/seat "$runner/"
 cp dev/app/limen-code "$app/Contents/MacOS/"
 chmod +x "$runner"/* "$app/Contents/MacOS/limen-code"
 
