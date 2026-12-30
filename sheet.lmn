@@ -6,6 +6,7 @@ use md/blocks
 use md/inline
 use page/fonts
 use page/layout
+use page/marks
 use page/paper
 use tex/reader
 use text
@@ -40,8 +41,9 @@ pub fn is_markdown(path: Str) -> Bool {
 // Whether a file has a page.
 pub fn is_paged(path: Str) -> Bool { is_markdown(path) || reader.is_tex(path) }
 
-// Reads the text again if it is another, and lays out what that changes.
-pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str], width: Float, size: Float, photos: Map[Str, ui.Photo], texts: Map[Str, Str]) {
+// Reads the text again if it is another, and lays out what that changes. What
+// is `said` is in the system's letters, as a file's page is not.
+pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str], width: Float, size: Float, photos: Map[Str, ui.Photo], texts: Map[Str, Str], said: Bool = false) {
     let anew = self.path != path || self.lines != lines || self.texts != texts
     if anew {
         self.path = path
@@ -64,7 +66,7 @@ pub fn update(mut self: Sheet, letters: fonts.Fonts, path: Str, lines: List[Str]
         self.width = width
         self.size = size
         self.photos = photos
-        let with = layout.Paper { fonts: letters, size: size, refs: self.doc.refs, photos: photos }
+        let with = layout.Paper { letters: if said { marks.plain() } else { marks.typed() }, fonts: letters, size: size, refs: self.doc.refs, photos: photos }
         self.page = match self.tex {
             Some(doc) => paper.page(with, doc, width, self.page),
             None => layout.page(with, self.doc, width, self.page),

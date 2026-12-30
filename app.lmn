@@ -289,6 +289,8 @@ enum What {
     // another session for the agent's view, and how the one there goes about it
     Sessions,
     Ways,
+    // what allows more than what it asks for now
+    Always,
     // a new pull request's text, its title first, and the branch it is for
     Proposal,
     Toward,
@@ -694,6 +696,8 @@ pub enum Msg {
     StopChat,
     EndChat(Int),
     GoAbout(Str),
+    // the answer to what a session asks, by that and its number
+    Granted(Int, Str, Int),
     // whether to notify when one waits
     Notifies,
     // to the conversation of the next that waits
@@ -2194,7 +2198,7 @@ fn prepare_sheet(mut a: App) {
         if key.0 == path && let Some(s) = one { texts[key.1] = s }
     }
     let (_, _, wide) = sheet_box(a)
-    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + if a.inside { 0.5 } else { 1.5 }, photos, texts)
+    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + if a.inside { 0.5 } else { 1.5 }, photos, texts, a.inside)
     // what it takes in may take in more
     let more = a.sheet.needs.filter(|n| !a.texts.contains((path, n)))
     if more.len() > 0 && this_file(a) != "" {
@@ -2975,7 +2979,7 @@ fn field(a: App) -> Option[ui.Edit] {
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
@@ -3091,6 +3095,11 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
         },
         Proposal => [],
         Sessions => session_picks(a, line.to_lower()),
+        Always => {
+            let Some(c) = chat_here(a) else { return [] }
+            let Some(w) = c.wishes.first() else { return [] }
+            w.answers.with_index().filter(|p| p.0 > 0 && p.0 < w.answers.len() - 1 && has(p.1.0, line.to_lower())).map(|p| one(p.1.0, Granted(c.id, w.key(), p.0)))
+        },
         Ways => chat.ways().filter(|w| has(w.1, line.to_lower())).map(|w| { one(w.1, GoAbout(w.0)) with note: if chat_here(a).map(|c| c.way) == Some(w.0) { "now" } else { "" } }),
         Toward => {
             let all = a.start.map(|s| s.bases) ?? []
@@ -5104,6 +5113,7 @@ fn act_on(mut a: App, m: Msg) {
             keep_chat(mut a, c)
         },
         EndChat(n) => end_chat(mut a, n),
+        Granted(n, key, i) => if chat_of(a, n).flat_map(|c| c.wishes.first()).map(|w| w.key()) == Some(key) { allow(mut a, n, i) },
         GoAbout(way) => if let Some(c) = chat_here(a) {
             let mut c = c
             let line = c.go_about(way)
@@ -6182,7 +6192,7 @@ fn pane_controls(a: App) -> List[ui.Control] {
         out.push({ ui.control(heads() + 4, ui.Quiet, 8.0, y, across(a, way, 13.0) + 40.0, 24.0, way) with icon: Some(ui.Icon.Down), both: true })
         // one that works can be told more, or stopped
         let stops = c.busy && c.typed() == ""
-        out.push({ ui.control(heads() + 5, if stops { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 24.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" } })
+        out.push({ ui.control(heads() + 5, if stops || c.typed().trim() == "" { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 24.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" } })
     }
     over_controls(a, mut out)
     out.map(|c| { c with y: c.y + head() })
@@ -6210,6 +6220,7 @@ fn pane_pressed(mut a: App, id: Int) {
         2 => act_on(mut a, NewChat),
         3 => act_on(mut a, NoAgent),
         4 => if had != Some(Ways) { ask_for(mut a, Ways, "") },
+        6 => if had != Some(Always) { ask_for(mut a, Always, "") },
         5 => if let Some(c) = shown_chat(a) {
             if c.typed().trim() != "" { let _ = box_key(mut a, c, "Enter", ui.held(false, false, false)) } else { act_on(mut a, StopChat) }
         },
@@ -6218,15 +6229,14 @@ fn pane_pressed(mut a: App, id: Int) {
 }
 
 // What stands under a session: what it asks, with the answers, and the field.
-// The lines of the question, the answers in sight, and the lines typed before
-// the last one.
-fn box_parts(a: App, c: chat.Chat) -> (List[Str], List[Str], List[Str]) {
+// The lines of the question, and the lines typed before the last one.
+fn box_parts(a: App, c: chat.Chat) -> (List[Str], List[Str]) {
     let over = c.over.skip((c.over.len() - 5).max(0))
-    let Some(w) = c.wishes.first() else { return ([], [], over) }
+    let Some(w) = c.wishes.first() else { return ([], over) }
     // the page has the whole of it
     let mut lines = wrapped(a, w.title, a.room.0 - 40.0)
     if lines.len() > 4 { lines = lines.take(3) + [lines[3] + "…"] }
-    (lines, w.answers.map(|x| x.0), over)
+    (lines, over)
 }
 
 // A text in lines that have room, broken at its spaces where it has some.
@@ -6261,18 +6271,47 @@ fn box_row() -> Float { 22.0 }
 // An answer is a button, with some room under it.
 fn answer_row() -> Float { 28.0 }
 
-fn answer_wide(a: App, i: Int, text: Str) -> Float { lesser(greater(across(a, "{i + 1}.  {text}", 13.0) + 28.0, 120.0), a.room.0 - 32.0) }
+// How high the answers are together.
+fn answers_tall(a: App, c: chat.Chat) -> Float {
+    let Some(w) = c.wishes.first() else { return 0.0 }
+    if w.is_leave() { 34.0 } else { w.answers.len().to_float() * answer_row() }
+}
+
+// The answers as buttons, from the top of their part on. What is to be allowed
+// has them in a row as the system's questions do: the usual one last, before it
+// the one against it, and at the left what allows more than this once. That is
+// a list where there are several of those, or the one there is has no room.
+fn answer_buttons(a: App, c: chat.Chat, w: chat.Wish, top: Float) -> List[ui.Control] {
+    let mine = replies() + its_part(w.key())
+    let style = |i: Int| if i == c.pick { ui.Main } else { ui.Push }
+    let n = w.answers.len()
+    if !w.is_leave() || n < 2 {
+        return w.answers.with_index().map(|p| ui.control(mine + p.0, style(p.0), 16.0, top + p.0.to_float() * answer_row() + 2.0, a.room.0 - 32.0, 24.0, p.1.0))
+    }
+    let wide = |i: Int| greater(across(a, w.answers[i].0, 13.0) + 28.0, 64.0)
+    let y = top + 4.0
+    let yes = a.room.0 - 16.0 - wide(0)
+    let no = yes - 8.0 - wide(n - 1)
+    let mut out: List[ui.Control] = []
+    if n == 3 && 16.0 + wide(1) + 12.0 <= no {
+        out.push(ui.control(mine + 1, style(1), 16.0, y, wide(1), 24.0, w.answers[1].0))
+    } else if n > 2 {
+        let text = "Always Allow"
+        out.push({ ui.control(heads() + 6, if c.pick > 0 && c.pick < n - 1 { ui.Main } else { ui.Quiet }, 8.0, y, across(a, text, 13.0) + 40.0, 24.0, text) with icon: Some(ui.Icon.Down), both: true })
+    }
+    out + [ui.control(mine + n - 1, style(n - 1), no, y, wide(n - 1), 24.0, w.answers[n - 1].0), ui.control(mine, style(0), yes, y, wide(0), 24.0, w.answers[0].0)]
+}
 
 fn box_tall(a: App) -> Float {
     let Some(c) = shown_chat(a) else { return 0.0 }
-    let (asked, answers, over) = box_parts(a, c)
-    (asked.len() + over.len()).to_float() * box_row() + answers.len().to_float() * answer_row() + 44.0 + foot() + if asked.is_empty() { 0.0 } else { 6.0 }
+    let (asked, over) = box_parts(a, c)
+    (asked.len() + over.len()).to_float() * box_row() + answers_tall(a, c) + 44.0 + foot() + if asked.is_empty() { 0.0 } else { 6.0 }
 }
 
 fn draw_box(a: App, mut out: List[ui.Shape]) {
     let Some(c) = shown_chat(a) else { return }
     let (w, top) = (a.room.0, a.area.1)
-    let (asked, answers, over) = box_parts(a, c)
+    let (asked, over) = box_parts(a, c)
     out.push(ui.Box(0.0, top, w, box_tall(a), ui.Paper))
     out.push(ui.Box(0.0, top, w, box_tall(a), ui.Sheer(ui.Grey, 0.08)))
     out.push(ui.Box(0.0, top, w, 1.0, ui.Sheer(ui.Grey, 0.4)))
@@ -6283,7 +6322,7 @@ fn draw_box(a: App, mut out: List[ui.Shape]) {
         y = y + box_row()
     }
     // its answers and the field are the system's
-    y = y + answers.len().to_float() * answer_row()
+    y = y + answers_tall(a, c)
     for l in over {
         out.push(ui.Within(0.0, y + 6.0, w - 10.0, box_row(), [ui.Words(18.0, row(y + 6.0), l, 13.0, ui.Beside, ui.Plain)]))
         y = y + box_row()
@@ -6292,13 +6331,9 @@ fn draw_box(a: App, mut out: List[ui.Shape]) {
 
 fn box_controls(a: App) -> List[ui.Control] {
     let Some(c) = shown_chat(a) else { return [] }
-    let (asked, answers, _) = box_parts(a, c)
+    let (asked, _) = box_parts(a, c)
     let top = a.area.1 + 6.0 + asked.len().to_float() * box_row()
-    let mine = replies() + its_part(c.wishes.first().map(|w| w.key()) ?? "")
-    let mut out = answers.with_index().map(|p| {
-        let (i, text) = p
-        ui.control(mine + i, if i == c.pick { ui.Main } else { ui.Push }, 16.0, top + i.to_float() * answer_row() + 2.0, answer_wide(a, i, text), answer_row() - 4.0, "{i + 1}.  {text}")
-    })
+    let mut out = c.wishes.first().map(|w| answer_buttons(a, c, w, top)) ?? []
     if !a.aside_keys || a.over.is_some() {
         out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
     }
@@ -6359,7 +6394,11 @@ fn box_key(mut a: App, c: chat.Chat, k: Str, held: ui.Held) -> Bool {
             keep_chat(mut a, c)
         },
         "Enter" => if typed.trim() == "" {
-            if c.pick >= 0 { allow(mut a, c.id, c.pick) }
+            if c.pick >= 0 { allow(mut a, c.id, c.pick) } else if c.wishes.first().map(|w| w.is_leave()) ?? false {
+                // what waited behind another is seen first
+                c.pick = 0
+                keep_chat(mut a, c)
+            }
         } else if c.wishes.len() > 0 {
             c.write("", 0)
             answer_chat(mut a, c, chat.Answer.Words(typed.trim()))
@@ -8141,6 +8180,43 @@ fn wants(id: Str, command: Str) -> Str {
     `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"` + command + `"}}}`
 }
 
+test "what it asks is a row of buttons, with a list for what lasts" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(At("/r/demo"))
+    hears(mut t, ui.Sized(1200.0, 700.0))
+    assert(t.click("Agent"))
+    enters(mut t, "Fix it")
+    let asks = |id: Str, rules: Str| `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"/r/demo/new.txt","content":"a"},"permission_suggestions":[` + rules + "]}}"
+    let edits = `{"type":"setMode","mode":"acceptEdits","destination":"session"}`
+    let one = |a: App, text: Str| controls(a).find(|c| c.text == text) ?? panic("no {text}")
+    t.tell(Heard(1, asks("r1", edits)))
+    let (all, no, yes) = (one(t.state, "Allow All Edits in This Session"), one(t.state, "Deny"), one(t.state, "Allow"))
+    assert(all.y == no.y && no.y == yes.y && all.x + all.width < no.x && no.x + no.width < yes.x && yes.x + yes.width <= 1184.0)
+    assert_eq((all.style, no.style, yes.style), (ui.Push, ui.Push, ui.Main))
+    // with no room for it, or with several, it is a list
+    t.state.aside_wide = 280.0
+    fit(mut t.state)
+    let list = one(t.state, "Always Allow")
+    assert(list.x + list.width < one(t.state, "Deny").x)
+    hears(mut t, ui.Clicked(list.id))
+    assert_eq(t.state.aside_over.map(|o| o.list.map(|c| c.text)), Some(["Allow All Edits in This Session"]))
+    let n = t.state.asks.len()
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert(match t.state.asks.skip(n).last() {
+        Some(Session(1, Tell_(s))) => s.contains(`"updatedPermissions":[{"type":"setMode"`),
+        _ => false,
+    })
+    // a choice for a question that is gone is none for the next
+    t.tell(Heard(1, asks("r2", edits)))
+    let m = t.state.asks.len()
+    t.tell(Granted(1, "r1", 1))
+    assert(!t.state.asks.skip(m).any(|x| match x {
+        Session(..) => true,
+        _ => false,
+    }))
+}
+
 test "a session of Claude Code is held here" {
     let mut t = opened()
     assert(!t.menu("New Claude Code Session"))
@@ -8181,24 +8257,21 @@ test "a session of Claude Code is held here" {
     assert(t.state.aside_over.is_none())
     t.tell(Heard(1, `{"type":"system","subtype":"init","session_id":"s1","permissionMode":"default"}` + "\n" + `{"type":"assistant","message":{"content":[{"type":"text","text":"I look"}]}}`))
     assert(page_text(t.state).contains("I look"))
-    // it asks: Enter alone allows nothing
+    // it asks: Enter allows it
     let n = t.state.asks.len()
     t.tell(Heard(1, wants("r1", "ls")))
-    assert_eq(t.state.asks.skip(n), [Notify("Claude Code waits in demo", "Fix it: Allow Bash: ls?")])
+    assert_eq(t.state.asks.skip(n), [Notify("Claude Code waits in demo", "Fix it: Run ls?")])
     let n = t.state.asks.len()
     let press = |mut t: ui.Trial[App, Msg], k: Str| hears(mut t, ui.Pressed(k, no_keys()))
-    press(mut t, "Enter")
-    assert_eq(t.state.asks.len(), n)
-    press(mut t, "Down")
     press(mut t, "Enter")
     assert(match sent(t, n).last() {
         Some(Session(1, Tell_(s))) => s.contains(`"behavior":"allow"`),
         _ => false,
     })
-    // a click on the last answer, and one more there that comes too late
+    // a click on the answer against it, and one more there that comes too late
     t.tell(Heard(1, wants("r2", "rm") + "\n" + wants("r3", "mv")))
     let n = t.state.asks.len()
-    let last = controls(t.state).filter(|c| c.id >= replies()).last().map(|c| c.id) ?? 0
+    let last = controls(t.state).find(|c| c.text == "Deny").map(|c| c.id) ?? 0
     hears(mut t, ui.Clicked(last))
     hears(mut t, ui.Clicked(last))
     assert_eq(sent(t, n).len(), 1)
@@ -8206,6 +8279,12 @@ test "a session of Claude Code is held here" {
         Some(Session(1, Tell_(s))) => s.contains(`"request_id":"r2"`) && s.contains(`"behavior":"deny"`),
         _ => false,
     })
+    // one Enter too many allows nothing of what waited behind it
+    let m = t.state.asks.len()
+    assert(!controls(t.state).any(|c| c.text == "Allow" && c.style == ui.Main))
+    press(mut t, "Enter")
+    assert_eq(t.state.asks.len(), m)
+    assert(controls(t.state).any(|c| c.text == "Allow" && c.style == ui.Main))
     // something said instead
     enters(mut t, "use cp")
     assert(match t.state.asks.last() {

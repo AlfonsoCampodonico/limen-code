@@ -579,7 +579,7 @@ pub fn page(p: layout.Paper, doc: reader.Doc, width: Float, before: layout.Page)
     })
 }
 
-fn shown(s: Str, width: Float) -> layout.Page { page(layout.Paper { fonts: fonts.load(), size: 14.0, refs: map(), photos: map() }, reader.read(s, map()), width, layout.blank()) }
+fn shown(s: Str, width: Float) -> layout.Page { page(layout.Paper { letters: marks.typed(), fonts: fonts.load(), size: 14.0, refs: map(), photos: map() }, reader.read(s, map()), width, layout.blank()) }
 
 test "slides are as tall as their paper says" {
     let s = |o: Str| shown("\\documentclass[{o}]\{beamer}\\usetheme\{Madrid}\\begin\{document}\\begin\{frame}\{T}\n" + (0..<40).map(|i| "Many words {i} that fill it.\n\n").join("") + "\\end\{frame}\\end\{document}", 640.0)

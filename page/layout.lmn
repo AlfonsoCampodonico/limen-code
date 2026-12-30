@@ -45,6 +45,9 @@ pub struct Flow {
 }
 
 pub struct Paper {
+    // what its words are in: letters all as wide as each other, as notes are, or
+    // the system's. Code is in the first either way
+    pub letters: marks.Look,
     pub fonts: fonts.Fonts,
     pub size: Float,
     pub refs: Map[Str, Str],
@@ -77,7 +80,7 @@ pub fn tint() -> ui.Ink { ui.Sheer(ui.Grey, 0.1) }
 
 pub fn hair() -> ui.Ink { ui.Sheer(ui.Grey, 0.4) }
 
-pub fn pen(p: Paper) -> Pen { Pen { look: marks.typed(), size: p.size, ink: ui.Plain, struck: false, under: false, ground: None, to: None } }
+pub fn pen(p: Paper) -> Pen { Pen { look: p.letters, size: p.size, ink: ui.Plain, struck: false, under: false, ground: None, to: None } }
 
 pub fn nothing() -> Flow { Flow { height: 0.0, first: 0.0, marks: [], hits: [], stops: [] } }
 
@@ -124,7 +127,7 @@ fn bits(p: Paper, spans: List[inline.Span], at: Pen, width: Float, mut out: List
             inline.Struck(x) => bits(p, x, { at with struck: true, ink: ui.Faint }, width, mut out),
             inline.Marked(x) => bits(p, x, { at with ground: Some(ui.Sheer(ui.Yellow, 0.35)) }, width, mut out),
             inline.Code(t) => {
-                let code = { at with look: { at.look with italic: false }, size: at.size * 0.94, ground: Some(tint()) }
+                let code = { at with look: { at.look with italic: false, code: true }, size: at.size * 0.94, ground: Some(tint()) }
                 let pad = Piece(marks.space(at.size * 0.22), code)
                 out.push(pad)
                 text(p, t, code, width - at.size, mut out)
@@ -712,11 +715,11 @@ pub fn hit(self: Page, x: Float, y: Float) -> Option[(Target, Int)] {
 
 fn sheet(s: Str, width: Float) -> Page {
     let doc = blocks.parse(s)
-    page(Paper { fonts: fonts.load(), size: 15.0, refs: doc.refs, photos: map() }, doc, width, blank())
+    page(Paper { letters: marks.typed(), fonts: fonts.load(), size: 15.0, refs: doc.refs, photos: map() }, doc, width, blank())
 }
 
 fn one(s: Str, width: Float) -> Flow {
-    let p = Paper { fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }
+    let p = Paper { letters: marks.typed(), fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }
     block(p, blocks.parse(s).chunks[0].block, pen(p), width, 0)
 }
 
@@ -743,7 +746,7 @@ test "lines break between words" {
 test "nothing goes past the page's edge" {
     let width = 300.0
     let doc = "# A long heading that has to go on over two lines\n\n| a | b |\n|---|---|\n| many words in this one cell of the table | `code_that_is_long_and_has_no_space` |\n\n- [ ] item one with quite some words in it to break\n  1. inner\n\n> quote `code` goes on and on until the line is full"
-    let p = Paper { fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }
+    let p = Paper { letters: marks.typed(), fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }
     for c in blocks.parse(doc).chunks {
         for m in block(p, c.block, pen(p), width, 0).marks {
             if let marks.Glyphs(x, _, s, size, look, _) = m { assert(x >= 0.0 && x + p.fonts.width(s, size, look) <= width + 1.0) }
@@ -761,7 +764,7 @@ test "what is clicked" {
 test "a block that did not change is kept" {
     let first = sheet("one\n\ntwo", 200.0)
     let doc = blocks.parse("zero\n\none\n\ntwo")
-    let next = page(Paper { fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }, doc, 200.0, first)
+    let next = page(Paper { letters: marks.typed(), fonts: fonts.load(), size: 15.0, refs: map(), photos: map() }, doc, 200.0, first)
     assert_eq(next.slabs.map(|s| s.line), [0, 2, 4])
     assert_eq(next.slabs[1].slab, first.slabs[0].slab)
     assert_eq(next.at_line(3).map(|s| s.line), Some(2))
@@ -769,7 +772,7 @@ test "a block that did not change is kept" {
 
 test "pictures" {
     let photos = map([("a.png", ui.no_photo(800.0, 400.0)), ("b.png", ui.no_photo(100.0, 400.0))])
-    let p = Paper { fonts: fonts.load(), size: 15.0, refs: map(), photos }
+    let p = Paper { letters: marks.typed(), fonts: fonts.load(), size: 15.0, refs: map(), photos }
     let size = |url: Str, shown: Str| shot(p, url, shown, 300.0).map(|b| (b.width, b.up))
     assert_eq((size("a.png", ""), size("a.png", "x|100"), size("a.png", "200x9"), size("c.png", "")), (Some((300.0, 150.0)), Some((100.0, 50.0)), Some((200.0, 100.0)), None))
     // no taller than wide, unless that is asked for
