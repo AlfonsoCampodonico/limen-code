@@ -4371,8 +4371,23 @@ fn deeds_box(a: App) -> Option[(Float, Float, Bool)] {
     let b = t.rows.blocks[block_here(t)?]
     let end = b.to.to_float() * f.tall - t.top
     if end <= f.tall || b.from.to_float() * f.tall - t.top >= a.area.1 { return None }
-    // under it, so that what changed can be read
-    Some((x, lesser(end + 6.0, last), staged))
+    // under it, so that what changed can be read, and where they cover no code,
+    // if that is near
+    let left = x - if staged { 0.0 } else { deed_wide() + 8.0 }
+    let spots = [end + 6.0] + [1, 2, 3, 4].map(|n| end + n.to_float() * f.tall)
+    let at = spots.find(|y| y <= last && is_clear(t, f, left, y)) ?? end + 6.0
+    Some((x, lesser(at, last), staged))
+}
+
+// Whether the lines behind a button that begins there end before it.
+fn is_clear(t: Tab, f: draw.Frame, left: Float, y: Float) -> Bool {
+    let first = ((t.top + y) / f.tall).to_int()
+    let last = ((t.top + y + 27.0) / f.tall).to_int()
+    for row in first..<(last + 1).min(t.rows.rows.len()) {
+        let text = text_of(t, row, false, !f.split) ?? ""
+        if f.pane(false).0 + (doc.column(text, text.len()) - f.left).to_float() * f.letter > left { return false }
+    }
+    true
 }
 
 // The place under the pointer: a row and a byte of its line.
@@ -8577,6 +8592,18 @@ test "from change to change, and on into the next file" {
     assert(t.menu("Previous Change"))
     give(mut t, [part_of("a.go", "one\ntwo\nthree\nfour\nfive\n", "one\n2\nthree\nfive\n")])
     assert_eq(at(t), ([Work("a.go", false)], "Change 2 of 2"))
+}
+
+test "the buttons of a change cover no code where there is room near it" {
+    let mut t = reviewed()
+    let mut long = "x"
+    for _ in 0..<9 { long = long + long }
+    let of = |after: Str| [doc.section("a.go", "a.go", "M", "one\ntwo\n{after}".to_bytes(), "one\n2\n{after}".to_bytes())]
+    give(mut t, of("a\nb\nc\nd\ne\nf\ng\nh\n"))
+    let near = deeds_box(t.state).map(|b| b.1) ?? 0.0
+    give(mut t, of("{long}\nb\nc\nd\ne\nf\ng\nh\n"))
+    let further = deeds_box(t.state).map(|b| b.1) ?? 0.0
+    assert(near > 0.0 && further > near)
 }
 
 test "one change is staged, then the next, until every one is" {
