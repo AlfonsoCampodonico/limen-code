@@ -20,6 +20,7 @@ use record
 use rendered
 use sheet
 use shelf
+use signs
 use trace
 use ui
 use versus
@@ -773,7 +774,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 let to = top(held, path)
                 if let Some(fs) = held.reach(to) { on = open(fs, to, clock, held, inbox) }
             },
-            Meet(kind) => match ui.open_folder(desk, "Choose {agents.home(kind)}, where {agents.called(kind)} keeps its sessions: ⇧⌘. shows hidden folders", []) {
+            Meet(kind) => match ui.open_folder(desk, "Choose {agents.home(kind)}, where {agents.called(kind)} keeps its sessions: {signs.hidden()} shows hidden folders", []) {
                 Ok(Some(f)) => meet(mut ears, kind, f.path, f.fs, clock.now_ms().value(), inbox),
                 Ok(None) => {},
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),

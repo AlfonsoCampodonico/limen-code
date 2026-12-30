@@ -4,24 +4,20 @@
 #   AGENTS=1 sh dev/mac_app.sh   an app that can always read the sessions of
 #                                Claude Code, Codex and OpenCode on this Mac,
 #                                and need not ask for their folders each time
+# With SIGN="Developer ID Application: …" it is signed to be given to others,
+# which dev/release/macos.sh does.
 set -e
 cd "$(dirname "$0")/.."
-limen=${LIMEN:-limen}
 app="build/Limen Code.app"
-# links and the files that can be run take what came with this one
-need=0.9.30
-have=$("$limen" --version | sed 's/^limen //')
-if [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" != "$need" ]; then
-  echo "Limen Code needs Limen $need or later, and this is $have: brew update && brew upgrade limen" >&2
-  exit 1
-fi
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' limen.toml)
+. dev/limen.sh
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+# Apple's notary takes only what has a time stamp and the hardened runtime
+sign() {
+  if [ -n "$SIGN" ]; then codesign --force --timestamp --options runtime --sign "$SIGN" "$@"
+  else codesign --force --sign - "$@"; fi
+}
 
-# All the window may ever do: show itself, read and write the folder picked in
-# the system's dialog, and use the clipboard. That is built into it.
-grants="--grant ui=window --grant ui=files --grant ui=recent --grant ui=clipboard"
 if [ -n "$AGENTS" ]; then
   for f in "claude=$HOME/.claude/projects" "claude_open=$HOME/.claude/sessions" \
            "codex=$HOME/.codex/sessions" "opencode=$HOME/.local/share/opencode"; do
@@ -37,10 +33,10 @@ fi
 runner="$app/Contents/Resources/runner"
 mkdir -p "$runner"
 "$limen" build runner.lmn -o "$runner/limen-code-runner"
-codesign --force --sign - "$runner/limen-code-runner"
+sign --entitlements dev/release/limen-code.entitlements "$runner/limen-code-runner"
 # and what a terminal's shell starts as
 "$limen" build seat.lmn -o "$runner/limen-code-seat"
-codesign --force --sign - "$runner/limen-code-seat"
+sign "$runner/limen-code-seat"
 cp dev/app/start dev/app/run dev/app/in dev/app/talk dev/app/notify dev/app/render dev/app/seat "$runner/"
 cp dev/app/limen-code "$app/Contents/MacOS/"
 chmod +x "$runner"/* "$app/Contents/MacOS/limen-code"
@@ -53,6 +49,8 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/icon.icns"
 
+# the macOS that it was built for, when that is not this Mac's own
+oldest=${MACOSX_DEPLOYMENT_TARGET:+"  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>"}
 cat > "$app/Contents/Info.plist" <<END
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -69,8 +67,12 @@ cat > "$app/Contents/Info.plist" <<END
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSArchitecturePriority</key><array><string>arm64</string></array>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAppleEventsUsageDescription</key><string>A program in one of Limen Code's terminals wants to control another app.</string>
+$oldest
 </dict></plist>
 END
-# signed for this Mac only: not notarised
-codesign --force --deep --sign - "$app"
+# from the inside out. Without SIGN it is for this Mac only: not notarised
+sign --entitlements dev/release/limen-code.entitlements "$app/Contents/MacOS/limen-code-window"
+sign "$app"
+codesign --verify --strict --deep "$app"
 echo "$app"

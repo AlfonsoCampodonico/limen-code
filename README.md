@@ -3,7 +3,7 @@
 A desktop editor for git repositories, written in
 [Limen](https://github.com/AlfonsoCampodonico/limen-lang): fast, simple, and
 made for looking at what changed. It has VSCode's layout and keys. macOS on
-Apple silicon comes first.
+Apple silicon comes first, and it runs on Linux too.
 
 ![A commit side by side, with the words that changed marked](docs/side-by-side.png)
 
@@ -224,6 +224,16 @@ open "build/Limen Code.app"
 
 The app is signed for the Mac that built it, not notarised.
 
+On Linux, with a C compiler, the headers of GTK 4.10 or later
+(`libgtk-4-dev` on Debian and Ubuntu) and a Wayland session:
+
+```sh
+sh dev/linux_app.sh      # makes build/linux/usr
+build/linux/usr/bin/limen-code
+```
+
+[dev/release](dev/release/README.md) makes what others can install.
+
 To start it on a repository from a terminal:
 
 ```sh
@@ -233,6 +243,12 @@ limen run limen_code.lmn --grant fs=PATH/TO/REPO
 With `:ro` after the path it can write nothing.
 
 ## Keys
+
+On Linux Ctrl is ⌘, Alt is ⌥ and Shift is ⇧. In a terminal there, keys with Ctrl
+are the shell's, but for Ctrl+V, which pastes, Ctrl+C while something is selected,
+which copies it, and Ctrl+J, which goes back to the code.
+This takes a Limen after 0.9.30: with that one no key with Ctrl reaches a terminal,
+and code is in the desktop's font, whose words can overlap.
 
 | Keys | |
 |---|---|
@@ -328,6 +344,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
 | `termwork.lmn`, `seat.lmn` | make a terminal, and put the shell in it |
 | `shells.lmn` | which shells there are, and the one that was chosen |
+| `signs.lmn` | keys in the window's texts, as the system writes them |
 | `term.lmn` | what the bytes that programs write make of a screen |
 | `shell.lmn` | a terminal as it is shown |
 | `chat.lmn` | a session of Claude Code in the window: what it says, asks and is told |

@@ -9,19 +9,22 @@ folder=$2
 cd "$folder" || exit 126
 shift 2
 has() { command -v "$1" > /dev/null 2>&1; }
-lacks() { echo "$1" >&2; exit 127; }
+lacks() {
+  echo "$1 is not installed$([ "$(uname)" = Darwin ] && echo ": brew install $2")" >&2
+  exit 127
+}
 case $what in
   chart)
-    has helm || lacks "Helm is not installed: brew install helm"
+    has helm || lacks Helm helm
     name=$1
     shift
     exec helm template "$name" . --include-crds "$@" ;;
   deps)
-    has helm || lacks "Helm is not installed: brew install helm"
+    has helm || lacks Helm helm
     exec helm dependency build . ;;
   kustomize)
     if has kustomize; then exec kustomize build .; fi
-    has kubectl || lacks "Kustomize is not installed: brew install kustomize"
+    has kubectl || lacks Kustomize kustomize
     exec kubectl kustomize . ;;
 esac
 echo "it does not know how to render $what" >&2

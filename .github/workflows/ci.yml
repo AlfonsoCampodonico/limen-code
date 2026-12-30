@@ -64,3 +64,33 @@ jobs:
           path: |
             build/limen-code.zip
             build/pictures/*.png
+
+  # The packages for Linux, put in a machine that has nothing of Limen's
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Limen's own package
+        run: gh release download --repo AlfonsoCampodonico/homebrew-limen --pattern '*_${{ matrix.arch }}.deb' --dir dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Make the packages
+        run: sh dev/release/linux.sh ${{ matrix.arch }}
+      - name: Install one
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" debian:13 sh -ec '
+            apt-get update -q && apt-get install -y -q /dist/limen-code_*.deb > /dev/null
+            if ldd /usr/lib/limen-code/limen-code | grep "not found"; then exit 1; fi
+            limen-code 2>&1 | grep "needs a Wayland session"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: limen-code-linux-${{ matrix.arch }}
+          path: |
+            dist/limen-code_*.deb
+            dist/limen-code-*.tar.gz
