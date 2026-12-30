@@ -4,15 +4,15 @@
 use json
 
 @os("macos")
-fn kept_in() -> Str { "Library/Application Support/Limen Code" }
+pub fn kept_in() -> Str { "Library/Application Support/Limen Code" }
 
 @os("linux", "wasi", "bare", "ios")
-fn kept_in() -> Str { ".config/limen-code" }
+pub fn kept_in() -> Str { ".config/limen-code" }
 
 pub struct Places {
     // the whole disk, to read, and the home folder, with its path
-    disk: Fs,
-    home: (Str, Fs),
+    pub disk: Fs,
+    pub home: (Str, Fs),
     // the shell that the user has everywhere else, and where programs are found
     login: Str,
     path: Str,
@@ -24,6 +24,16 @@ pub fn places(disk: Fs, home: Str, login: Str, path: Str) -> Places {
 }
 
 fn inner(path: Str) -> Str { path.slice(1, path.len()) }
+
+// The folder that what the user chose is kept in.
+pub fn make_place(p: Places) {
+    let mut at = ""
+    for part in kept_in().split("/") {
+        at = if at == "" { part } else { "{at}/{part}" }
+        // it can be there already, and else writing says what is wrong
+        let _ = p.home.1.make_dir(at)
+    }
+}
 
 // What a shell is called by those who use it.
 pub fn called(path: Str) -> Str {
@@ -59,12 +69,7 @@ pub fn all(p: Places) -> List[Str] {
 pub fn kept(p: Places, name: Str) -> Str { p.home.1.read("{kept_in()}/{name}") ?? "" }
 
 pub fn keep(p: Places, name: Str, text: Str) -> Result[(), Str] {
-    let mut at = ""
-    for part in kept_in().split("/") {
-        at = if at == "" { part } else { "{at}/{part}" }
-        // it can be there already, and else writing says what is wrong
-        let _ = p.home.1.make_dir(at)
-    }
+    make_place(p)
     p.home.1.write("{kept_in()}/{name}", text).map_error(|e| "What you chose cannot be kept: {e.message()}")
 }
 

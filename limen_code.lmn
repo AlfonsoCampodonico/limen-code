@@ -5,25 +5,21 @@
 use agents
 use app
 use errands
+use json
+use themes
 use ui
 use work
 
 fn main(root: Root) -> Result[(), IoError] {
+    // what the user has set, which dev/app/limen-code passes on first, on a line
+    // of its own: it says so, as elsewhere nobody would send one
+    let set = if root.args().get(0) == Some("settings") { json.parse(root.stdin.read_line() ?? "").ok() } else { None }
+    let first = app.started(set ?? json.Value.Null)
     // letters whose width the app knows, so that it can place them
-    ui.code_font(root.ui, [embed_bytes("assets/JetBrainsMonoNL-Regular.ttf"), embed_bytes("assets/JetBrainsMonoNL-Bold.ttf")])?
-    // Apple's blue. Without an accent of the program's own, limen 0.9 stops on a
-    // Mac when a toolbar's toggle is on. The others are Apple's too, a little
-    // darker or paler, so that code is quiet and what changed in it is not
-    ui.palette(root.ui, [
-        (ui.Accent, ui.Rgb(0, 122, 255), ui.Rgb(10, 132, 255)),
-        (ui.Red, ui.Rgb(208, 52, 44), ui.Rgb(255, 105, 97)),
-        (ui.Green, ui.Rgb(36, 138, 61), ui.Rgb(76, 194, 106)),
-        (ui.Orange, ui.Rgb(178, 80, 0), ui.Rgb(255, 176, 87)),
-        (ui.Purple, ui.Rgb(138, 61, 156), ui.Rgb(209, 155, 224)),
-        (ui.Pink, ui.Rgb(168, 67, 31), ui.Rgb(235, 162, 122)),
-        (ui.Teal, ui.Rgb(31, 111, 134), ui.Rgb(124, 196, 214)),
-        (ui.Blue, ui.Rgb(40, 96, 168), ui.Rgb(130, 180, 240)),
-    ])?
+    work.dress_first(root.ui, set.flat_map(|v| v.get("font")))?
+    // Without an accent of the program's own, limen 0.9 stops on a Mac when a
+    // toolbar's toggle is on
+    ui.palette(root.ui, themes.inks(first.theme(), false))?
     ui.soon(root.ui, "Limen Code")?
     // a program started from a terminal was given the folder it is in
     let here = match root.fs.full_path("x") {
@@ -43,15 +39,15 @@ fn main(root: Root) -> Result[(), IoError] {
     let end: Shared[Result[(), IoError]] = shared(Ok(()))
     let _ = group g until closed.recv() {
         g.go(|| work.run(root.ui, root.clock, here, homes, runner, asks, inbox))
-        g.go(|| work.keep(root.clock, runner, keys, inbox))
+        g.go(|| work.keep(root.ui, root.clock, runner, keys, inbox))
         g.go(|| runner.serve(root.stdin, root.stdout))
-        let mut state = { app.first() with logo: ui.photo(root.ui, embed_bytes("assets/icon.png")).ok() }
+        let mut state = { first with logo: ui.photo(root.ui, embed_bytes("assets/icon.png")).ok() }
         while true {
             let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {
                 app.step(mut a, m)
                 for ask in a.asks {
                     match ask {
-                        Shell(..) | Session(..) | Speak(..) | Blink => keys.send(ask),
+                        Shell(..) | Session(..) | Speak(..) | Blink | Settle | Retain(_) | Fonts | Dress(_) | Dye(_) => keys.send(ask),
                         _ => asks.send(ask),
                     }
                 }
@@ -61,7 +57,17 @@ fn main(root: Root) -> Result[(), IoError] {
             match left {
                 Ok(s) => {
                     // closed with something that is not saved, it comes back to ask
-                    if !s.has_unsaved() { break }
+                    if !s.has_unsaved() {
+                        let last = s.at_the_end()
+                        for ask in last { asks.send(ask) }
+                        // the window is gone, and what still works is not waited for
+                        if last.len() > 0 {
+                            let _ = group w until root.clock.after(400ms) {
+                                while let Some(m) = inbox.recv() { if let Tidied = m { break } }
+                            }
+                        }
+                        break
+                    }
                     state = s.asked_to_leave()
                 },
                 Err(e) => {

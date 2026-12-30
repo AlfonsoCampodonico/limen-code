@@ -22,6 +22,7 @@ use errands
 use gitwork
 use hubwork
 use json
+use keeper
 use renderwork
 use shells
 use termwork
@@ -53,6 +54,7 @@ fn answer(h: Hands, what: Str, ask: json.Value, hear: Chan[json.Value], say: fn(
         "shells" => shells.answer(h.shells, text(ask, "pick")),
         "servers" => cluework.which(h.exec, h.shells, text(ask, "folder"), ask.get("yes").flat_map(|x| x.as_bool()) ?? false),
         "server" => cluework.answer(h.exec, h.disk, h.shells, ask, hear, say),
+        "settings" => keeper.answer(h.shells, ask),
         "chat" => chatwork.answer(h.exec, h.c, h.disk, h.scratch, h.settings, ask, hear, |s| say(json.Value.Str(s))),
         _ => Err("it does not know how to {what}"),
     }

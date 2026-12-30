@@ -94,7 +94,9 @@ to the reader of `.git`.
 26. Staging single lines, and leaving out changes of nothing but spaces.
 27. Images, before and after.
 28. What Helm and Kustomize make of a change, resource by resource.
-29. Definitions, references, names as one types and what is wrong, through language
+29. Settings: themes, the font and size of code, and keys of the user's own.
+30. Two sides with tabs of their own, and several cursors.
+31. Definitions, references, names as one types and what is wrong, through language
     servers.
 
 ## Next
