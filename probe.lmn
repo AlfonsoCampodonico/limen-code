@@ -110,6 +110,13 @@ fn main(root: Root) -> Result[(), Str] {
             let (left, right) = r.apart(args[1], args[2])
             out.print("{left}\t{right}")
         },
+        // where each two of these parted
+        "bases" => {
+            for i in 0..<(args.len() - 1) / 2 {
+                let (x, y) = (r.named(args[i * 2 + 1]), r.named(args[i * 2 + 2]))
+                out.print("{r.base_of(x, y)}")
+            }
+        },
         "switch" => match record.switch(mut r, record.Place { work: work, held: held, clock: root.clock }, args[1], args.get(2) ?? "")? {
             Moved => out.print("moved"),
             Held(files, known) => out.print("held {known} {files.join(" ")}"),

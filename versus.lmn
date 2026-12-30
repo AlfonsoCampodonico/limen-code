@@ -1,0 +1,46 @@
+// Two branches, tags or commits held against each other, and how the app calls
+// that: "main...topic" is what `topic` changed since it parted from `main`, as
+// a pull request has it, and "main..topic" all that is another between the two.
+// No branch can have two dots in its name.
+
+pub struct Versus {
+    pub base: Str,
+    pub other: Str,
+    // as they are, wherever they parted
+    pub direct: Bool,
+}
+
+pub fn read(key: Str) -> Option[Versus] {
+    let i = key.index_of("..")?
+    let direct = !key.slice(i, key.len()).starts_with("...")
+    Some(Versus { base: key.slice(0, i), other: key.slice(i + if direct { 2 } else { 3 }, key.len()), direct: direct })
+}
+
+pub fn since(base: Str, other: Str) -> Versus { Versus { base: base, other: other, direct: false } }
+
+pub fn key(self: Versus) -> Str { "{self.base}{if self.direct { ".." } else { "..." }}{self.other}" }
+
+pub fn swapped(self: Versus) -> Versus { { self with base: self.other, other: self.base } }
+
+pub fn turned(self: Versus) -> Versus { { self with direct: !self.direct } }
+
+// A name for a person to read: of a commit its first letters.
+pub fn called(name: Str) -> Str {
+    if is_id(name) { return name.slice(0, 7) }
+    if name.starts_with("tags/") { name.slice(5, name.len()) } else { name }
+}
+
+pub fn is_id(name: Str) -> Bool { (name.len() == 40 || name.len() == 64) && name.chars().all(|c| "0123456789abcdef".contains(c)) }
+
+pub fn title(self: Versus) -> Str { "{called(self.other)} against {called(self.base)}" }
+
+test "a comparison has a name to find it by" {
+    let v = since("main", "feature/a.b")
+    assert_eq(v.key(), "main...feature/a.b")
+    assert_eq(read(v.key()), Some(v))
+    assert_eq(read(v.turned().key()), Some(v.turned()))
+    assert_eq(v.turned().swapped().key(), "feature/a.b..main")
+    assert_eq(v.title(), "feature/a.b against main")
+    assert_eq(since("tags/v1", "0123456789012345678901234567890123456789").title(), "0123456 against v1")
+    for s in ["#12", "0123456789012345678901234567890123456789", "main", ""] { assert_eq(read(s), None) }
+}

@@ -1250,6 +1250,55 @@ fn parted(mut self: Repo, a: Str, b: Str) -> (List[Str], Int) {
     (of.entries().filter(|e| e.1 == 1).map(|e| e.0), of.values().count(|x| x == 2))
 }
 
+// The newest commit that leads to both, "" when there is none: where two
+// branches parted.
+pub fn base_of(mut self: Repo, a: Str, b: Str) -> Str {
+    if a == b { return a }
+    // as in `parted`, and 4 for those that another one that leads to both has
+    // behind it
+    let mut of: Map[Str, Int] = map([(a, 1), (b, 2)])
+    let mut next: List[Commit] = []
+    for id in [a, b] {
+        if let Ok(c) = self.commit(id) { next.push(c) }
+    }
+    let mut both: List[Commit] = []
+    let mut more = 100
+    while next.len() > 0 {
+        let mut at = 0
+        for i in 1..<next.len() {
+            if next[i].made > next[at].made { at = i }
+        }
+        let c = next[at]
+        let last = next.pop() ?? c
+        if at < next.len() { next[at] = last }
+        let mine = of.get(c.id) ?? 0
+        if mine == 3 && !both.any(|x| x.id == c.id) { both.push(c) }
+        if mine == 7 && !next.any(|n| of.get(n.id) != Some(7)) {
+            more = more - 1
+            if more == 0 { break }
+        }
+        for p in c.parents {
+            let was = of.get(p) ?? 0
+            let now = was | if mine >= 3 { 7 } else { mine }
+            if now == was { continue }
+            of[p] = now
+            if !next.any(|n| n.id == p) && let Ok(parent) = self.commit(p) { next.push(parent) }
+        }
+    }
+    both.filter(|c| of.get(c.id) == Some(3)).sort_by(|c| -c.made).first().map(|c| c.id) ?? ""
+}
+
+// The commit that a branch, one of a remote, "tags/" and a tag or a commit's
+// own whole name says, "" when there is none.
+pub fn named(mut self: Repo, name: Str) -> Str {
+    if name == "" { return "" }
+    for under in if name.starts_with("tags/") { ["refs/"] } else { ["refs/heads/", "refs/remotes/"] } {
+        let at = self.resolve("{under}{name}")
+        if at != "" { return self.peeled(at) }
+    }
+    if self.commit(name).is_ok() { name } else { "" }
+}
+
 // What was begun and is not finished.
 pub fn busy(self: Repo) -> Str {
     for (file, what) in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")] {

@@ -18,6 +18,7 @@ use record
 use sheet
 use shelf
 use ui
+use versus
 use whose
 
 // What is open: a folder, and the repository in it if there is one.
@@ -51,6 +52,9 @@ pub struct Desk {
     seen: Map[Str, Str],
     // and the two sides of the change in one
     pair: Option[Pair],
+    // what is held against what (versus.lmn), and the commits it was last done at
+    versus: Str,
+    versed: Option[(Str, Str)],
 }
 
 struct Pair {
@@ -901,7 +905,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -1051,6 +1055,13 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         d.repo = Some(r)
         return Ok(())
     }
+    if let Versus(key) = ask {
+        d.versus = key
+        d.versed = None
+        compare(mut r, mut d, inbox)
+        d.repo = Some(r)
+        return Ok(())
+    }
     if let Switch(name, from) = ask {
         let done = record.switch(mut r, place, name, from)
         d.repo = Some(r)
@@ -1088,6 +1099,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             tree(mut r, d, inbox)
         }
     }
+    if ask == app.Ask.Look { compare(mut r, mut d, inbox) }
     d.repo = Some(r)
     if let Read(path) = ask { shelve(mut d, path, inbox) }
     if let Load(of, changes) = ask { match_up(mut d, of, changes, inbox) }
@@ -1143,6 +1155,27 @@ fn change(mut r: git.Repo, p: record.Place, ask: app.Ask, inbox: Chan[app.Msg]) 
         }),
         _ => None,
     }
+}
+
+// What one branch or commit has against another, again when one of them moved.
+fn compare(mut r: git.Repo, mut d: Desk, inbox: Chan[app.Msg]) {
+    let Some(v) = versus.read(d.versus) else { return }
+    let now = (r.named(v.base), r.named(v.other))
+    if d.versed == Some(now) { return }
+    d.versed = Some(now)
+    inbox.send(app.Msg.Compared(d.versus, against(mut r, v, now, d.versus, inbox)))
+}
+
+// Tells the files, and gives how many commits each has that the other has not.
+fn against(mut r: git.Repo, v: versus.Versus, now: (Str, Str), key: Str, inbox: Chan[app.Msg]) -> Result[(Int, Int), Str] {
+    for (name, id) in [(v.base, now.0), (v.other, now.1)] {
+        if id == "" { return Err("There is no {versus.called(name)} here") }
+    }
+    let from = if v.direct { now.0 } else { r.base_of(now.0, now.1) }
+    if from == "" { return Err("They have no commit in common") }
+    inbox.send(app.Msg.Touched(key, r.changes_from(from, now.1)?))
+    let (theirs, ours) = r.apart(now.0, now.1)
+    Ok((ours, theirs))
 }
 
 fn tree(mut r: git.Repo, d: Desk, inbox: Chan[app.Msg]) {

@@ -24,6 +24,7 @@ use shells
 use time
 use torn
 use ui
+use versus
 use whose
 
 pub struct App {
@@ -64,6 +65,11 @@ pub struct App {
     log_ended: Bool,
     // the files of the commits that were opened
     touched: Map[Str, List[git.Change]],
+    // the comparison in the sidebar (versus.lmn), "" for none, and how many
+    // commits each side has that the other has not, once that is known. Its
+    // files are in `touched`
+    versus: Str,
+    against: Option[Result[(Int, Int), Str]],
     side: Side,
     // the sidebar is put away
     hidden: Bool,
@@ -284,6 +290,9 @@ enum What {
     Merging,
     // another name for the branch
     Called,
+    // what to compare; with "" the first of the two, or else what goes with
+    // that, and whether that is what it is held against
+    Comparing(Str, Bool),
     // what to say to an agent
     Answer(agents.Kind, Str),
     // another session for the agent's view, and how the one there goes about it
@@ -352,7 +361,8 @@ pub enum Target {
     // a session of Claude Code that is held here
     Chat(Int),
     // what a pull request says. Its files are those of `Made` and `PartOf`,
-    // with its number after a "#" for the commit
+    // with its number after a "#" for the commit. A comparison's has the name of
+    // that there
     Pull(Int),
     // a text that is being written, which is no file
     Letter(What),
@@ -509,6 +519,8 @@ pub enum Ask {
     AddTree(Str, Str),
     // every branch, to pick one
     Branches,
+    // two branches or commits to compare from now on, "" for none
+    Versus(Str),
     // to a branch, made from what comes second if that is not ""
     Switch(Str, Str),
     Rename(Str, Str),
@@ -583,6 +595,9 @@ pub enum Msg {
     Names,
     Written(Str, whose.Whose),
     ToCommitOf(Int),
+    // compares what this says (versus.lmn), or no more with ""
+    Compare(Str),
+    Compared(Str, Result[(Int, Int), Str]),
     // Markdown as this, or as text if it is so already
     AsPage(Bool),
     Next,
@@ -800,6 +815,8 @@ pub fn first() -> App {
         log: [],
         log_ended: false,
         touched: map(),
+        versus: "",
+        against: None,
         side: Explorer,
         hidden: false,
         open: map(),
@@ -1007,6 +1024,7 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         Search => results(a),
         Source => {
             let mut out = changes(a)
+            compared(a, mut out)
             nearby(a, mut out)
             requests(a, mut out)
             history(a, mut out)
@@ -1078,6 +1096,43 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         out.push((if !a.is_repo { ui.Section("Not a git repository") } else if q != "" { ui.Section("No such changes") } else if unread(a) { ui.Section("Reading…") } else { ui.Place(ui.Done, "No changes") }, Stay))
     }
     out
+}
+
+// Two branches or commits against each other, and the files between them.
+fn compared(a: App, mut out: List[(ui.Place, Act)]) {
+    let Some(v) = versus.read(a.versus) else { return }
+    let q = a.query.to_lower()
+    let open = !a.shut.contains(compare_key())
+    let files = a.touched.get(a.versus) ?? []
+    let there = if let Some(Ok(_)) = a.against { true } else { false }
+    out.push((ui.Doing([(ui.Cross, "Stop Comparing")], ui.Fold(open, ui.Section("{v.title()}{if there { " ({files.len()})" } else { "" }}"))), Turn(compare_key())))
+    if !open { return }
+    match a.against {
+        None => out.push((ui.Section("Comparing…"), Stay)),
+        Some(Err(why)) => out.push((ui.Section(why), Stay)),
+        Some(Ok((ours, theirs))) => {
+            let some = files.filter(|c| has(c.path, q))
+            if files.is_empty() {
+                out.push((ui.Place(ui.Done, "No differences"), Stay))
+                // what is behind has nothing of its own
+                if ours == 0 && theirs > 0 && !v.direct { out.push((ui.Place(ui.Reload, "Swap Sides"), Does(Compare(v.swapped().key())))) }
+            } else if some.is_empty() { out.push((ui.Section("No such changes"), Stay)) }
+            if some.len() > 1 && q == "" { out.push((ui.Place(ui.Copies, "Open All"), To(Made(a.versus)))) }
+            by_folder(some, 0, |f| PartOf(a.versus, f.path), mut out)
+        },
+    }
+}
+
+fn compare_key() -> Str { "Comparison" }
+
+fn compare_menu(v: versus.Versus) -> List[ui.Entry[Msg]] {
+    [
+        ui.Item("Open All Changes", "", Reveal(Made(v.key()))),
+        ui.Item("Swap Sides", "", Compare(v.swapped().key())),
+        ui.Item(if v.direct { "Compare Since They Parted" } else { "Compare Directly" }, "", Compare(v.turned().key())),
+        ui.Line,
+        ui.Item("Stop Comparing", "", Compare("")),
+    ]
 }
 
 // Other folders of the repository, to go to.
@@ -1401,10 +1456,10 @@ fn title(a: App, t: Target) -> Str {
     match t {
         Work(path, staged) => "{base(path)} ({if staged { "Index" } else { "Working Tree" }})",
         AllWork(staged) => if staged { "Staged Changes" } else { "Changes" },
-        Made(id) => if id.starts_with("#") { "{id} (Files)" } else { id.slice(0, 7) },
+        Made(id) => if id.starts_with("#") { "{id} (Files)" } else { versus.read(id).map(|v| v.title()) ?? id.slice(0, 7) },
         Letter(what) => letter_name(what),
         Pull(n) => "#{n}{a.reads.get(n).map(|r| " {r.0.pull.title}") ?? ""}",
-        PartOf(id, path) => "{base(path)} ({id.slice(0, 7)})",
+        PartOf(id, path) => "{base(path)} ({versus.called(versus.read(id).map(|v| v.other) ?? id)})",
         Torn(path) => "{base(path)} (Conflicts)",
         Plain(path) => base(path),
         Tree => "Git Graph",
@@ -1601,6 +1656,7 @@ fn commit_menu(a: App, id: Str) -> List[ui.Entry[Msg]] {
     [
         ui.Item("Open Changes", "", Reveal(Made(c.id))),
         ui.Item("New Branch from Here…", "", Field(Fresh(c.id))),
+        ui.Item("Compare with…", "", Field(Comparing(c.id, true))),
         ui.Line,
         ui.Item("Copy Commit ID", "", Put(c.id)),
         ui.Item("Copy Commit Message", "", Put(c.message)),
@@ -1632,6 +1688,8 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         To(Plain(path)) => of_file(path),
         To(PartOf(id, path)) if id.starts_with("#") => [ui.Item("Open Pull Request", "", Reveal(Pull(pull_of(Made(id)))))] + of_file(path),
         Request(n) => pull_menu(a, n),
+        To(PartOf(id, path)) if versus.read(id).is_some() => [ui.Item("Open All Changes", "", Reveal(Made(id)))] + of_file(path),
+        Turn("Comparison") => versus.read(a.versus).map(|v| compare_menu(v)) ?? [],
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
@@ -1931,6 +1989,9 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             c("Show Commit of Line", "", caret_commit(a).map(|x| x.is_some()) ?? false, ToCommitOf(shown.flat_map(|t| t.selected.flat_map(|s| t.rows.line(t.sections, s.to.0, false))).map(|l| l.at) ?? 0)),
             c("Git Graph", "alt+shift+G", a.is_repo, History),
+            c("Compare Branches…", "", a.is_repo && a.head.commit != "", Field(Comparing("", false))),
+            c("Stop Comparing", "", a.versus != "", Compare("")),
+            line,
             c("Switch Branch…", "alt+B", a.is_repo && a.head.commit != "", Field(Which(false))),
             c("New Branch…", "", a.is_repo, Field(Fresh("HEAD"))),
             c("Merge Branch…", "", a.helped && a.doing == "" && a.busy == "" && a.head.commit != "", Field(Merging)),
@@ -3029,7 +3090,7 @@ fn field(a: App) -> Option[ui.Edit] {
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
@@ -3178,6 +3239,7 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             }
         },
         Which(gone) => branch_picks(a, line, gone),
+        Comparing(one, is_base) => compare_picks(a, line, one, is_base),
         Merging => {
             let some = a.branches.filter(|n| n.kind != git.Named.Label && n.name != a.head.branch && !n.name.ends_with("/HEAD") && has(n.name, line.to_lower()))
             if some.is_empty() {
@@ -3206,6 +3268,30 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
 // What a branch can be made from, for a person to read.
 fn short_ref(from: Str) -> Str {
     if from.starts_with("refs/remotes/") { from.slice(13, from.len()) } else { from.slice(0, 7) }
+}
+
+// What can be compared: branches and tags, and the commits that are known.
+fn compare_picks(a: App, line: Str, one: Str, is_base: Bool) -> List[Choice] {
+    let q = line.to_lower()
+    // a branch is mostly looked at by itself, and against the one it goes into
+    let first = |n: git.Ref| if one == "" || is_base { n.name != a.head.branch } else { !["main", "master"].contains(n.name) }
+    let does = |name: Str| if one == "" { Field(Comparing(name, false)) } else { Compare(if is_base { versus.since(one, name) } else { versus.since(name, one) }.key()) }
+    let mut out: List[Choice] = []
+    for kind in [git.Named.Local, git.Named.Remote, git.Named.Label] {
+        for n in a.branches.filter(|n| n.kind == kind && has(n.name, q)).sort_by(|n| (first(n), n.name)) {
+            let name = if kind == git.Named.Label { "tags/{n.name}" } else { n.name }
+            if name == one { continue }
+            let note = if n.name == a.head.branch && kind == git.Named.Local { "open" } else if kind == git.Named.Label { "tag" } else { "" }
+            out.push(Choice { text: n.name, marked: [], note: note, does: Some(does(name)) })
+        }
+    }
+    let out = out.take(200)
+    let some = a.log.filter(|c| c.id != one && (has(c.title, q) || q != "" && c.id.starts_with(q))).take(100)
+    let made = some.map(|c| Choice { text: c.title, marked: [], note: c.id.slice(0, 7), does: Some(does(c.id)) })
+    // one that is in no list, by its whole name
+    let typed = if versus.is_id(q) && !some.any(|c| c.id == q) && q != one { [Choice { text: q.slice(0, 12), marked: [], note: "commit", does: Some(does(q)) }] } else { [] }
+    let all = out + made + typed
+    if all.is_empty() { [Choice { text: "No such branch, tag or commit", marked: [], note: "", does: None }] } else { all }
 }
 
 // The branches to go to, or to delete, that have what was typed in their names.
@@ -5116,7 +5202,7 @@ fn act_on(mut a: App, m: Msg) {
         ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, s.row_of(n)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
         Reveal(of) => match of {
-            Made(id) if id.starts_with("#") => go_to(mut a, of),
+            Made(id) if id.starts_with("#") || versus.read(id).is_some() => go_to(mut a, of),
             Made(id) => if let Some(c) = commit_of(a, id) { open_commit(mut a, c) },
             _ => go_to(mut a, of),
         },
@@ -5215,7 +5301,7 @@ fn act_on(mut a: App, m: Msg) {
         },
         Field(what) => {
             a.trouble = ""
-            if let Which(_) | Merging = what { a.asks.push(Branches) }
+            if let Which(_) | Merging | Comparing(..) = what { a.asks.push(Branches) }
             ask_for(mut a, what, if what == Called { a.head.branch } else { "" })
         },
         // the message is typed over the changes
@@ -5382,7 +5468,7 @@ fn act_on(mut a: App, m: Msg) {
         Branched(refs) => {
             a.branches = refs
             if let Some(o) = a.over && o.title == "" && (match o.what {
-                Which(_) | Merging => true,
+                Which(_) | Merging | Comparing(..) => true,
                 _ => false,
             }) { a.over = Some({ o with list: answers(a, o.what, o.text) }) }
         },
@@ -5624,6 +5710,27 @@ fn act_on(mut a: App, m: Msg) {
                     PartOf(x, path) if x == id && t.loaded => a.asks.push(Load(t.of, files.filter(|c| c.path == path))),
                     _ => {},
                 }
+            }
+        },
+        Compare(key) => {
+            a.versus = key
+            a.against = None
+            a.said = ""
+            a.asks.push(Versus(key))
+            if key != "" {
+                if a.side != Source { a.query = "" }
+                a.side = Source
+                a.hidden = false
+                a.shut.remove(compare_key())
+            }
+        },
+        Compared(key, came) => if key == a.versus {
+            let begun = a.against.is_none()
+            a.against = Some(came)
+            if let Ok((ours, theirs)) = came && begun && let Some(v) = versus.read(key) {
+                if (a.touched.get(key) ?? []).len() > 0 { go_to(mut a, Made(key)) }
+                let (x, y) = (versus.called(v.other), versus.called(v.base))
+                a.said = if ours + theirs == 0 { "{x} and {y} are at the same commit" } else { "{x} is {[(ours, "ahead"), (theirs, "behind")].filter(|p| p.0 > 0).map(|p| "{many(p.0, "commit")} {p.1}").join(" and ")} of {y}" }
             }
         },
         Pulls(came) => {
@@ -7678,6 +7785,54 @@ test "what git does with other computers" {
     hears(mut t, ui.Pressed("Down", no_keys()))
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq(t.state.asks.last(), Some(Sync("pull", "merge")))
+}
+
+test "two branches are held against each other" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let (one, old) = ("1111111111111111111111111111111111111111", "2222222222222222222222222222222222222222")
+    t.tell(Found({ git.nothing() with head: git.Head { branch: "topic", commit: one } }))
+    t.tell(Logged([{ graph.made_up(one, [old]) with title: "Newer" }, { graph.made_up(old, []) with title: "The first" }], true))
+    assert(t.menu("Compare Branches…"))
+    t.tell(Branched([git.Ref { name: "main", kind: Local, commit: old }, git.Ref { name: "topic", kind: Local, commit: one }, git.Ref { name: "v1", kind: git.Named.Label, commit: old }]))
+    let picks = |a: App| a.over.map(|o| o.list.map(|c| c.text)) ?? []
+    // first what one is on, and then what that goes into
+    assert_eq(picks(t.state), ["topic", "main", "v1", "Newer", "The first"])
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    t.tell(Branched(t.state.branches))
+    assert_eq(picks(t.state), ["main", "v1", "Newer", "The first"])
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((t.state.asks.last(), t.state.side), (Some(Versus("main...topic")), Source))
+    assert(lists(t.state, "topic against main"))
+    let files = [changed("a.go", Modified), changed("x/b.go", Added)]
+    t.tell(Touched("main...topic", files))
+    t.tell(Compared("main...topic", Ok((3, 1))))
+    assert_eq(status(t.state), "topic is 3 commits ahead and 1 commit behind of main")
+    // all of it is shown
+    assert_eq(t.state.asks.last(), Some(Load(Made("main...topic"), files)))
+    assert(lists(t.state, "topic against main (2)") && lists(t.state, "Open All"))
+    assert(t.choose("b.go"))
+    assert_eq(t.state.asks.last(), Some(Load(PartOf("main...topic", "x/b.go"), [files[1]])))
+    assert_eq(title(t.state, PartOf("main...topic", "x/b.go")), "b.go (topic)")
+    // a commit on one of them is followed, and leaves the tab that is open
+    give(mut t, [doc.section("x/b.go", "x/b.go", "A", text(0, 0), text(9, 0))])
+    t.tell(Touched("main...topic", [files[1]]))
+    assert_eq(t.state.asks.last(), Some(Load(PartOf("main...topic", "x/b.go"), [files[1]])))
+    t.tell(Compared("main...topic", Ok((4, 1))))
+    assert_eq(t.state.tabs[t.state.at].of, PartOf("main...topic", "x/b.go"))
+    // the other way, and as they are
+    let i = t.state.list.with_index().find(|p| p.1.1 == Turn(compare_key())).map(|p| p.0) ?? 0
+    assert_eq(place_menu(t.state, i).len(), 5)
+    t.tell(Compare("topic...main"))
+    t.tell(Touched("topic...main", []))
+    t.tell(Compared("topic...main", Ok((0, 4))))
+    assert(lists(t.state, "No differences") && lists(t.state, "Swap Sides"))
+    // what came of the one before is late
+    t.tell(Compared("main...topic", Err("late")))
+    assert(!lists(t.state, "late"))
+    assert(t.menu("Stop Comparing"))
+    assert_eq(t.state.asks.last(), Some(Versus("")))
+    assert(!lists(t.state, "Swap Sides"))
 }
 
 test "branches" {

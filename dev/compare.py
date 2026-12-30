@@ -155,6 +155,18 @@ else:
             id_, *parents = l[7:].split()
             seen.add(id_)
             same("a parent before its child " + id_, {p for p in parents if p in seen}, set())
+    # where two parted, for branches and tags and commits from all over
+    names = [n for n in ("tags/" + l.split("refs/tags/", 1)[1] if "refs/tags/" in l else l.split("/", 2)[2] for l in git("show-ref").splitlines() if re.search(r" refs/(heads|remotes|tags)/", l) and not l.endswith("/HEAD"))]
+    some = git("rev-list", "--all").splitlines()
+    some = names[:: max(1, len(names) // 20)] + some[:: max(1, len(some) // 20)]
+    pairs = [(x, y) for i, x in enumerate(some) for y in some[i + 1 :]]
+    pairs = pairs[:: max(1, len(pairs) // 200)]
+    for (x, y), at in zip(pairs, probe("bases", *[n for p in pairs for n in p])):
+        r = subprocess.run(["git", "-C", repo, "merge-base", "--all", x, y], capture_output=True)
+        want = r.stdout.decode().split()
+        if at not in (want or [""]):
+            same(f"where {x} and {y} parted", at, want)
+    print(f"{len(pairs)} pairs of commits")
     print(f"{len(refs)} branches and tags, {len(tree)} commits in the tree")
     print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal")
 print("FAILED" if bad else "ok")
