@@ -23,6 +23,7 @@ use shell
 use shells
 use time
 use torn
+use trace
 use ui
 use versus
 use whose
@@ -70,6 +71,11 @@ pub struct App {
     // files are in `touched`
     versus: Str,
     against: Option[Result[(Int, Int), Str]],
+    // the file whose history is in the sidebar, "" for none, and what is known
+    // of that
+    traced: Str,
+    trace: trace.Trace,
+    tracing: Bool,
     side: Side,
     // the sidebar is put away
     hidden: Bool,
@@ -521,6 +527,8 @@ pub enum Ask {
     Branches,
     // two branches or commits to compare from now on, "" for none
     Versus(Str),
+    // up to so many commits that changed a file, "" for none any more
+    Trace(Str, Int),
     // to a branch, made from what comes second if that is not ""
     Switch(Str, Str),
     Rename(Str, Str),
@@ -598,6 +606,11 @@ pub enum Msg {
     // compares what this says (versus.lmn), or no more with ""
     Compare(Str),
     Compared(Str, Result[(Int, Int), Str]),
+    // the history of a file, or no more with "", and older ones of it; what is
+    // known of it, and whether more is looked for
+    FileHistory(Str),
+    OlderSteps,
+    Traced(Str, trace.Trace, Bool),
     // Markdown as this, or as text if it is so already
     AsPage(Bool),
     Next,
@@ -817,6 +830,9 @@ pub fn first() -> App {
         touched: map(),
         versus: "",
         against: None,
+        traced: "",
+        trace: trace.none(),
+        tracing: false,
         side: Explorer,
         hidden: false,
         open: map(),
@@ -1023,7 +1039,9 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         Explorer => files(a),
         Search => results(a),
         Source => {
-            let mut out = changes(a)
+            let mut out: List[(ui.Place, Act)] = []
+            steps(a, mut out)
+            out = out + changes(a)
             compared(a, mut out)
             nearby(a, mut out)
             requests(a, mut out)
@@ -1096,6 +1114,45 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         out.push((if !a.is_repo { ui.Section("Not a git repository") } else if q != "" { ui.Section("No such changes") } else if unread(a) { ui.Section("Reading…") } else { ui.Place(ui.Done, "No changes") }, Stay))
     }
     out
+}
+
+// The commits that changed one file.
+fn steps(a: App, mut out: List[(ui.Place, Act)]) {
+    if a.traced == "" { return }
+    let q = a.query.to_lower()
+    let open = !a.shut.contains(steps_key())
+    out.push((ui.Doing([(ui.Cross, "Close History")], ui.Fold(open, ui.Section("History of {base(a.traced)}"))), Turn(steps_key())))
+    if !open { return }
+    let some = a.trace.steps.filter(|s| q == "" || has(s.commit.title, q) || has(s.commit.author, q) || s.commit.id.starts_with(q))
+    if q == "" {
+        for (all, staged) in [(a.changed, false), (a.staged, true)] {
+            if let Some(c) = all.find(|c| c.path == a.traced) { out.push((ui.WithMenu(ui.Brief(if staged { "Staged" } else { "Not committed yet" }, "", letter(c.how))), To(if c.how == Conflicted { Torn(c.path) } else { Work(c.path, staged) }))) }
+        }
+    }
+    for s in some {
+        let from = if s.change.how == Renamed { "was {if base(s.change.was) == base(s.change.path) { short(folder(s.change.was), 14) } else { base(s.change.was) }}" } else if s.change.how == Added { "new" } else if s.change.how == Deleted { "deleted" } else { "" }
+        out.push((ui.WithMenu(ui.Brief(s.commit.title, from, since(a, s.commit))), To(PartOf(s.commit.id, s.change.path))))
+    }
+    if a.tracing {
+        out.push((ui.Section("Looking…"), Stay))
+    } else if some.is_empty() && (q != "" || !a.changed.any(|c| c.path == a.traced)) {
+        out.push((ui.Section(if q == "" { "It is in no commit yet" } else { "No such commits" }), Stay))
+    } else if !a.trace.done { out.push((ui.Place(ui.Icon.Down, "Older commits"), Does(OlderSteps))) }
+}
+
+fn steps_key() -> Str { "History" }
+
+fn step_of(a: App, id: Str) -> Option[trace.Step] { a.trace.steps.find(|s| s.commit.id == id) }
+
+// What a commit, a pull request or a comparison did to a file.
+fn done_to(a: App, id: Str, path: Str) -> List[git.Change] {
+    match a.touched.get(id) {
+        Some(all) => all.filter(|c| c.path == path),
+        None => match step_of(a, id) {
+            Some(s) if s.change.path == path => [s.change],
+            _ => [],
+        },
+    }
 }
 
 // Two branches or commits against each other, and the files between them.
@@ -1665,7 +1722,9 @@ fn commit_menu(a: App, id: Str) -> List[ui.Entry[Msg]] {
 
 fn commit_of(a: App, id: Str) -> Option[git.Commit] {
     let known = a.log.find(|c| c.id == id)
-    if known.is_some() { known } else { a.tree.find(|r| r.commit.id == id && id != "").map(|r| r.commit) }
+    if known.is_some() { return known }
+    let drawn = a.tree.find(|r| r.commit.id == id && id != "").map(|r| r.commit)
+    if drawn.is_some() { drawn } else { step_of(a, id).map(|s| s.commit) }
 }
 
 // The menu of a line of the sidebar.
@@ -1674,6 +1733,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
     let of_file = |path: Str| [
         usable(a.files.binary_search(path).is_some(), ui.Item("Open File", "", Visit(path, -1, 0, 0))),
         usable(a.changed.any(|c| c.path == path), ui.Item("Open Changes", "", Reveal(Work(path, false)))),
+        usable(a.is_repo, ui.Item("File History", "", FileHistory(path))),
         ui.Line,
         ui.Item("Copy Relative Path", "", Put(path)),
     ]
@@ -1689,6 +1749,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         To(PartOf(id, path)) if id.starts_with("#") => [ui.Item("Open Pull Request", "", Reveal(Pull(pull_of(Made(id)))))] + of_file(path),
         Request(n) => pull_menu(a, n),
         To(PartOf(id, path)) if versus.read(id).is_some() => [ui.Item("Open All Changes", "", Reveal(Made(id)))] + of_file(path),
+        Turn("History") => [ui.Item("Open File", "", Visit(a.traced, -1, 0, 0)), ui.Line, ui.Item("Close History", "", FileHistory(""))],
         Turn("Comparison") => versus.read(a.versus).map(|v| compare_menu(v)) ?? [],
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
@@ -1988,6 +2049,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Create Pull Request…", "", away && a.head.branch != "" && a.head.commit != "" && a.busy == "", ToPropose),
             line,
             c("Show Commit of Line", "", caret_commit(a).map(|x| x.is_some()) ?? false, ToCommitOf(shown.flat_map(|t| t.selected.flat_map(|s| t.rows.line(t.sections, s.to.0, false))).map(|l| l.at) ?? 0)),
+            c("File History", "", a.is_repo && path != "" && !is_letter(path), FileHistory(path)),
             c("Git Graph", "alt+shift+G", a.is_repo, History),
             c("Compare Branches…", "", a.is_repo && a.head.commit != "", Field(Comparing("", false))),
             c("Stop Comparing", "", a.versus != "", Compare("")),
@@ -4025,7 +4087,7 @@ fn go_to(mut a: App, of: Target) {
         Pull(n) => Follow(a.followed.0, n, false),
         Made(id) if a.touched.contains(id) => Load(of, a.touched[id]),
         Made(_) => Follow(a.followed.0, pull_of(of), false),
-        PartOf(id, path) => Load(of, (a.touched.get(id) ?? []).filter(|c| c.path == path)),
+        PartOf(id, path) => Load(of, done_to(a, id, path)),
         _ => Load(of, current(a, of)),
     }
     open(mut a, of, ask)
@@ -5723,6 +5785,26 @@ fn act_on(mut a: App, m: Msg) {
                 a.hidden = false
                 a.shut.remove(compare_key())
             }
+        },
+        FileHistory(path) => {
+            a.asks.push(Trace(path, page()))
+            if path != a.traced { a.trace = trace.none() }
+            a.traced = path
+            a.tracing = path != ""
+            if path != "" {
+                a.query = ""
+                a.side = Source
+                a.hidden = false
+                a.shut.remove(steps_key())
+            }
+        },
+        OlderSteps => {
+            a.tracing = true
+            a.asks.push(Trace(a.traced, a.trace.steps.len() + page()))
+        },
+        Traced(path, all, more) => if path == a.traced {
+            a.tracing = more
+            a.trace = all
         },
         Compared(key, came) => if key == a.versus {
             let begun = a.against.is_none()
@@ -7833,6 +7915,32 @@ test "two branches are held against each other" {
     assert(t.menu("Stop Comparing"))
     assert_eq(t.state.asks.last(), Some(Versus("")))
     assert(!lists(t.state, "Swap Sides"))
+}
+
+test "a file's own history" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.choose("b.yaml"))
+    assert(t.menu("File History"))
+    assert_eq((t.state.asks.last(), t.state.side), (Some(Ask.Trace("b.yaml", 200)), Source))
+    // before anything is known it says so, over what is not committed
+    assert(lists(t.state, "History of b.yaml") && lists(t.state, "Not committed yet") && t.state.tracing)
+    let one = |id: Str, title: Str, was: Str, old: Str| trace.Step { commit: { graph.made_up(id, []) with title: title }, change: git.one_change("b.yaml", was, (old, 33188), (id, 33188)) }
+    t.tell(Traced("b.yaml", trace.Trace { steps: [one("c", "Third", "b.yaml", "b")], done: false }, true))
+    assert(lists(t.state, "Third") && t.state.tracing)
+    let all = [one("c", "Third", "b.yaml", "b"), one("b", "Moved", "a.yaml", "a"), one("a", "Made", "b.yaml", "")]
+    t.tell(Traced("b.yaml", trace.Trace { steps: all, done: false }, false))
+    assert(lists(t.state, "was a.yaml") && lists(t.state, "new") && lists(t.state, "Older commits"))
+    // each opens what it did to the file, also when the list of commits has it not
+    assert(t.choose("Moved"))
+    assert_eq(t.state.asks.last(), Some(Load(PartOf("b", "b.yaml"), [all[1].change])))
+    assert(t.choose("Older commits"))
+    assert_eq(t.state.asks.last(), Some(Ask.Trace("b.yaml", 203)))
+    // of another file by now
+    t.tell(Traced("else", trace.none(), false))
+    assert_eq(t.state.trace.steps.len(), 3)
+    act_on(mut t.state, FileHistory(""))
+    assert(!t.state.list.is_empty() && places(t.state).all(|p| !"{p.0}".contains("History of")))
 }
 
 test "branches" {

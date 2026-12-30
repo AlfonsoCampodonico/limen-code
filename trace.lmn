@@ -1,0 +1,86 @@
+// The commits that changed one file, the newest first, also from before it had
+// its name, as `git log --follow` finds them. It is worked out a part at a time.
+use git
+
+pub struct Step {
+    pub commit: git.Commit,
+    // what the commit did to the file, against its first parent
+    pub change: git.Change,
+}
+
+pub struct Trace {
+    pub steps: List[Step],
+    // whether there is no older one
+    pub done: Bool,
+}
+
+pub fn none() -> Trace { Trace { steps: [], done: false } }
+
+pub struct Work {
+    pub path: Str,
+    // the commits to look at, each with what the file is called there
+    next: List[(git.Commit, Str)],
+    seen: Map[Str, Bool],
+    known: git.Entries,
+    pub steps: List[Step],
+}
+
+// Begins at a commit, where the file is called `was`. It can be gone by then.
+pub fn start(mut r: git.Repo, commit: Str, path: Str, was: Str) -> Result[Work, Str] {
+    let next = if commit == "" { [] } else { [(r.commit(commit)?, was)] }
+    Ok(Work { path: path, next: next, seen: map([(commit, true)]), known: git.entries(), steps: [] })
+}
+
+pub fn is_done(self: Work) -> Bool { self.next.is_empty() }
+
+pub fn found(self: Work) -> Trace { Trace { steps: self.steps, done: self.is_done() } }
+
+// Looks at up to `n` commits more.
+pub fn go_on(mut self: Work, mut r: git.Repo, n: Int) -> Result[(), Str] {
+    for _ in 0..<n {
+        if self.next.is_empty() { break }
+        let mut at = 0
+        for i in 1..<self.next.len() {
+            if self.next[i].0.made > self.next[at].0.made { at = i }
+        }
+        let (c, path) = self.next[at]
+        let last = self.next.pop() ?? (c, path)
+        if at < self.next.len() { self.next[at] = last }
+        self.look(mut r, c, path)?
+    }
+    Ok(())
+}
+
+fn look(mut self: Work, mut r: git.Repo, c: git.Commit, path: Str) -> Result[(), Str] {
+    let now = r.entry_at(c.tree, path, mut self.known)?
+    let mut before: List[(git.Commit, (Str, Int))] = []
+    for p in c.parents {
+        // a shallow clone ends before the first commit
+        let Ok(parent) = r.commit(p) else { continue }
+        let was = r.entry_at(parent.tree, path, mut self.known)?
+        // what came with one side of a merge is that side's
+        if was == now { return self.follow(parent, path) }
+        before.push((parent, was))
+    }
+    let mut change = git.one_change(path, path, ("", 0), now)
+    for (i, (parent, was)) in before.with_index() {
+        let mut name = path
+        let mut held = was
+        if was.0 == "" && now.0 != "" && let Some(old) = r.was_called(parent.tree, c.tree, path)? {
+            name = old
+            held = r.entry_at(parent.tree, old, mut self.known)?
+        }
+        if i == 0 { change = git.one_change(path, name, held, now) }
+        self.follow(parent, name)?
+    }
+    if change.old != "" || change.new != "" { self.steps.push(Step { commit: c, change: change }) }
+    Ok(())
+}
+
+fn follow(mut self: Work, c: git.Commit, path: Str) -> Result[(), Str] {
+    if !self.seen.contains(c.id) {
+        self.seen[c.id] = true
+        self.next.push((c, path))
+    }
+    Ok(())
+}

@@ -791,6 +791,51 @@ fn tree(mut self: Repo, id: Str) -> Result[List[Entry], Str] {
     Ok(out)
 }
 
+// Entries of trees that were looked up, by the tree and the name.
+pub struct Entries { all: Map[(Str, Str), (Str, Int)] }
+
+pub fn entries() -> Entries { Entries { all: map() } }
+
+// What is at a path in a tree: its name and its mode, or "" and 0. Most trees
+// are the same from commit to commit, so each is looked through once.
+pub fn entry_at(mut self: Repo, tree: Str, path: Str, mut known: Entries) -> Result[(Str, Int), Str] {
+    let mut at = (tree, 16384)
+    for name in path.split("/") {
+        if at.0 == "" || !is_tree(at.1) { return Ok(("", 0)) }
+        let key = (at.0, name)
+        at = match known.all.get(key) {
+            Some(e) => e,
+            None => {
+                let e = self.entry(at.0, name)?
+                known.all[key] = e
+                e
+            },
+        }
+    }
+    Ok(at)
+}
+
+fn entry(mut self: Repo, tree: Str, name: Str) -> Result[(Str, Int), Str] {
+    let o = self.read(tree)?
+    if o.kind != Kind.Tree { return Err("{tree} is not a tree") }
+    let b = o.data
+    let want = name.to_bytes()
+    let mut i = 0
+    while i < b.len() {
+        let mut mode = 0
+        while i < b.len() && b[i] != 32 {
+            mode = mode * 8 + (b[i] - 48)
+            i = i + 1
+        }
+        let from = i + 1
+        while i < b.len() && b[i] != 0 { i = i + 1 }
+        if i + 1 + self.wide > b.len() { return Err("tree {tree} is cut short") }
+        if i - from == want.len() && b.slice(from, i) == want { return Ok((hash.hex(b.slice(i + 1, i + 1 + self.wide)), mode)) }
+        i = i + 1 + self.wide
+    }
+    Ok(("", 0))
+}
+
 // What a mode says an entry is: git writes 40000, 120000 and 160000 in base 8.
 fn is_tree(mode: Int) -> Bool { mode == 16384 }
 
@@ -921,6 +966,13 @@ fn whole(mut self: Repo, e: Entry, under: Str, came: Bool, mut out: List[Change]
     }
     out.push(if came { change(Added, path, ("", 0), (e.id, e.mode)) } else { change(Deleted, path, (e.id, e.mode), ("", 0)) })
     Ok(())
+}
+
+// What became of one file: each side is its name as an object, "" where it is
+// not there, and its mode.
+pub fn one_change(path: Str, was: Str, old: (Str, Int), new: (Str, Int)) -> Change {
+    let how = if old.0 == "" { Added } else if new.0 == "" { Deleted } else if was != path { Renamed } else { Modified }
+    { change(how, path, old, new) with was: was }
 }
 
 fn change(how: How, path: Str, old: (Str, Int), new: (Str, Int)) -> Change {

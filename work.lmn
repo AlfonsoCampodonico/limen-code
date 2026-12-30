@@ -17,6 +17,7 @@ use pulls
 use record
 use sheet
 use shelf
+use trace
 use ui
 use versus
 use whose
@@ -55,6 +56,21 @@ pub struct Desk {
     // what is held against what (versus.lmn), and the commits it was last done at
     versus: Str,
     versed: Option[(Str, Str)],
+    // the file whose history is shown
+    traced: Option[Traced],
+}
+
+struct Traced {
+    w: trace.Work,
+    // where it began
+    head: Str,
+    // how many commits are looked for, and whether there is more to do now
+    most: Int,
+    busy: Bool,
+    // when it was last told; one that is worked out again shows once it is all
+    // there
+    told: Int,
+    quiet: Bool,
 }
 
 struct Pair {
@@ -274,7 +290,7 @@ fn jot(d: Desk, r: git.Repo, n: Int, notes: List[pulls.Note]) -> Result[(), Str]
 // Looks a little further for who wrote the lines, and says whether there is
 // more to look at.
 pub fn look_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
-    let Some((w, told)) = d.whose else { return false }
+    let Some((w, told)) = d.whose else { return go_back(mut d, inbox) }
     let Some(r) = d.repo else { return false }
     let mut w = w
     let mut r = r
@@ -293,7 +309,53 @@ pub fn look_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
     if more {
         d.whose = Some((w, if say { now } else { told }))
     }
-    more
+    more || d.traced.map(|t| t.busy) == Some(true)
+}
+
+// The same for the commits that changed a file.
+fn go_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
+    let Some(t) = d.traced else { return false }
+    let Some(r) = d.repo else { return false }
+    if !t.busy { return false }
+    let mut t = t
+    let mut r = r
+    d.traced = None
+    d.repo = None
+    let start = d.clock.now_ms().value()
+    let mut went: Result[(), Str] = Ok(())
+    let more = |t: Traced| !t.w.is_done() && t.w.steps.len() < t.most
+    while went.is_ok() && more(t) && d.clock.now_ms().value() - start < 25 { went = t.w.go_on(mut r, 4) }
+    if let Err(e) = went { inbox.send(app.Msg.Trouble("The history of {t.w.path} is not all known: {e}")) }
+    let now = d.clock.now_ms().value()
+    t.busy = went.is_ok() && more(t)
+    if !t.busy || !t.quiet && now - t.told > 200 {
+        t.told = now
+        // what could not be read has no older ones to ask for
+        let all = t.w.found()
+        inbox.send(app.Msg.Traced(t.w.path, if went.is_ok() { all } else { { all with done: true } }, t.busy))
+    }
+    d.repo = Some(r)
+    d.traced = Some(t)
+    t.busy
+}
+
+// Begins with a file's history, up to so many commits, or goes on with it.
+fn look_at(mut d: Desk, path: Str, most: Int) -> Result[(), Str] {
+    let head = match d.repo { Some(r) => (r.head()?).commit, None => "" }
+    if let Some(t) = d.traced && t.w.path == path && t.head == head {
+        d.traced = Some({ t with most: most, busy: true })
+        return Ok(())
+    }
+    let quiet = d.traced.map(|t| t.w.path == path) ?? false
+    d.traced = None
+    let Some(r) = d.repo else { return Ok(()) }
+    let mut r = r
+    // one that is staged under another name has the old one there
+    let was = d.told.flat_map(|s| s.staged.find(|c| c.path == path && c.how == Renamed)).map(|c| c.was) ?? path
+    let w = trace.start(mut r, head, path, was)
+    d.repo = Some(r)
+    d.traced = Some(Traced { w: w?, head: head, most: most, busy: true, told: 0, quiet: quiet })
+    Ok(())
 }
 
 fn learn(mut self: Desk) {
@@ -508,7 +570,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
         ears.held = held
         // who wrote the lines is found while nothing else is asked
         let mut digs = false
-        if waiting.is_empty() && let Some(d) = on && d.whose.is_some() {
+        if waiting.is_empty() && let Some(d) = on && (d.whose.is_some() || d.traced.map(|t| t.busy) == Some(true)) {
             let mut d = d
             digs = look_back(mut d, inbox)
             on = Some(d)
@@ -905,7 +967,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -984,6 +1046,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             d.tend()
             // one that was written again, as LaTeX does, git may not tell of
             if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+        },
+        Trace(path, most) => {
+            if path == "" { d.traced = None }
+            return if path == "" { Ok(()) } else { look_at(mut d, path, most) }
         },
         WhoWrote(path, commit, was, text) => {
             let Some(r) = d.repo else { return Ok(()) }
@@ -1101,6 +1167,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
     }
     if ask == app.Ask.Look { compare(mut r, mut d, inbox) }
     d.repo = Some(r)
+    if ask == app.Ask.Look && let Some(t) = d.traced && (d.told.map(|s| s.head.commit) ?? t.head) != t.head { look_at(mut d, t.w.path, t.most)? }
     if let Read(path) = ask { shelve(mut d, path, inbox) }
     if let Load(of, changes) = ask { match_up(mut d, of, changes, inbox) }
     done
@@ -1445,4 +1512,30 @@ test "all that is asked of the runner gets there whole" {
         assert_eq((v.get("id"), v.get("do"), v.get("at")), (Some(json.Value.Int(id)), Some(json.Value.Str(by(j))), Some(json.Value.Str("/r"))))
         for (key, value) in fields { assert_eq(v.get(key), Some(value)) }
     }
+}
+
+test "a file's history goes on as commits are made" (fs: virtual Fs, clock: virtual Clock) {
+    // a repository as git makes it, with what record.lmn commits
+    for d in [".git", ".git/objects", ".git/refs", ".git/refs/heads"] { assert_eq(fs.make_dir(d), Ok(())) }
+    assert_eq(fs.write(".git/HEAD", "ref: refs/heads/main\n"), Ok(()))
+    assert_eq(fs.write(".git/config", "[core]\n\trepositoryformatversion = 0\n[user]\n\tname = Ann\n\temail = ann@example.com\n"), Ok(()))
+    let inbox: Chan[app.Msg] = channel(1000)
+    let Some(d) = open(fs, "/x/demo", clock, ground.none().with("/x/demo", fs), inbox) else { panic("not open") }
+    let mut d = d
+    let make = |title: Str| app.Ask.Make(app.Commit { message: title, all: true, amend: false, who: "", anyway: false, then: "" })
+    assert_eq(answer(mut d, app.Ask.Save("a.txt", "one\ntwo\nthree\n", None, 0), inbox), Ok(()))
+    assert_eq(answer(mut d, make("First"), inbox), Ok(()))
+    assert_eq(answer(mut d, app.Ask.Save("b.txt", "else\n", None, 0), inbox), Ok(()))
+    assert_eq(answer(mut d, make("Second"), inbox), Ok(()))
+    assert_eq(fs.rename("a.txt", "c.txt"), Ok(()))
+    assert_eq(answer(mut d, make("Moved"), inbox), Ok(()))
+    let _ = heard(inbox)
+    let titles = |all: List[app.Msg]| all.flat_map(|m| if let Traced(_, t, _) = m { t.steps.map(|s| "{s.commit.title} {s.change.was}") } else { [] })
+    assert_eq(answer(mut d, app.Ask.Trace("c.txt", 200), inbox), Ok(()))
+    finish(mut d, inbox)
+    assert_eq(titles(heard(inbox)), ["Moved a.txt", "First a.txt"])
+    assert_eq(answer(mut d, app.Ask.Save("c.txt", "one\n", None, 0), inbox), Ok(()))
+    assert_eq(answer(mut d, make("Shorter"), inbox), Ok(()))
+    finish(mut d, inbox)
+    assert_eq(titles(heard(inbox)), ["Shorter c.txt", "Moved a.txt", "First a.txt"])
 }
