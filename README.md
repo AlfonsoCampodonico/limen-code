@@ -94,13 +94,15 @@ Apple silicon comes first.
   each change as a diff, and *Open Changes* goes to all that is changed in the
   folder the agent works in. A notification says when one comes to wait, and
   *Reply…* (⌥⌘R) says something to Codex or OpenCode.
-- **Claude Code in the window** (⌥⌘N): a session in the folder that is open, in a
-  tab. The answer shows as it comes. Before it changes a file you see the change as
-  a diff, and before it runs something, the whole of it: ↑ and ↓ or a press choose
-  among the answers that Claude Code offers in a terminal, and what you type
-  instead goes back to it. ⇧↩ begins a line, Esc stops it, and ⇧Tab goes from *Ask
-  Before Edits* to *Edit Without Asking* to *Plan First*. *Continue Here* (⌥⌘R)
-  goes on with a session from the list.
+- **The Agent view** (⌘L): Claude Code beside the code, in the folder that is open.
+  Type and press ↩, and the answer shows as it comes. Before it changes a file you
+  see the change as a diff, and before it runs something, the whole of it: buttons,
+  or ↑, ↓ and ↩, have the answers that Claude Code offers in a terminal, and what
+  you type instead goes back to it. A press on a file's name opens it, at what
+  changed in it. Over the page are its other sessions, a new one (⌥⌘N) and all that
+  is changed. Under the field it is said whether it may edit without asking, which
+  ⇧Tab changes too. ⇧↩ begins a line, Esc stops it, and ⌘L puts the view away while
+  it goes on working. A session from the list of agents goes on here as well.
 - **Terminals** (⌘J) under the text: your own login shell in the folder that is
   open, as many as you want (⌥⌘J), each with its name in the strip above. Colours,
   full-screen programs, the pointer and 10,000 lines back are there. The strip's
@@ -165,7 +167,7 @@ Claude Code in the window is the `claude` that your shell finds, with your
 account, settings, hooks and permissions, talked with through a pipe as an editor
 does. It starts with the first thing you say. In a folder that Claude Code was
 never told to trust the app asks first, as that way of starting it does not. It
-ends with the tab's *End Session* or with the app, after the turn it is in. A
+ends with *End Session* or with the app, after the turn it is in. A
 session that is open in a terminal stays there as it is, and a copy of it goes on
 in the window. Pictures and slash commands that need a terminal's screen do not
 work there: the terminal has all of Claude Code.
@@ -204,7 +206,7 @@ With `:ro` after the path it can write nothing.
 | ⇧⌘F | search in all files |
 | ⇧⌘E, ⌥⌘G, ⌥⌘A, ⌥⇧⌘G | explorer, source control, agents, git graph |
 | ⌥⌘W, ⌥⌘R | the next agent that waits, a reply to it |
-| ⌥⌘N | a new session of Claude Code |
+| ⌘L, ⌥⌘N | the Agent view, and away; a new session in it |
 | ⌘J, ⌥⌘J | the terminals, and back; another one |
 | ⇧PgUp, ⇧PgDn | read back in a terminal |
 | ⌘B | the sidebar |

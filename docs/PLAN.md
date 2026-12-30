@@ -64,7 +64,7 @@ to the reader of `.git`.
 16. Pull requests, through `gh`: reading, making, reviewing and merging them.
 17. Who last changed each line of a file.
 18. Terminals: the user's own shell under the text.
-19. Sessions of Claude Code in the window, with what they ask.
+19. Sessions of Claude Code in a view beside the code, with what they ask.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 
