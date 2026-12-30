@@ -4759,10 +4759,16 @@ fn about_here(a: App) -> Option[About] {
     let signs = some.any(|l| l.0 != " ")
     let shown = some.take(40).map(|l| if signs { l.0 + l.1 } else { l.1 }) + if some.len() > 40 { ["…"] } else { [] }
     let where = match t.of {
-        Made(id) | PartOf(id, _) => if id.starts_with("#") { ", in pull request {id}" } else { ", in commit {id.slice(0, 12)}" },
+        Made(id) | PartOf(id, _) => kept_in(id),
+        Rendered(dir, _, id) => " of what {if dir == "" { "this folder" } else { agents.code(dir) }} renders to{kept_in(id)}",
         _ => "",
     }
     Some(About { path: x.path, lines: "{lines}{if now.is_empty() { " before the change" } else { "" }}{where}", text: shown.join("\n") })
+}
+
+// Which version it is of, in words that git knows too.
+fn kept_in(id: Str) -> Str {
+    if id == "" { "" } else if id.starts_with("#") { ", in pull request {id}" } else if versus.read(id).is_some() { ", in git diff {id}" } else { ", in commit {id.slice(0, 12)}" }
 }
 
 // The session that it goes to by itself: the one that is shown, or was last.
@@ -9991,6 +9997,7 @@ test "a comment on lines goes to an agent" {
     assert(!aside_types(t.state) && t.state.chats[0].busy)
     let first = said(t.state)
     assert(first.len() == 1 && first[0].1.contains("make it 3") && first[0].1.contains("`a.go`, line 3:") && first[0].1.contains("three"))
+    assert_eq(["", "#7", "main...topic", "0123456789abcdef"].map(|id| kept_in(id)), ["", ", in pull request #7", ", in git diff main...topic", ", in commit 0123456789ab"])
     // the next one goes to the same, and what is typed there stays
     t.state.chats[0].text = "half"
     assert(t.menu("Comment for an Agent…"))
