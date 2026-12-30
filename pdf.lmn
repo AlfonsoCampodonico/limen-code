@@ -36,29 +36,29 @@ pub struct Leaf {
     id: Int,
     pub width: Float,
     pub height: Float,
-    left: Float,
-    low: Float,
-    right: Float,
-    high: Float,
+    pub left: Float,
+    pub low: Float,
+    pub right: Float,
+    pub high: Float,
     // how often it is turned to the right
-    turned: Int,
+    pub turned: Int,
     // what it has and what it takes from the tree over it
-    has: Map[Str, Bytes],
+    pub has: Map[Str, Bytes],
 }
 
 pub fn is_pdf(path: Str) -> Bool { path.to_lower().ends_with(".pdf") }
 
 // ---------- values ----------
 
-fn is_white(c: Int) -> Bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
+pub fn is_white(c: Int) -> Bool { c == 32 || c == 10 || c == 13 || c == 9 || c == 12 || c == 0 }
 
 // ( ) < > [ ] { } / %
-fn is_sign(c: Int) -> Bool { c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37 }
+pub fn is_sign(c: Int) -> Bool { c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125 || c == 47 || c == 37 }
 
 fn is_digit(c: Int) -> Bool { c >= 48 && c <= 57 }
 
 // Past white space and remarks.
-fn skip(b: Bytes, from: Int) -> Int {
+pub fn skip(b: Bytes, from: Int) -> Int {
     let mut i = from
     while i < b.len() {
         if b[i] == 37 {
@@ -70,7 +70,7 @@ fn skip(b: Bytes, from: Int) -> Int {
 
 // Where the word that begins at `i` ends: a number, a name, a text, or a sign
 // that begins or ends a list.
-fn word_end(b: Bytes, from: Int) -> Int {
+pub fn word_end(b: Bytes, from: Int) -> Int {
     let n = b.len()
     if from >= n { return n }
     let c = b[from]
@@ -101,7 +101,7 @@ fn digits(b: Bytes, from: Int) -> Int {
 }
 
 // Where the value that begins at `i` ends: a list as a whole, and "3 0 R".
-fn value_end(b: Bytes, from: Int) -> Int {
+pub fn value_end(b: Bytes, from: Int) -> Int {
     let mut i = from
     let mut deep = 0
     while i < b.len() {
@@ -130,10 +130,10 @@ fn link_at(b: Bytes, i: Int) -> Option[(Int, Int)] {
     Some((b.slice(i, a).to_str().parse_int()?, r + 1))
 }
 
-fn link(raw: Bytes) -> Option[Int] { link_at(raw, 0).map(|l| l.0) }
+pub fn link(raw: Bytes) -> Option[Int] { link_at(raw, 0).map(|l| l.0) }
 
 // What is in a list, one after another.
-fn items(raw: Bytes) -> List[Bytes] {
+pub fn items(raw: Bytes) -> List[Bytes] {
     let mut out: List[Bytes] = []
     if raw.is_empty() || raw[0] != 91 { return out }
     let mut i = skip(raw, 1)
@@ -146,7 +146,7 @@ fn items(raw: Bytes) -> List[Bytes] {
 }
 
 // What is in a dictionary, by name.
-fn dict(raw: Bytes) -> Map[Str, Bytes] {
+pub fn dict(raw: Bytes) -> Map[Str, Bytes] {
     let mut out: Map[Str, Bytes] = map()
     if raw.len() < 4 || raw[0] != 60 || raw[1] != 60 { return out }
     let mut i = skip(raw, 2)
@@ -163,9 +163,9 @@ fn dict(raw: Bytes) -> Map[Str, Bytes] {
 
 fn written(d: Map[Str, Bytes]) -> Str { "<<" + d.entries().map(|e| "/{e.0} {e.1.to_str()}").join("\n") + ">>" }
 
-fn whole(raw: Bytes) -> Option[Int] { raw.to_str().parse_int() }
+pub fn whole(raw: Bytes) -> Option[Int] { raw.to_str().parse_int() }
 
-fn real(raw: Bytes) -> Option[Float] {
+pub fn real(raw: Bytes) -> Option[Float] {
     let s = raw.to_str()
     // ".5" and "5." are numbers here
     let s = if s.ends_with(".") { "{s}0" } else { s }
@@ -201,7 +201,7 @@ fn object(mut self: Book, id: Int) -> Bytes {
 }
 
 // A value, or the object that it names.
-fn follow(mut self: Book, raw: Bytes) -> Bytes {
+pub fn follow(mut self: Book, raw: Bytes) -> Bytes {
     let mut raw = raw
     for _ in 0..<16 {
         let Some(id) = link(raw) else { return raw }
@@ -233,16 +233,117 @@ fn stream(mut self: Book, from: Int) -> Result[(Map[Str, Bytes], Bytes), Str] {
     if self.data.get(at) == Some(10) { at = at + 1 }
     let size = whole(self.follow(d.get("Length") ?? bytes([]))) ?? 0
     let raw = self.data.slice(at, at + size)
-    let first = |b: Bytes| if b.len() > 0 && b[0] == 91 { items(b).first() ?? bytes([]) } else { b }
     let filter = self.follow(d.get("Filter") ?? bytes([]))
     if filter.is_empty() { return Ok((d, raw)) }
-    if first(filter).to_str() != "/FlateDecode" || items(filter).len() > 1 { return Err("a stream in {filter.to_str()}") }
-    let with = first(self.follow(d.get("DecodeParms") ?? bytes([])))
-    let with = dict(self.follow(with))
-    let out = opened(raw)?
-    let n = |name: Str, or: Int| with.get(name).flat_map(|v| whole(v)) ?? or
-    if n("Predictor", 1) < 10 { return Ok((d, out)) }
-    Ok((d, unlike(out, (n("Columns", 1) * n("Colors", 1) * n("BitsPerComponent", 8) + 7) / 8)))
+    let many = filter[0] == 91
+    let filters = if many { items(filter) } else { [filter] }
+    let with = self.follow(d.get("DecodeParms") ?? bytes([]))
+    let with = if with.len() > 0 && with[0] == 91 { items(with) } else { [with] }
+    let mut out = raw
+    for (i, f) in filters.with_index() {
+        let f = self.follow(f).to_str()
+        let p = dict(self.follow(with.get(i) ?? bytes([])))
+        out = match f {
+            "/FlateDecode" | "/Fl" => opened(out)?,
+            "/LZWDecode" | "/LZW" => unwoven(out, (p.get("EarlyChange").flat_map(|v| whole(v)) ?? 1) != 0),
+            "/ASCII85Decode" | "/A85" => of_85(out),
+            "/ASCIIHexDecode" | "/AHx" => of_hex(out),
+            _ => { return Err("a stream in {filter.to_str()}") },
+        }
+        let n = |name: Str, or: Int| p.get(name).flat_map(|v| whole(v)) ?? or
+        if n("Predictor", 1) >= 10 { out = unlike(out, (n("Columns", 1) * n("Colors", 1) * n("BitsPerComponent", 8) + 7) / 8) }
+    }
+    Ok((d, out))
+}
+
+// Bytes written as letters, five for each four of them.
+fn of_85(b: Bytes) -> Bytes {
+    let mut out = bytes([])
+    let mut sum = 0
+    let mut n = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c == 126 { break }
+        if c == 122 && n == 0 { out.push_all(bytes([0, 0, 0, 0])) }
+        if c < 33 || c > 117 { continue }
+        sum = sum * 85 + c - 33
+        n = n + 1
+        if n == 5 {
+            for k in [24, 16, 8, 0] { out.push(sum >> k & 255) }
+            sum = 0
+            n = 0
+        }
+    }
+    if n > 1 {
+        for _ in n..<5 { sum = sum * 85 + 84 }
+        for k in 0..<n - 1 { out.push(sum >> (24 - k * 8) & 255) }
+    }
+    out
+}
+
+// What a digit of sixteen stands for, -1 for none.
+pub fn digit(c: Int) -> Int {
+    if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+}
+
+// Bytes written as two digits each, up to a ">". White space between is nothing.
+pub fn of_hex(b: Bytes) -> Bytes {
+    let mut out = bytes([])
+    let mut high = -1
+    for i in 0..<b.len() {
+        if b[i] == 62 { break }
+        let v = digit(b[i])
+        if v < 0 { continue }
+        if high < 0 { high = v } else {
+            out.push(high * 16 + v)
+            high = -1
+        }
+    }
+    if high >= 0 { out.push(high * 16) }
+    out
+}
+
+// What LZW has packed: each code stands for what an earlier one did and a byte.
+fn unwoven(b: Bytes, early: Bool) -> Bytes {
+    let mut out = bytes([])
+    // where in `out` what a code from 258 on stands for begins, and how long it is
+    let mut at: List[Int] = []
+    let mut long: List[Int] = []
+    let mut wide = 9
+    let mut held = 0
+    let mut bits = 0
+    let mut was = (-1, 0)
+    for i in 0..<b.len() {
+        held = (held << 8 | b[i]) & 0xffffff
+        bits = bits + 8
+        if bits < wide { continue }
+        bits = bits - wide
+        let code = held >> bits & ((1 << wide) - 1)
+        if code == 257 || out.len() > 256 * 1024 * 1024 { break }
+        if code == 256 {
+            at = []
+            long = []
+            wide = 9
+            was = (-1, 0)
+            continue
+        }
+        let from = out.len()
+        if was.0 >= 0 && at.len() < 3838 {
+            at.push(was.0)
+            long.push(was.1 + 1)
+        }
+        if code < 256 { out.push(code) } else {
+            // one that is not there yet is the last one and its first byte again
+            let Some(start) = at.get(code - 258) else { break }
+            for k in 0..<long[code - 258] { out.push(out[start + k]) }
+        }
+        was = (from, out.len() - from)
+        let next = at.len() + 258 + if early { 1 } else { 0 }
+        // the next code is made before it is read
+        let next = next + if at.len() < 3838 { 1 } else { 0 }
+        wide = if next > 2048 { 12 } else if next > 1024 { 11 } else if next > 512 { 10 } else { 9 }
+    }
+    out
 }
 
 // Some count the end of the line after it as its own.
@@ -618,7 +719,7 @@ fn table(self: Book, id: Int, anew: List[(Int, Int, Int)], mut out: Bytes) {
 }
 
 // What others have put on a page, each by a name for it, and what draws them.
-fn notes(mut self: Book, p: Leaf) -> (List[(Str, Bytes)], Str) {
+pub fn notes(mut self: Book, p: Leaf) -> (List[(Str, Bytes)], Str) {
     let mut out: List[(Str, Bytes)] = []
     let mut marks = ""
     for raw in items(self.follow(p.has.get("Annots") ?? bytes([]))) {
@@ -688,6 +789,13 @@ pub fn print(mut self: Book, i: Int) -> Str {
     hash.sha1_hex(out)
 }
 
+// The same for one that can be unpacked, and None for any other.
+pub fn plain(mut self: Book, id: Int) -> Option[(Map[Str, Bytes], Bytes)] {
+    let Some(At(at, _)) = self.places.get(id) else { return None }
+    let (_, from) = head(self.data, at)?
+    self.stream(from).ok()
+}
+
 // What a stream says of itself and holds, unpacked where that is known how.
 fn held(mut self: Book, id: Int) -> (Map[Str, Bytes], Bytes) {
     let Some(At(at, _)) = self.places.get(id) else { return (map(), bytes([])) }
@@ -738,7 +846,7 @@ fn pour_all(mut self: Book, d: Map[Str, Bytes], deep: Int, mut out: Bytes) {
 // ---------- tests ----------
 
 // A file of these objects, the first being number 1, with a table.
-fn made(objects: List[Str], more: Str) -> Bytes {
+pub fn made(objects: List[Str], more: Str) -> Bytes {
     let mut out = "%PDF-1.4\n"
     let mut at: List[Int] = []
     for (i, o) in objects.with_index() {
@@ -878,4 +986,15 @@ test "pages that are the same, wherever their objects are" {
     let mut d = sure(made(some_objects().map(|o| o.replace("[10 10 30 20]", "[10 10 30 25]")), ""))
     assert(d.print(0) != first)
     assert_eq(d.print(1), a.print(1))
+}
+
+test "what a stream is packed with" {
+    assert_eq(of_85("87cURD]j7BEbo80~>".to_bytes()).to_str(), "Hello world!")
+    assert_eq(of_85("z!!~>".to_bytes()), bytes([0, 0, 0, 0, 0]))
+    assert_eq(of_hex("48 65 6C6c 7>00".to_bytes()).to_str(), "Hellp")
+    // the example that the standard has
+    assert_eq(unwoven(bytes([0x80, 0x0b, 0x60, 0x50, 0x22, 0x0c, 0x0c, 0x85, 0x01]), true).to_str(), "-----A---B")
+    let hex = "<</Type/Catalog/Pages 2 0 R>>"
+    let mut b = sure(made([hex, "<</Type/Pages /Kids [3 0 R]>>", "<</Type/Page>>", "<</Filter[/AHx/A85] /Length 34>>\nstream\n3837635552445D6A37424562 6f38307e3e\nendstream"], ""))
+    assert_eq(b.plain(4).map(|s| s.1.to_str()), Some("Hello world!"))
 }

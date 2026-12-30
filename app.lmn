@@ -17,6 +17,7 @@ use page/layout
 use page/marks
 use peer
 use json
+use letters
 use native
 use paint
 use pulls
@@ -177,6 +178,10 @@ pub struct App {
     over: Option[Over],
     // what is looked for in the tab that is shown, and where it is
     matches: List[Match],
+    // it goes to the first place in a PDF as soon as one is read, and what is
+    // selected in this one is copied once all of it is
+    hunts: Bool,
+    copies: Str,
     // large letters are others than small ones
     exact: Bool,
     drag: Drag,
@@ -710,6 +715,9 @@ pub enum Ask {
     // pages of a PDF to draw, which reading of it they are of, and how long
     // their longer side is to be
     Leaves(Str, Str, Int, List[Int]),
+    // what is written on some of them, of the file or of a change, and whether
+    // where each letter is matters
+    LeafWords(Target, List[git.Change], Str, List[Int], Bool),
     // the same for the two sides of a change
     Halves(Target, List[git.Change], Str, Int, List[Int]),
     // texts, as a file of LaTeX calls them
@@ -1047,6 +1055,7 @@ pub enum Msg {
     // the same for the two sides of a change
     Paired(Target, Str, shelf.Both),
     Drawn(Str, Str, Int, Option[ui.Photo]),
+    WordsOf(Str, Str, List[(Int, letters.Page)], Bool),
     // the texts that a file of LaTeX takes in, as far as they are there
     Lent(Str, List[(Str, Option[Str])]),
     Saved(Str, Int, Str),
@@ -1218,6 +1227,8 @@ pub fn first() -> App {
         spread: false,
         over: None,
         matches: [],
+        hunts: false,
+        copies: "",
         exact: false,
         drag: Nothing,
         trouble: "",
@@ -1956,13 +1967,13 @@ fn main_view(a: App) -> ui.Node[Msg] {
             None => [],
         }
         let menu = if line_here(a).is_some() {
-            to_agent + pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(chosen_text(a) != "", ui.Item("Copy", keys_of(a, "Copy", "C"), Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
+            to_agent + pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(can_copy(a), ui.Item("Copy", keys_of(a, "Copy", "C"), Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
         } else if in_tree(a) {
             commit_menu(a, a.picked)
         } else if shown.is_some() {
             [
                 usable(free_section(a).is_some() && !aside_types(a), ui.Item("Cut", keys_of(a, "Cut", "X"), Cut)),
-                usable(chosen_text(a) != "", ui.Item("Copy", keys_of(a, "Copy", "C"), Copy)),
+                usable(can_copy(a), ui.Item("Copy", keys_of(a, "Copy", "C"), Copy)),
                 usable(free_section(a).is_some() && !aside_types(a), ui.Item("Paste", keys_of(a, "Paste", "V"), PasteHere)),
                 ui.Line,
             ] + (if code_kind(a).is_some() { [ui.Item("Go to Definition", keys_of(a, "Go to Definition", "F12"), Define), ui.Item("Find References", keys_of(a, "Find References", "shift+F12"), Refer), ui.Item("Show Info", keys_of(a, "Show Info", "alt+I"), Inform), ui.Line] } else { [] }) + to_agent + [
@@ -2423,7 +2434,7 @@ fn usual_commands(a: App) -> List[(Str, List[Command])] {
             c("Redo", "shift+Z", keys && a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
             line,
             c("Cut", "X", free && !a.typing, Cut),
-            c("Copy", "C", keys && chosen_text(a) != "", Copy),
+            c("Copy", "C", keys && can_copy(a), Copy),
             c("Paste", "V", free || a.typing, PasteHere),
             c("Select All", "A", tab && keys && !a.typing, Everything),
             line,
@@ -2717,6 +2728,7 @@ fn put_shelf(mut a: App, key: Str, now: shelf.Shelf) {
     let mut now = now
     if let Some(s) = a.shelves.get(key) {
         if s.stamp == now.stamp { return }
+        if let Some(o) = a.over && !o.picks { now.seek(o.text, a.exact) }
         let anew = now
         both(mut a, |mut a: App| {
             let mut there = anew
@@ -2750,7 +2762,48 @@ fn prepare_shelf(mut a: App, path: Str) {
         a.asks.push(if s.both.is_some() { Halves(t.of, t.from, s.stamp, s.sharpness(), asks) } else { Leaves(path, s.stamp, s.sharpness(), asks) })
     }
     if gone.len() > 0 { a.asks.push(Forget(gone)) }
+    if a.over.map(|o| o.picks) ?? true { s.seek("", a.exact) }
+    let (some, close) = s.reads(read)
+    if some.len() > 0 { a.asks.push(LeafWords(t.of, t.from, s.stamp, some, close)) }
     a.shelves[path] = s
+}
+
+// What is written on some pages, once it was read.
+fn leaf_words(mut a: App, key: Str, some: List[(Int, letters.Page)], close: Bool) {
+    let mut s = a.shelves[key]
+    a.shelves.remove(key)
+    let here = shelf_key(a.tabs.get(a.at).map(|t| t.of) ?? Plain("")) == key
+    let beside = a.far.flat_map(|h| h.tabs.get(h.at)).map(|t| t.read) ?? 0.0
+    let was = if here { a.tabs[a.at].read } else { beside }
+    let read = s.told(some, close, was)
+    a.shelves[key] = s
+    if !here { across_only(mut a, |mut a: App| if shelf_of(a).map(|s| s.0) == Some(key) { a.tabs[a.at].read = read }) }
+    // what was to be copied before all of it was read
+    if a.copies == key && let Some(text) = s.taken {
+        a.copies = ""
+        a.said = ""
+        if text != "" { a.asks.push(ToClipboard(text)) }
+    }
+    if !here { return }
+    a.tabs[a.at].read = read
+    let Some(o) = a.over else { return }
+    if o.picks || o.text == "" { return }
+    leaf_matches(mut a)
+    if a.hunts { near_match(mut a, 0, true) }
+}
+
+// The places found on the pages read so far. The one that is shown stays it.
+fn leaf_matches(mut a: App) {
+    let Some((key, s)) = shelf_of(a) else { return }
+    let Some(o) = a.over else { return }
+    let mut s = s
+    s.seek(o.text, a.exact)
+    a.shelves[key] = s
+    let was = a.matches.get(o.at)
+    a.matches = s.found().map(|p| Match { section: 0, old: false, line: p.0, from: p.1, to: p.1 })
+    let at = a.matches.with_index().find(|p| Some(p.1) == was).map(|p| p.0) ?? 0
+    a.over = Some({ o with at: at })
+    if a.matches.is_empty() && s.is_blank() { a.said = "No text could be read in this PDF" }
 }
 
 fn to_leaf(mut a: App, s: shelf.Shelf, i: Int) {
@@ -2989,6 +3042,7 @@ fn page_key(mut a: App, k: Str, held: ui.Held) {
         "n" => { return next_change(mut a, 1) },
         "p" => { return next_change(mut a, -1) },
         "Escape" => {
+            if a.over.is_none() && let Some((key, _)) = shelf_of(a) { a.shelves[key].unmark() }
             a.over = None
             return
         },
@@ -3082,7 +3136,8 @@ fn bar_parts(a: App) -> List[(Float, Float, Str, Msg)] {
     let Some(t) = a.tabs.get(a.at) else { return [] }
     if in_tree(a) { return [] }
     let mut words = [if let Some((_, s)) = shelf_of(a) {
-        (s.label(t.read), Quick(":"))
+        let picks = chosen_text(a).len()
+        ("{s.label(t.read)}{if picks > 0 { " ({picks:,} selected)" } else { "" }}", Quick(":"))
     } else if reads(a) {
         (match paged(a) {
             Text => "Text",
@@ -4456,8 +4511,8 @@ fn shows_text_here(mut a: App, path: Str, lines: List[Str]) {
 // ---------- finding in what is shown ----------
 
 fn find_here(mut a: App) {
-    if shelf_of(a).is_some() {
-        a.said = "A PDF can't be searched here yet"
+    if shelf_of(a).map(|s| s.1.image) == Some(true) {
+        a.said = "There is no text in an image"
         return
     }
     needs_text(mut a)
@@ -4581,6 +4636,10 @@ fn matches(t: Tab, low: Str, exact: Bool) -> List[Match] {
 }
 
 fn match_again(mut a: App) {
+    if shelf_of(a).is_some() {
+        if a.over.map(|o| !o.picks) == Some(true) { return leaf_matches(mut a) }
+        return stop_finding(mut a)
+    }
     a.matches = match (a.over, a.tabs.get(a.at)) {
         (Some(o), Some(t)) if !o.picks => matches(t, o.text, a.exact),
         _ => [],
@@ -4590,10 +4649,30 @@ fn match_again(mut a: App) {
     if let Some(o) = a.over && !o.picks { a.over = Some({ o with at: o.at.min(a.matches.len() - 1).max(0) }) }
 }
 
+// Nothing is looked for in the pages any more.
+fn stop_finding(mut a: App) {
+    a.matches = []
+    a.hunts = false
+    let Some((key, s)) = shelf_of(a) else { return }
+    let mut s = s
+    s.seek("", a.exact)
+    a.shelves[key] = s
+}
+
 // Goes to the first match from a row on, or only counts from it.
 fn near_match(mut a: App, row: Int, go: Bool) {
     let Some(t) = a.tabs.get(a.at) else { return }
     let Some(o) = a.over else { return }
+    if let Some((_, s)) = shelf_of(a) {
+        // not all pages may be read yet
+        let at = s.next_found(t.read)
+        a.hunts = go && at.is_none() && !s.is_read() && o.text != ""
+        if let Some(i) = at {
+            a.over = Some({ o with at: i })
+            if go { show_match(mut a, i) }
+        }
+        return
+    }
     // the rows go up as the matches do, but for those that are folded away
     let place = |m: Match| row_of(t, m.section, m.old, m.line) ?? -1
     let at = a.matches.with_index().find(|p| place(p.1) >= row).map(|p| {
@@ -4617,6 +4696,14 @@ fn to_match(mut a: App, by: Int) {
 }
 
 fn show_match(mut a: App, i: Int) {
+    if let Some((key, s)) = shelf_of(a) {
+        let Some(m) = a.matches.get(i) else { return }
+        let mut s = s
+        a.hunts = false
+        a.tabs[a.at].read = s.show(m.line, m.from, a.tabs[a.at].read)
+        a.shelves[key] = s
+        return
+    }
     if let Some(m) = a.matches.get(i) { go_line(mut a, m.section, m.old, m.line, m.from, m.to) }
 }
 
@@ -5864,11 +5951,21 @@ fn selection(a: App) -> Option[Str] {
 
 fn chosen_text(a: App) -> Str {
     if a.typing { return a.shells.get(a.shell).map(|s| s.selected()) ?? "" }
+    if let Some((_, s)) = shelf_of(a) { return s.taken ?? "" }
     if only_page(a) || a.tabs.get(a.at).flat_map(|t| t.selected).map(|s| spots(s).all(|p| p.0 == p.1)) ?? true { "" } else { selection(a) ?? "" }
 }
 
+// Whether there is something to copy: of a PDF not all may be read yet.
+fn can_copy(a: App) -> Bool { chosen_text(a) != "" || !a.typing && shelf_of(a).map(|s| s.1.taken.is_none()) ?? false }
+
 fn everything(mut a: App) {
     let Some(t) = a.tabs.get(a.at) else { return }
+    if let Some((key, s)) = shelf_of(a) {
+        let mut s = s
+        if s.has_words() { s.mark_all() }
+        a.shelves[key] = s
+        return
+    }
     let old = t.selected.map(|s| s.old) ?? false
     let (last, _) = t.rows.base(t.rows.rows.len() - 1)
     if last < 0 { return }
@@ -6107,10 +6204,19 @@ fn hear(mut a: App, what: ui.Input) {
         match what {
             // a trackpad is never quite straight
             ui.Wheel(dx, dy) => if dx.abs() > dy.abs() { a.shelves[path].slide(dx) } else { a.tabs[a.at].read = a.tabs[a.at].read + dy },
-            ui.Down(_, y, _, _) => {
-                let read = a.shelves[path].press(y, a.tabs[a.at].read)
-                a.tabs[a.at].read = read
+            ui.Down(x, y, times, held) => {
+                if a.shelves[path].mark(x, y, a.tabs[a.at].read, times, held.shift) { a.drag = Selecting } else {
+                    let read = a.shelves[path].press(y, a.tabs[a.at].read)
+                    a.tabs[a.at].read = read
+                }
             },
+            ui.Moved(x, y) => if a.drag == Selecting {
+                // past the edge it scrolls there
+                let by = if y < 0.0 { y } else if y > a.area.1 { y - a.area.1 } else { 0.0 }
+                a.tabs[a.at].read = within(a.tabs[a.at].read + by, a.shelves[path].most())
+                a.shelves[path].stretch(x, y, a.tabs[a.at].read)
+            },
+            ui.Up(..) => { a.drag = Nothing },
             ui.Pressed(k, held) => page_key(mut a, k, held),
             _ => {},
         }
@@ -6994,6 +7100,7 @@ fn act_on(mut a: App, m: Msg) {
             let was = a.shelves[path].has(i, photo)
             if was.len() > 0 { a.asks.push(Forget(was)) }
         } else if let Some(p) = photo { a.asks.push(Forget([p])) },
+        WordsOf(key, stamp, some, close) => if a.shelves.get(key).map(|s| s.stamp) == Some(stamp) { leaf_words(mut a, key, some, close) },
         Lent(path, all) => {
             for (name, one) in all { a.texts[(path, name)] = one }
         },
@@ -7048,7 +7155,11 @@ fn act_on(mut a: App, m: Msg) {
         Smaller => resize(mut a, asked_size(a) - 1.0),
         Zoom => resize(mut a, 12.5),
         Copy if a.typing => a.asks.push(ToClipboard(chosen_text(a))),
-        Copy => if chosen_text(a) != "" { a.asks.push(ToClipboard(chosen_text(a))) },
+        Copy => if chosen_text(a) != "" { a.asks.push(ToClipboard(chosen_text(a))) } else if can_copy(a) {
+            // once the rest of it is read
+            a.copies = shelf_of(a).map(|s| s.0) ?? ""
+            a.said = "Copying…"
+        },
         Cut => {
             let some = chosen_text(a)
             changing(mut a, |mut d: edit.Draft| d.cut())
@@ -10694,13 +10805,125 @@ test "a PDF shows its pages" {
     let late = ui.no_photo(3.0, 3.0)
     t.tell(Drawn("a.pdf", "one", 1, Some(late)))
     assert_eq(t.state.asks.last(), Some(Forget([late])))
-    // nothing is typed in it, and it can't be searched
+    // nothing is typed in it, but it can be searched
     hears(mut t, ui.Pressed("x", no_keys()))
-    t.tell(Find)
     assert(t.state.over.is_none() && t.state.drafts.is_empty())
+    t.tell(Find)
+    assert(t.state.over.is_some())
     // the pictures go with the tab
     t.tell(CloseTab(0))
     assert(t.state.shelves.is_empty())
+}
+
+// A page with these lines, each letter 10 wide and 20 high.
+fn page_with(lines: List[Str]) -> letters.Page {
+    let mut p = letters.empty()
+    for (i, line) in lines.with_index() {
+        let from = p.text.len() + if i > 0 { 1 } else { 0 }
+        p.text = if i > 0 { "{p.text}\n{line}" } else { line }
+        let box = |a: Int, b: Int| letters.Box { x: 20.0 + a.to_float() * 10.0, y: 40.0 + i.to_float() * 30.0, right: 20.0 + b.to_float() * 10.0, low: 60.0 + i.to_float() * 30.0 }
+        p.lines.push(letters.line(from, (0..<line.len()).map(|k| letters.Spot { from: from + k, to: from + k + 1, box: box(k, k + 1) }), box(0, line.len())))
+    }
+    p
+}
+
+test "the text of a PDF on the other side is read without moving it" {
+    let mut t = sides()
+    t.tell(Visit("a.pdf", -1, 0, 0))
+    t.tell(Loaded(Plain("a.pdf"), [], [doc.said("a.pdf", "a.pdf", "", "Binary file, 9 KB")]))
+    t.tell(Shelved("a.pdf", "one", Ok((0..<20).map(|_| (400.0, 600.0)))))
+    assert(t.state.far.is_some() && shelf_of(t.state).is_some())
+    hears(mut t, ui.Wheel(0.0, 900.0))
+    let read = t.state.tabs[t.state.at].read
+    assert(read > 0.0)
+    t.tell(Drawn("a.pdf", "one", 1, Some(ui.no_photo(9.0, 9.0))))
+    t.tell(Everything)
+    assert(t.menu("Copy") && t.state.copies == "a.pdf")
+    t.tell(FocusHalf(!t.state.right))
+    assert(shelf_of(t.state).is_none())
+    let mut n = 0
+    while !t.state.shelves["a.pdf"].is_read() && n < 20 {
+        n = n + 1
+        let some = t.state.asks.filter(|x| if let LeafWords(..) = x { true } else { false })
+        let Some(LeafWords(_, _, _, some, close)) = some.last() else { panic("no pages") }
+        t.tell(WordsOf("a.pdf", "one", some.map(|i| (i, page_with(["page {i}"]))), close))
+    }
+    assert(t.state.shelves["a.pdf"].is_read())
+    assert(t.state.asks.any(|x| if let ToClipboard(s) = x { s.starts_with("page 0\npage 1\n") } else { false }))
+    let far = t.state.far.flat_map(|h| h.tabs.get(h.at))
+    assert_eq(far.map(|t| t.read), Some(read))
+}
+
+test "the text of a PDF is found, selected and copied" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, files: ["a.pdf", "b.yaml"] }))
+    hears(mut t, ui.Sized(500.0, 400.0))
+    t.tell(Visit("a.pdf", -1, 0, 0))
+    t.tell(Loaded(Plain("a.pdf"), [], [doc.said("a.pdf", "a.pdf", "", "Binary file, 9 KB")]))
+    t.tell(Shelved("a.pdf", "one", Ok((0..<20).map(|_| (400.0, 600.0)))))
+    // where the letters are is asked for once a page is drawn
+    assert(!t.state.asks.any(|x| if let LeafWords(..) = x { true } else { false }))
+    t.tell(Drawn("a.pdf", "one", 0, Some(ui.no_photo(9.0, 9.0))))
+    assert_eq(t.state.asks.last(), Some(LeafWords(Plain("a.pdf"), [], "one", [0], true)))
+    t.tell(WordsOf("a.pdf", "one", [(0, page_with(["one two", "three"]))], true))
+    let s = t.state.shelves["a.pdf"]
+    let by = s.scale()
+    let at = |x: Float, y: Float| ((500.0 - 400.0 * by) / 2.0 + x * by, 14.0 + y * by)
+    // from the "w" of the first line to before the last "e" of the second
+    let (x, y) = at(71.0, 50.0)
+    hears(mut t, ui.Down(x, y, 1, no_keys()))
+    assert_eq((chosen_text(t.state), can_copy(t.state)), ("", false))
+    let (x, y) = at(59.0, 80.0)
+    hears(mut t, ui.Moved(x, y))
+    hears(mut t, ui.Up(x, y))
+    assert_eq(chosen_text(t.state), "wo\nthre")
+    assert(t.menu("Copy"))
+    assert_eq(t.state.asks.last(), Some(ToClipboard("wo\nthre")))
+    assert(bar_parts(t.state).any(|p| p.2 == "Page 1 of 20 (7 selected)"))
+    // a word, a line, and up to where it is pressed with shift
+    let (x, y) = at(71.0, 50.0)
+    hears(mut t, ui.Down(x, y, 2, no_keys()))
+    assert_eq(chosen_text(t.state), "two")
+    hears(mut t, ui.Down(x, y, 3, no_keys()))
+    assert_eq(chosen_text(t.state), "one two")
+    hears(mut t, ui.Down(at(41.0, 50.0).0, y, 1, { no_keys() with shift: true }))
+    assert_eq(chosen_text(t.state), "on")
+    hears(mut t, ui.Pressed("Escape", no_keys()))
+    assert_eq(chosen_text(t.state), "")
+    // it is looked for on all pages, some at a time, from here on
+    let read = |mut t: ui.Trial[App, Msg], has: Map[Int, Str]| {
+        while !t.state.shelves["a.pdf"].is_read() {
+            let Some(LeafWords(_, _, _, some, close)) = t.state.asks.last() else { panic("no pages") }
+            t.tell(WordsOf("a.pdf", "one", some.map(|i| (i, page_with([has.get(i) ?? "nothing"]))), close))
+        }
+    }
+    t.tell(Find)
+    hears(mut t, ui.Edited("tw", 2, 2))
+    assert_eq((t.state.matches.len(), chosen_text(t.state)), (1, "tw"))
+    read(mut t, map([(9, "two and Two"), (19, "at twelve")]))
+    assert_eq((t.state.matches.len(), t.state.over.map(|o| o.at), t.state.tabs[0].read), (4, Some(0), 0.0))
+    t.tell(FindNext)
+    assert_eq((chosen_text(t.state), t.state.shelves["a.pdf"].current(t.state.tabs[0].read)), ("tw", 9))
+    t.tell(FindNext)
+    assert_eq(chosen_text(t.state), "Tw")
+    t.tell(Exact)
+    assert_eq(t.state.matches.len(), 3)
+    t.tell(FindBefore)
+    assert(t.state.over.is_some())
+    // all of it
+    t.tell(Everything)
+    assert(chosen_text(t.state).starts_with("one two\nthree\nnothing\n") && chosen_text(t.state).ends_with("at twelve"))
+    // written again, it is read again
+    t.tell(Shelved("a.pdf", "two", Ok([(400.0, 600.0), (400.0, 600.0)])))
+    assert_eq(chosen_text(t.state), "")
+    t.tell(Everything)
+    assert(t.menu("Copy") && status(t.state) == "Copying…")
+    t.tell(WordsOf("a.pdf", "one", [(0, page_with(["late"]))], false))
+    while !t.state.shelves["a.pdf"].is_read() {
+        let Some(LeafWords(_, _, "two", some, close)) = t.state.asks.last() else { panic("no pages") }
+        t.tell(WordsOf("a.pdf", "two", some.map(|i| (i, page_with(["new {i}"]))), close))
+    }
+    assert_eq(t.state.asks.last(), Some(ToClipboard("new 0\nnew 1")))
 }
 
 test "a PDF that changed has its old pages beside the new ones" {

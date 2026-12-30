@@ -1,0 +1,1125 @@
+// The text of a PDF's page: which letters it draws and where each one is, to
+// find and to copy them. A page only says to put this shape there, so what a
+// shape stands for comes from what its font says, and where words and lines end
+// from where the shapes are. ISO 32000-1, sections 8, 9 and 14.9.4.
+//
+// Places are in points of the page as it is shown, from its left and its top.
+// Nothing here fails or goes on for ever on a file that is broken.
+use pdf
+use unicode
+
+// What reads the pages of one PDF, with the fonts that it has read.
+pub struct Reader {
+    book: pdf.Book,
+    fonts: List[Font],
+    // which of them an object is
+    known: Map[Str, Int],
+    tables: Tables,
+}
+
+// What all fonts have in common (assets/letters.txt).
+struct Tables {
+    // what the names of letters stand for
+    names: Map[Str, Int],
+    // what is at each code from 32 on, by the name of the order
+    orders: Map[Str, List[Int]],
+    // how wide what is at each code of WinAnsi is, by the name of the font
+    wides: Map[Str, List[Int]],
+}
+
+struct Font {
+    // whether a letter takes more than one byte
+    wide: Bool,
+    // how many bytes the codes in a range have, for those that say so
+    spans: List[(Int, Int, Int)],
+    // what each code stands for, and for wide ones the shape that it is
+    texts: Map[Int, Str],
+    shapes: Map[Int, Int],
+    // whether a code is what it stands for, as UTF-16
+    is_text: Bool,
+    // how far each goes on, and what the others do
+    steps: Map[Int, Float],
+    step: Float,
+    // from the top to the bottom
+    down: Bool,
+    // how far its letters go up and down
+    up: Float,
+    under: Float,
+}
+
+// A page's text, its lines one under the other, and where they are.
+pub struct Page {
+    pub text: Str,
+    pub lines: List[Line],
+}
+
+pub struct Line {
+    // from which byte of the text to before which
+    pub from: Int,
+    pub to: Int,
+    pub spots: List[Spot],
+    pub box: Box,
+    // where to it goes
+    along: (Float, Float),
+}
+
+// One letter, or some that are one shape: its bytes in the text, and its place.
+pub struct Spot {
+    pub from: Int,
+    pub to: Int,
+    pub box: Box,
+}
+
+pub struct Box {
+    pub x: Float,
+    pub y: Float,
+    pub right: Float,
+    pub low: Float,
+}
+
+// A line that goes from left to right.
+pub fn line(from: Int, spots: List[Spot], box: Box) -> Line { Line { from: from, to: spots.last().map(|s| s.to) ?? from, spots: spots, box: box, along: (1.0, 0.0) } }
+
+type Matrix = (Float, Float, Float, Float, Float, Float)
+
+// A shape that was drawn: where it begins and ends on its line, and from there
+// to where it goes up and down.
+struct Mark {
+    text: Str,
+    x: Float,
+    y: Float,
+    end_x: Float,
+    end_y: Float,
+    // along its line, a size long, and up from it
+    along: (Float, Float),
+    up: (Float, Float),
+    // how much of that it goes up and down
+    high: Float,
+    under: Float,
+}
+
+// What a page's program has set, and what "Q" goes back to.
+struct State {
+    m: Matrix,
+    font: Int,
+    size: Float,
+    // between letters, between words, how wide letters are, how far up
+    apart: Float,
+    words: Float,
+    across: Float,
+    rise: Float,
+    leading: Float,
+}
+
+// Where the program is in its text, what it has drawn, and how much it may do.
+struct Pen {
+    text: Matrix,
+    line: Matrix,
+    marks: List[Mark],
+    left: Int,
+}
+
+pub fn reader(book: pdf.Book) -> Reader { Reader { book: book, fonts: [], known: map(), tables: tables(embed("assets/letters.txt")) } }
+
+fn tables(all: Str) -> Tables {
+    let mut t = Tables { names: map(), orders: map(), wides: map() }
+    for line in all.lines() {
+        if line.starts_with("#") { continue }
+        let words = line.split(" ")
+        match words {
+            ["order", name, ..codes] => { t.orders[name] = codes.map(|c| sixteen(c)) },
+            ["wide", name, ..some] => { t.wides[name] = some.map(|w| w.parse_int() ?? 0) },
+            [code, ..names] => {
+                for n in names { t.names[n] = sixteen(code) }
+            },
+            _ => {},
+        }
+    }
+    t
+}
+
+fn sixteen(s: Str) -> Int {
+    let b = s.to_bytes()
+    if b.is_empty() || b.len() > 8 { return 0 }
+    let mut n = 0
+    for i in 0..<b.len() {
+        let d = pdf.digit(b[i])
+        if d < 0 { return 0 }
+        n = n * 16 + d
+    }
+    n
+}
+
+// ---------- a page ----------
+
+// What is written on page `i`, "" when that can't be known.
+pub fn page(mut self: Reader, i: Int) -> Page {
+    let Some(p) = self.book.leaves.get(i) else { return empty() }
+    if self.book.is_locked() { return empty() }
+    // from what the page counts in to where it is seen, its top at 0
+    let m = match p.turned {
+        0 => (1.0, 0.0, 0.0, -1.0, -p.left, p.high),
+        1 => (0.0, 1.0, 1.0, 0.0, -p.low, -p.left),
+        2 => (-1.0, 0.0, 0.0, 1.0, p.right, -p.low),
+        _ => (0.0, -1.0, -1.0, 0.0, p.high, p.right),
+    }
+    let mut pen = Pen { text: same(), line: same(), marks: [], left: 3000000 }
+    let mut program = bytes([])
+    let has = p.has.get("Contents") ?? bytes([])
+    let list = self.book.follow(has)
+    for part in if list.len() > 0 && list[0] == 91 { pdf.items(list) } else { [has] } {
+        if let Some(id) = pdf.link(part) && let Some((_, b)) = self.book.plain(id) {
+            program.push_all(b)
+            program.push(10)
+        }
+    }
+    let of_page = pdf.dict(self.book.follow(p.has.get("Resources") ?? bytes([])))
+    self.run(program, of_page, m, 0, mut pen)
+    // what others have put on it, as a form that was filled in
+    let (notes, marks) = self.book.notes(p)
+    if notes.len() > 0 {
+        let mut all: Map[Str, Bytes] = map()
+        for (name, v) in notes { all[name] = v }
+        let has: Map[Str, Bytes] = map([("XObject", "<<{all.entries().map(|e| "/{e.0} {e.1.to_str()}").join(" ")}>>".to_bytes())])
+        self.run(marks.to_bytes(), has, m, 0, mut pen)
+    }
+    laid(pen.marks.filter(|k| {
+        let (x, y) = ((k.x + k.end_x) / 2.0, (k.y + k.end_y) / 2.0)
+        x > -1.0 && y > -1.0 && x < p.width + 1.0 && y < p.height + 1.0
+    }))
+}
+
+// A page with nothing on it.
+pub fn empty() -> Page { Page { text: "", lines: [] } }
+
+fn same() -> Matrix { (1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+
+// First `a`, then `b`.
+fn times(a: Matrix, b: Matrix) -> Matrix {
+    (a.0 * b.0 + a.1 * b.2, a.0 * b.1 + a.1 * b.3, a.2 * b.0 + a.3 * b.2, a.2 * b.1 + a.3 * b.3, a.4 * b.0 + a.5 * b.2 + b.4, a.4 * b.1 + a.5 * b.3 + b.5)
+}
+
+fn matrix(some: List[Float]) -> Matrix {
+    if some.len() == 6 { (some[0], some[1], some[2], some[3], some[4], some[5]) } else { same() }
+}
+
+// Does what a page's program says, as far as text goes, with what it may use.
+fn run(mut self: Reader, b: Bytes, of_page: Map[Str, Bytes], from: Matrix, deep: Int, mut pen: Pen) {
+    let mut s = State { m: from, font: -1, size: 0.0, apart: 0.0, words: 0.0, across: 1.0, rise: 0.0, leading: 0.0 }
+    let mut stack: List[State] = []
+    let mut fonts: Option[Map[Str, Bytes]] = None
+    let mut forms: Option[Map[Str, Bytes]] = None
+    // where what stands before the word is
+    let mut args: List[(Int, Int)] = []
+    // the parts that say what they are in other words: how many marks there
+    // were as each began
+    let mut parts: List[(Int, Option[Str])] = []
+    let mut i = pdf.skip(b, 0)
+    while i < b.len() && pen.left > 0 {
+        let c = b[i]
+        let mut end = pdf.word_end(b, i)
+        if c >= 48 && c <= 57 || c == 45 || c == 46 || c == 43 || pdf.is_sign(c) {
+            if c == 91 || c == 60 && end == i + 2 && b[i + 1] == 60 { end = pdf.value_end(b, i) }
+            args.push((i, end))
+            // nothing takes so many
+            if args.len() > 64 { args = args.skip(32) }
+            i = pdf.skip(b, end)
+            continue
+        }
+        pen.left = pen.left - 1
+        let n = args.len()
+        let number = |k: Int| if k < n { pdf.real(b.slice(args[k].0, args[k].1)) ?? 0.0 } else { 0.0 }
+        let last = || if n > 0 { b.slice(args[n - 1].0, args[n - 1].1) } else { bytes([]) }
+        let name = || {
+            let v = last()
+            if v.len() > 0 && v[0] == 47 { v.slice(1, v.len()).to_str() } else { "" }
+        }
+        // most of a drawing is lines, which are one small letter
+        if end == i + 1 && c != 113 && c != 81 && c != 39 && c != 34 {
+            args = []
+            i = pdf.skip(b, end)
+            continue
+        }
+        match b.slice(i, end).to_str() {
+            "q" => if stack.len() < 512 { stack.push(s) },
+            "Q" => if let Some(was) = stack.pop() { s = was },
+            "cm" => { s.m = times(matrix((0..<6).map(|k| number(k))), s.m) },
+            "BT" => {
+                pen.text = same()
+                pen.line = same()
+            },
+            "Tf" => {
+                let all = match fonts {
+                    Some(f) => f,
+                    None => pdf.dict(self.book.follow(of_page.get("Font") ?? bytes([]))),
+                }
+                fonts = Some(all)
+                let which = if n > 1 && args[n - 2].1 > args[n - 2].0 { b.slice(args[n - 2].0 + 1, args[n - 2].1).to_str() } else { "" }
+                s.size = number(n - 1)
+                s.font = match all.get(which) {
+                    Some(raw) => self.font(raw),
+                    None => -1,
+                }
+            },
+            "gs" => {
+                // the other way to choose one
+                let all = pdf.dict(self.book.follow(of_page.get("ExtGState") ?? bytes([])))
+                let set = pdf.dict(self.book.follow(all.get(name()) ?? bytes([])))
+                let some = pdf.items(self.book.follow(set.get("Font") ?? bytes([])))
+                if some.len() == 2 {
+                    s.font = self.font(some[0])
+                    s.size = pdf.real(some[1]) ?? s.size
+                }
+            },
+            "Tc" => { s.apart = number(n - 1) },
+            "Tw" => { s.words = number(n - 1) },
+            "Tz" => { s.across = number(n - 1) / 100.0 },
+            "TL" => { s.leading = number(n - 1) },
+            "Ts" => { s.rise = number(n - 1) },
+            "Td" => pen.next(number(0), number(1)),
+            "TD" => {
+                s.leading = -number(1)
+                pen.next(number(0), number(1))
+            },
+            "T*" => pen.next(0.0, -s.leading),
+            "Tm" => {
+                pen.line = matrix((0..<6).map(|k| number(k)))
+                pen.text = pen.line
+            },
+            "Tj" => self.show(last(), s, mut pen),
+            "'" => {
+                pen.next(0.0, -s.leading)
+                self.show(last(), s, mut pen)
+            },
+            "\"" => {
+                s.words = number(0)
+                s.apart = number(1)
+                pen.next(0.0, -s.leading)
+                self.show(last(), s, mut pen)
+            },
+            "TJ" => {
+                let all = last()
+                let down = self.fonts.get(s.font).map(|f| f.down) ?? false
+                let mut k = pdf.skip(all, 1)
+                while k < all.len() && all[k] != 93 {
+                    let to = pdf.word_end(all, k)
+                    let v = all.slice(k, to)
+                    if all[k] == 40 || all[k] == 60 { self.show(v, s, mut pen) } else {
+                        let by = -(pdf.real(v) ?? 0.0) / 1000.0 * s.size
+                        pen.text = times(if down { (1.0, 0.0, 0.0, 1.0, 0.0, by) } else { (1.0, 0.0, 0.0, 1.0, by * s.across, 0.0) }, pen.text)
+                    }
+                    k = pdf.skip(all, to)
+                }
+            },
+            "Do" => if deep < 12 {
+                let all = match forms {
+                    Some(f) => f,
+                    None => pdf.dict(self.book.follow(of_page.get("XObject") ?? bytes([]))),
+                }
+                forms = Some(all)
+                if let Some(raw) = all.get(name()) && let Some(id) = pdf.link(raw) && pdf.dict(self.book.follow(raw)).get("Subtype").map(|v| v.to_str()) == Some("/Form") && let Some((d, inner)) = self.book.plain(id) {
+                    let own = matrix(pdf.items(self.book.follow(d.get("Matrix") ?? bytes([]))).map(|v| pdf.real(v) ?? 0.0))
+                    let has = match d.get("Resources") {
+                        Some(r) => pdf.dict(self.book.follow(r)),
+                        None => of_page,
+                    }
+                    let was = (pen.text, pen.line)
+                    self.run(inner, has, times(own, s.m), deep + 1, mut pen)
+                    pen.text = was.0
+                    pen.line = was.1
+                }
+            },
+            "BMC" => parts.push((pen.marks.len(), None)),
+            "BDC" => {
+                let v = last()
+                let raw = if v.len() > 0 && v[0] == 47 { pdf.dict(self.book.follow(of_page.get("Properties") ?? bytes([]))).get(name()) ?? bytes([]) } else { v }
+                let own = pdf.dict(self.book.follow(raw)).get("ActualText")
+                let words = match own {
+                    Some(t) => Some(said(self.book.follow(t))),
+                    None => None,
+                }
+                parts.push((pen.marks.len(), words))
+            },
+            "EMC" => if let Some((at, words)) = parts.pop() && let Some(words) = words { pen.stands(at, words) },
+            "BI" => {
+                // a picture in the program: its bytes are no words
+                end = after_picture(b, end)
+            },
+            _ => {},
+        }
+        args = []
+        i = pdf.skip(b, end)
+    }
+}
+
+// Past the end of a picture that begins after `from`: "EI" by itself.
+fn after_picture(b: Bytes, from: Int) -> Int {
+    let mut i = pdf.skip(b, from)
+    while i < b.len() && !(b[i] == 73 && pdf.word_end(b, i) == i + 2) { i = pdf.skip(b, pdf.value_end(b, i).max(i + 1)) }
+    i = i + 3
+    while i + 2 < b.len() {
+        if b[i] == 69 && b[i + 1] == 73 && pdf.is_white(b[i - 1]) && pdf.is_white(b[i + 2]) {
+            // two such letters can also be in the picture: what comes is to be
+            // plain letters
+            let to = (i + 12).min(b.len())
+            if (i + 2..<to).all(|k| b[k] < 128 && (b[k] >= 32 || pdf.is_white(b[k]) && b[k] != 0)) { return i + 2 }
+        }
+        i = i + 1
+    }
+    b.len()
+}
+
+fn next(mut self: Pen, x: Float, y: Float) {
+    self.line = times((1.0, 0.0, 0.0, 1.0, x, y), self.line)
+    self.text = self.line
+}
+
+// What was drawn from mark `at` on stands for these words.
+fn stands(mut self: Pen, at: Int, words: Str) {
+    if at >= self.marks.len() { return }
+    let (a, z) = (self.marks[at], self.marks[self.marks.len() - 1])
+    let off = (z.x - a.x) * a.up.0 + (z.y - a.y) * a.up.1
+    let size = a.up.0 * a.up.0 + a.up.1 * a.up.1
+    // of more than one line, each letter stays by itself
+    if off.abs() > size * 0.8 { return }
+    self.marks.truncate(at)
+    self.marks.push({ a with text: words, end_x: z.end_x, end_y: z.end_y })
+}
+
+// Draws the letters of a text, "(…)" or "<…>".
+fn show(self: Reader, raw: Bytes, s: State, mut pen: Pen) {
+    let Some(f) = self.fonts.get(s.font) else { return }
+    let b = string(raw)
+    let mut i = 0
+    while i < b.len() && pen.left > 0 {
+        pen.left = pen.left - 1
+        let (code, n) = f.code(b, i)
+        i = i + n
+        let to = times(times((s.size * s.across, 0.0, 0.0, s.size, 0.0, s.rise), pen.text), s.m)
+        let step = f.steps.get(if f.wide { f.shapes.get(code) ?? code } else { code }) ?? f.step
+        let space = if n == 1 && code == 32 { s.words } else { 0.0 }
+        let text = if f.is_text { code.to_char() } else { f.texts.get(code) ?? "" }
+        let far = if f.down { step * s.size + s.apart + space } else { (step * s.size + s.apart + space) * s.across }
+        let after = times(if f.down { (1.0, 0.0, 0.0, 1.0, 0.0, far) } else { (1.0, 0.0, 0.0, 1.0, far, 0.0) }, pen.text)
+        let end = times(times((1.0, 0.0, 0.0, 1.0, 0.0, s.rise), after), s.m)
+        if text != "" && pen.marks.len() < 200000 {
+            // a line that goes down has its letters around it
+            let (along, up, high, under) = if f.down { ((-to.2, -to.3), (to.0, to.1), 0.5, 0.5) } else { ((to.0, to.1), (to.2, to.3), f.up, f.under) }
+            pen.marks.push(Mark { text: text, x: to.4, y: to.5, end_x: end.4, end_y: end.5, along: along, up: up, high: high, under: under })
+        }
+        pen.text = after
+    }
+}
+
+// The code that is at `i`, and how many bytes it takes.
+fn code(self: Font, b: Bytes, i: Int) -> (Int, Int) {
+    if !self.wide { return (b[i], 1) }
+    if self.spans.len() > 0 {
+        let mut code = 0
+        for n in 1..<5 {
+            if i + n > b.len() { break }
+            code = code * 256 + b[i + n - 1]
+            if self.spans.any(|s| s.0 == n && code >= s.1 && code <= s.2) { return (code, n) }
+        }
+    }
+    if i + 1 < b.len() { (b[i] * 256 + b[i + 1], 2) } else { (b[i], 1) }
+}
+
+// ---------- texts in a file ----------
+
+// The bytes of "(…)" or "<…>".
+fn string(raw: Bytes) -> Bytes {
+    if raw.len() < 2 { return bytes([]) }
+    if raw[0] == 60 { return pdf.of_hex(raw.slice(1, raw.len())) }
+    if raw[0] != 40 { return bytes([]) }
+    let mut out = bytes([])
+    let end = if raw[raw.len() - 1] == 41 { raw.len() - 1 } else { raw.len() }
+    let mut i = 1
+    while i < end {
+        let c = raw[i]
+        i = i + 1
+        if c != 92 {
+            out.push(c)
+            continue
+        }
+        if i >= end { break }
+        let e = raw[i]
+        i = i + 1
+        match e {
+            110 => out.push(10),
+            114 => out.push(13),
+            116 => out.push(9),
+            98 => out.push(8),
+            102 => out.push(12),
+            // the line goes on in the next one
+            10 => {},
+            13 => if i < end && raw[i] == 10 { i = i + 1 },
+            _ => if e >= 48 && e <= 55 {
+                let mut n = e - 48
+                for _ in 0..<2 {
+                    if i < end && raw[i] >= 48 && raw[i] <= 55 {
+                        n = n * 8 + raw[i] - 48
+                        i = i + 1
+                    }
+                }
+                out.push(n & 255)
+            } else { out.push(e) },
+        }
+    }
+    out
+}
+
+// Such a text as people read it: UTF-16 or UTF-8 when it says so.
+fn said(raw: Bytes) -> Str {
+    let b = string(raw)
+    if b.len() >= 2 && b[0] == 254 && b[1] == 255 { return of_16(b.slice(2, b.len())) }
+    if b.len() >= 3 && b[0] == 239 && b[1] == 187 && b[2] == 191 { return b.slice(3, b.len()).to_str() }
+    let mut out = ""
+    for i in 0..<b.len() { out = out + b[i].to_char() }
+    out
+}
+
+fn of_16(b: Bytes) -> Str {
+    let mut out = ""
+    let mut i = 0
+    while i + 1 < b.len() {
+        let c = b[i] * 256 + b[i + 1]
+        i = i + 2
+        if c >= 0xd800 && c < 0xdc00 && i + 1 < b.len() {
+            out = out + (0x10000 + (c - 0xd800) * 1024 + (b[i] * 256 + b[i + 1] - 0xdc00).max(0)).to_char()
+            i = i + 2
+        } else { out = out + c.to_char() }
+    }
+    out
+}
+
+// ---------- fonts ----------
+
+// Which font this is, read when it is new.
+fn font(mut self: Reader, raw: Bytes) -> Int {
+    let by = raw.to_str()
+    if let Some(i) = self.known.get(by) { return i }
+    let d = pdf.dict(self.book.follow(raw))
+    let f = self.read_font(d)
+    self.fonts.push(f)
+    self.known[by] = self.fonts.len() - 1
+    self.fonts.len() - 1
+}
+
+fn read_font(mut self: Reader, d: Map[Str, Bytes]) -> Font {
+    let word = |v: Bytes| if v.len() > 0 && v[0] == 47 { v.slice(1, v.len()).to_str() } else { "" }
+    let kind = word(self.book.follow(d.get("Subtype") ?? bytes([])))
+    let mut f = Font { wide: kind == "Type0", spans: [], texts: map(), shapes: map(), is_text: false, steps: map(), step: 0.0, down: false, up: 0.8, under: 0.21 }
+    let said = self.map_of(d.get("ToUnicode"))
+    let of_font = d.get("Encoding") ?? bytes([])
+    let encoding = self.book.follow(of_font)
+    if f.wide {
+        let name = word(encoding)
+        f.down = name.ends_with("-V") || name == "V"
+        if name == "" {
+            let own = self.map_of(Some(of_font))
+            f.spans = own.spans
+            f.shapes = own.shapes
+            f.down = own.down
+        } else if name.contains("UCS2") || name.contains("UTF16") { f.is_text = said.texts.is_empty() }
+        let under = pdf.items(self.book.follow(d.get("DescendantFonts") ?? bytes([])))
+        let own = pdf.dict(self.book.follow(under.first() ?? bytes([])))
+        if f.down {
+            let some = pdf.items(self.book.follow(own.get("DW2") ?? bytes([])))
+            f.step = (some.get(1).flat_map(|v| pdf.real(v)) ?? -1000.0) / 1000.0
+        } else {
+            f.step = (pdf.real(self.book.follow(own.get("DW") ?? bytes([]))) ?? 1000.0) / 1000.0
+            self.steps_of(own.get("W") ?? bytes([]), mut f)
+        }
+        f.texts = said.texts
+        return f
+    }
+    let name = word(self.book.follow(d.get("BaseFont") ?? bytes([])))
+    let about = pdf.dict(self.book.follow(d.get("FontDescriptor") ?? bytes([])))
+    let mut by = 0.001
+    if kind == "Type3" {
+        // its letters are drawn in points of their own
+        let m = matrix(pdf.items(self.book.follow(d.get("FontMatrix") ?? bytes([]))).map(|v| pdf.real(v) ?? 0.0))
+        by = m.0
+        let box = pdf.items(self.book.follow(d.get("FontBBox") ?? bytes([]))).map(|v| pdf.real(v) ?? 0.0)
+        if box.len() == 4 && (box[3] - box[1]) * m.3 > 0.001 {
+            f.up = box[3] * m.3
+            f.under = -box[1] * m.3
+        }
+    }
+    // what each code stands for: by the order, then what differs from it, then
+    // what the font says itself
+    let has = pdf.dict(encoding)
+    let mut order = word(if has.is_empty() { encoding } else { self.book.follow(has.get("BaseEncoding") ?? bytes([])) }).replace("Encoding", "")
+    let is_symbol = name.ends_with("Symbol") || name.ends_with("SymbolMT")
+    if !self.tables.orders.contains(order) { order = if is_symbol { "Symbol" } else if kind == "TrueType" { "WinAnsi" } else { "Standard" } }
+    let codes = self.tables.orders[order]
+    for (i, c) in codes.with_index() {
+        if c > 0 { f.texts[i + 32] = c.to_char() }
+    }
+    if let Some(file) = about.get("FontFile") && let Some(id) = pdf.link(file) && !has.contains("BaseEncoding") && word(encoding) == "" && let Some((_, b)) = self.book.plain(id) { self.own_names(b, mut f) }
+    let mut at = 0
+    for v in pdf.items(self.book.follow(has.get("Differences") ?? bytes([]))) {
+        if v.len() > 0 && v[0] == 47 {
+            f.texts[at] = self.tables.letter(word(v))
+            at = at + 1
+        } else { at = pdf.whole(v) ?? at }
+    }
+    for (code, text) in said.texts.entries() {
+        if text != "" { f.texts[code] = text }
+    }
+    // how wide they are
+    let first = pdf.whole(self.book.follow(d.get("FirstChar") ?? bytes([]))) ?? 0
+    let some = pdf.items(self.book.follow(d.get("Widths") ?? bytes([])))
+    f.step = (pdf.real(self.book.follow(about.get("MissingWidth") ?? bytes([]))) ?? 0.0) * by
+    for (i, w) in some.with_index() { f.steps[first + i] = (pdf.real(self.book.follow(w)) ?? 0.0) * by }
+    if some.is_empty() { self.usual_steps(name, mut f) }
+    f
+}
+
+// How wide the letters are of a font that every reader has.
+fn usual_steps(self: Reader, name: Str, mut f: Font) {
+    if name.contains("Courier") {
+        f.step = 0.6
+        return
+    }
+    let bold = name.contains("Bold")
+    let slant = name.contains("Italic") || name.contains("Oblique")
+    let which = if !name.contains("Times") { if bold { "Helvetica-Bold" } else { "Helvetica" } } else if bold && slant { "Times-BoldItalic" } else if bold { "Times-Bold" } else if slant { "Times-Italic" } else { "Times" }
+    let mut by: Map[Str, Int] = map()
+    let wides = self.tables.wides.get(which) ?? []
+    for (i, c) in (self.tables.orders.get("WinAnsi") ?? []).with_index() { by[c.to_char()] = wides.get(i) ?? 0 }
+    f.step = 0.5
+    for (code, text) in f.texts.entries() {
+        if let Some(w) = by.get(text) && w > 0 { f.steps[code] = w.to_float() / 1000.0 }
+    }
+}
+
+// What an embedded Type 1 font has at each code, "dup 65 /A put": TeX's fonts
+// of formulas say it nowhere else.
+fn own_names(self: Reader, b: Bytes, mut f: Font) {
+    let head = b.slice(0, b.len().min(65536)).to_str()
+    let head = head.slice(0, head.index_of("eexec") ?? head.len())
+    let Some(at) = head.index_of("/Encoding") else { return }
+    let rest = head.slice(at, head.len())
+    let rest = rest.slice(0, rest.index_of("readonly def") ?? rest.len())
+    // the usual order
+    let Some(first) = rest.index_of("dup ") else { return }
+    if rest.slice(0, first).contains("StandardEncoding") { return }
+    f.texts = map()
+    for one in rest.split("dup ").skip(1) {
+        match one.replace("/", " /").split(" ").filter(|w| w != "") {
+            [code, name, ..] => if let Some(c) = code.parse_int() && name.starts_with("/") { f.texts[c] = self.tables.letter(name.slice(1, name.len()).trim()) },
+            _ => {},
+        }
+    }
+}
+
+// What a letter's name stands for, "" when that is not known.
+fn letter(self: Tables, name: Str) -> Str {
+    if name.len() == 1 { return name }
+    if let Some(c) = self.names.get(name) { return c.to_char() }
+    // "a.small" is an a too
+    if let Some(i) = name.index_of(".") && i > 0 { return self.letter(name.slice(0, i)) }
+    if name.contains("_") && !name.starts_with("_") { return name.split("_").map(|n| if n == "" { "" } else { self.letter(n) }).join("") }
+    if name.starts_with("uni") && name.len() >= 7 && name.len() % 4 == 3 {
+        let some = (0..<(name.len() - 3) / 4).map(|i| sixteen(name.slice(3 + i * 4, 7 + i * 4)))
+        if some.all(|c| c > 0) { return some.map(|c| c.to_char()).join("") }
+    }
+    if name.starts_with("u") && name.len() >= 5 && name.len() <= 7 {
+        let c = sixteen(name.slice(1, name.len()))
+        if c > 0 { return c.to_char() }
+    }
+    // TeX has some in more than one size
+    for end in ["big", "Big", "bigg", "Bigg", "display", "text", "wide", "wider", "widest"] {
+        if name.ends_with(end) && let Some(c) = self.names.get(name.slice(0, name.len() - end.len())) { return c.to_char() }
+    }
+    ""
+}
+
+// "3 [500 600] 7 9 1000": from 3 on, and from 7 to 9.
+fn steps_of(mut self: Reader, raw: Bytes, mut f: Font) {
+    let some = pdf.items(self.book.follow(raw))
+    let mut i = 0
+    while i + 1 < some.len() {
+        let first = pdf.whole(self.book.follow(some[i])) ?? 0
+        let next = self.book.follow(some[i + 1])
+        if next.len() > 0 && next[0] == 91 {
+            for (k, w) in pdf.items(next).with_index() { f.steps[first + k] = (pdf.real(self.book.follow(w)) ?? 0.0) / 1000.0 }
+            i = i + 2
+        } else {
+            let last = (pdf.whole(next) ?? 0).min(first + 65535)
+            let w = (pdf.real(self.book.follow(some.get(i + 2) ?? bytes([]))) ?? 0.0) / 1000.0
+            for c in first..<last + 1 { f.steps[c] = w }
+            i = i + 3
+        }
+    }
+}
+
+struct Codes {
+    spans: List[(Int, Int, Int)],
+    texts: Map[Int, Str],
+    shapes: Map[Int, Int],
+    down: Bool,
+}
+
+// A stream that says what codes stand for, or which shapes they are.
+fn map_of(mut self: Reader, raw: Option[Bytes]) -> Codes {
+    let mut out = Codes { spans: [], texts: map(), shapes: map(), down: false }
+    let Some(id) = raw.flat_map(|r| pdf.link(r)) else { return out }
+    let Some((d, b)) = self.book.plain(id) else { return out }
+    out.down = d.get("WMode").map(|v| v.to_str()) == Some("1")
+    out.read(b)
+    out
+}
+
+fn read(mut self: Codes, b: Bytes) {
+    let number = |v: Bytes| if v.len() > 0 && v[0] == 60 { string(v).to_list().fold(0, |n, c| (n * 256 + c) & 0xffffffff) } else { pdf.whole(v) ?? 0 }
+    let mut some: List[Bytes] = []
+    let mut i = pdf.skip(b, 0)
+    while i < b.len() {
+        let c = b[i]
+        let end = if c == 91 || c == 60 && i + 1 < b.len() && b[i + 1] == 60 { pdf.value_end(b, i) } else { pdf.word_end(b, i) }
+        let v = b.slice(i, end)
+        i = pdf.skip(b, end.max(i + 1))
+        if c < 97 || c > 122 {
+            some.push(v)
+            continue
+        }
+        match v.to_str() {
+            "endcodespacerange" => {
+                for p in some.chunks(2) {
+                    if p.len() == 2 { self.spans.push((string(p[0]).len(), number(p[0]), number(p[1]))) }
+                }
+            },
+            "endbfchar" => {
+                for p in some.chunks(2) {
+                    if p.len() == 2 { self.texts[number(p[0])] = clean(of_16(string(p[1]))) }
+                }
+            },
+            "endbfrange" => {
+                for p in some.chunks(3) {
+                    if p.len() < 3 { break }
+                    let (from, to) = (number(p[0]), number(p[1]).min(number(p[0]) + 65535))
+                    if p[2].len() > 0 && p[2][0] == 91 {
+                        for (k, t) in pdf.items(p[2]).with_index() {
+                            if from + k <= to { self.texts[from + k] = clean(of_16(string(t))) }
+                        }
+                        continue
+                    }
+                    // the last letter goes up by one each time
+                    let text = of_16(string(p[2]))
+                    let all = unicode.code_points(text)
+                    let Some(last) = all.last() else { continue }
+                    let before = unicode.from_code_points(all.take(all.len() - 1))
+                    for k in 0..<(to - from + 1).max(0) { self.texts[from + k] = clean(before + (last + k).to_char()) }
+                }
+            },
+            "endcidchar" => {
+                for p in some.chunks(2) {
+                    if p.len() == 2 { self.shapes[number(p[0])] = number(p[1]) }
+                }
+            },
+            "endcidrange" => {
+                for p in some.chunks(3) {
+                    if p.len() < 3 { break }
+                    let from = number(p[0])
+                    for k in 0..<(number(p[1]) - from + 1).min(65536).max(0) { self.shapes[from + k] = number(p[2]) + k }
+                }
+            },
+            "def" => if some.len() >= 2 && some[some.len() - 2].to_str() == "/WMode" { self.down = number(some[some.len() - 1]) == 1 },
+            _ => {},
+        }
+        some = []
+    }
+}
+
+// What is not to be seen in a text is left out of it.
+fn clean(s: Str) -> Str {
+    if s == " " || !s.chars().any(|c| c < " " || c == "\u{7f}") { return s }
+    s.chars().filter(|c| c >= " " && c != "\u{7f}").join("")
+}
+
+// ---------- lines ----------
+
+fn dot(a: (Float, Float), b: (Float, Float)) -> Float { a.0 * b.0 + a.1 * b.1 }
+
+fn long(a: (Float, Float)) -> Float { dot(a, a).sqrt() }
+
+fn less(a: Float, b: Float) -> Float { if a < b { a } else { b } }
+
+fn more(a: Float, b: Float) -> Float { if a > b { a } else { b } }
+
+fn around(k: Mark) -> Box {
+    let xs = [k.x + k.up.0 * k.high, k.end_x + k.up.0 * k.high, k.x - k.up.0 * k.under, k.end_x - k.up.0 * k.under]
+    let ys = [k.y + k.up.1 * k.high, k.end_y + k.up.1 * k.high, k.y - k.up.1 * k.under, k.end_y - k.up.1 * k.under]
+    Box { x: xs.fold(xs[0], |a, b| less(a, b)), y: ys.fold(ys[0], |a, b| less(a, b)), right: xs.fold(xs[0], |a, b| more(a, b)), low: ys.fold(ys[0], |a, b| more(a, b)) }
+}
+
+pub fn both(a: Box, b: Box) -> Box { Box { x: less(a.x, b.x), y: less(a.y, b.y), right: more(a.right, b.right), low: more(a.low, b.low) } }
+
+// A line while it is put together: where its first letter stands, how large its
+// largest one is, and where the last one ends.
+struct Row {
+    spots: List[(Str, Box)],
+    along: (Float, Float),
+    base: (Float, Float),
+    size: Float,
+    end: (Float, Float),
+}
+
+// Puts what was drawn in lines, in the order in which it was: a letter that is
+// beside the last one is on its line, and there is a space before one that is
+// a bit away.
+fn laid(marks: List[Mark]) -> Page {
+    let mut rows: List[Row] = []
+    for k in marks {
+        let size = long(k.up) * (k.high + k.under)
+        let wide = long(k.along)
+        if size < 0.01 || wide < 0.0001 { continue }
+        let way = (k.along.0 / wide, k.along.1 / wide)
+        let text = plain(k.text)
+        if text == "" { continue }
+        let mut on = false
+        if let Some(r) = rows.last() && dot(r.along, way) > 0.98 {
+            let most = more(r.size, size)
+            let gap = dot((k.x - r.end.0, k.y - r.end.1), way)
+            let off = dot((k.x - r.base.0, k.y - r.base.1), (-way.1, way.0)).abs()
+            on = off < most * 0.55 && gap > -1.2 * most
+            if on {
+                let i = rows.len() - 1
+                let box = around(k)
+                let (last, there) = rows[i].spots[rows[i].spots.len() - 1]
+                if let Some(one) = with_accent(last, there, text, box) {
+                    rows[i].spots[rows[i].spots.len() - 1] = one
+                } else if text == " " {
+                    if last != " " { rows[i].spots.push((text, box)) }
+                } else {
+                    // the size of the letter, not of the box it is given
+                    if gap > less(size, r.size) * 0.15 && last != " " {
+                        rows[i].spots.push((" ", between(r.end, k, box)))
+                    }
+                    rows[i].spots.push((text, box))
+                }
+                rows[i].size = most
+                // an accent goes no further than its letter does
+                if gap > -0.3 * most || dot((k.end_x - r.end.0, k.end_y - r.end.1), way) > 0.0 { rows[i].end = (k.end_x, k.end_y) }
+            }
+        }
+        if !on && text != " " { rows.push(Row { spots: [(text, around(k))], along: way, base: (k.x, k.y), size: size, end: (k.end_x, k.end_y) }) }
+    }
+    let mut out = empty()
+    let mut had: Map[Str, List[Box]] = map()
+    for r in rows {
+        let mut spots = r.spots
+        while spots.len() > 0 && spots[spots.len() - 1].0 == " " { spots.truncate(spots.len() - 1) }
+        let line = spots.map(|s| s.0).join("")
+        if line == "" { continue }
+        // some draw a line twice, a little aside, to have it bold or with a shadow
+        let first = spots[0].1
+        let twice = |b: Box| (b.x - first.x).abs() < r.size * 0.2 && (b.y - first.y).abs() < r.size * 0.2
+        if (had.get(line) ?? []).any(twice) { continue }
+        had[line] = (had.get(line) ?? []) + [first]
+        if out.text != "" { out.text = out.text + "\n" }
+        let from = out.text.len()
+        let mut at = from
+        let mut all: List[Spot] = []
+        let mut box = first
+        for (text, b) in spots {
+            all.push(Spot { from: at, to: at + text.len(), box: b })
+            at = at + text.len()
+            box = both(box, b)
+        }
+        out.text = out.text + line
+        out.lines.push(Line { from: from, to: at, spots: all, box: box, along: r.along })
+    }
+    out
+}
+
+// The place of the space between where a letter ended and where one begins.
+fn between(end: (Float, Float), k: Mark, box: Box) -> Box {
+    let (dx, dy) = (k.x - end.0, k.y - end.1)
+    let across = k.along.0.abs() >= k.along.1.abs()
+    if across { Box { x: less(end.0, k.x), y: box.y, right: less(end.0, k.x) + dx.abs(), low: box.low } } else { Box { x: box.x, y: less(end.1, k.y), right: box.right, low: less(end.1, k.y) + dy.abs() } }
+}
+
+// One shape for some letters is those letters, and a space of any kind a space.
+fn plain(s: Str) -> Str {
+    if s.len() == 1 { return if s < " " { "" } else { s } }
+    s.chars().map(|c| match c {
+        "ﬀ" => "ff",
+        "ﬁ" => "fi",
+        "ﬂ" => "fl",
+        "ﬃ" => "ffi",
+        "ﬄ" => "ffl",
+        "ﬅ" | "ﬆ" => "st",
+        "\u{a0}" | "\u{2002}" | "\u{2003}" | "\u{2009}" | "\u{200a}" | "\u{202f}" | "\u{3000}" | "\n" | "\r" | "\t" => " ",
+        // a hyphen that is only there as the line ends
+        "\u{ad}" => "-",
+        "\u{200b}" | "\u{200c}" | "\u{feff}" | "\u{fffd}" => "",
+        // what Word has at the start of an item
+        "\u{f0b7}" => "•",
+        _ => if c < " " { "" } else { c },
+    }).join("")
+}
+
+// Which accent this is when it stands over a letter, "" for none.
+fn accent(s: Str) -> Str {
+    match s {
+        "´" => "\u{301}",
+        "`" => "\u{300}",
+        "ˆ" | "^" => "\u{302}",
+        "˜" | "~" => "\u{303}",
+        "¨" => "\u{308}",
+        "¯" => "\u{304}",
+        "˘" => "\u{306}",
+        "˙" => "\u{307}",
+        "˚" => "\u{30a}",
+        "˝" => "\u{30b}",
+        "ˇ" => "\u{30c}",
+        "¸" => "\u{327}",
+        "˛" => "\u{328}",
+        _ => "",
+    }
+}
+
+// The letter that two are which stand over each other: an accent and what it
+// is on, as TeX draws them.
+fn with_accent(a: Str, at: Box, b: Str, to: Box) -> Option[(Str, Box)] {
+    let (sign, letter, box) = if accent(a) != "" { (accent(a), b, to) } else if accent(b) != "" { (accent(b), a, at) } else { return None }
+    let over = less(at.right, to.right) - more(at.x, to.x)
+    if over < less(at.right - at.x, to.right - to.x) * 0.5 || less(at.low, to.low) - more(at.y, to.y) <= 0.0 { return None }
+    let letter = if letter == "ı" { "i" } else if letter == "ȷ" { "j" } else { letter }
+    let one = unicode.nfc(letter + sign)
+    if one.chars().len() == 1 { Some((one, box)) } else { None }
+}
+
+// ---------- what is at a place ----------
+
+// The byte before which a place is, that of the nearest letter: None when the
+// page has none.
+pub fn at(self: Page, x: Float, y: Float) -> Option[Int] {
+    let mut best: Option[(Float, Int)] = None
+    for (i, l) in self.lines.with_index() {
+        // what is between two lines belongs to them, and what is beside a line
+        // rather to it than to the one over it
+        let (tall, wide) = (l.box.low - l.box.y, l.box.right - l.box.x)
+        let across = l.along.0.abs() >= l.along.1.abs()
+        let (dx, dy) = (out_of(x, l.box.x, l.box.right, if across { 0.0 } else { wide * 0.3 }), out_of(y, l.box.y, l.box.low, if across { tall * 0.3 } else { 0.0 }))
+        let far = if across { dx + dy * 20.0 } else { dy + dx * 20.0 }
+        if best.map(|b| far < b.0) ?? true { best = Some((far, i)) }
+    }
+    let l = self.lines[(best?).1]
+    let place = dot((x, y), l.along)
+    for s in l.spots {
+        let (a, b) = (dot((s.box.x, s.box.y), l.along), dot((s.box.right, s.box.low), l.along))
+        // where on a line that is slanted a letter is, its middle says best
+        if place < (a + b) / 2.0 { return Some(s.from) }
+    }
+    Some(l.to)
+}
+
+fn out_of(v: Float, from: Float, to: Float, room: Float) -> Float { more(more(from - v, v - to) - room, 0.0) }
+
+// The places of what is from one byte to before another, one for each line.
+pub fn boxes(self: Page, from: Int, to: Int) -> List[Box] {
+    let mut out: List[Box] = []
+    for l in self.lines {
+        if l.to <= from || l.from >= to { continue }
+        let some = l.spots.filter(|s| s.to > from && s.from < to).map(|s| s.box)
+        let Some(first) = some.first() else { continue }
+        // one that is slanted would be a large box around little
+        if l.along.0.abs() > 0.05 && l.along.1.abs() > 0.05 {
+            out = out + some
+            continue
+        }
+        let b = some.fold(first, |a, b| both(a, b))
+        // as high as the line, also where there are small letters
+        out.push(if l.along.1.abs() <= 0.05 { { b with y: l.box.y, low: l.box.low } } else { { b with x: l.box.x, right: l.box.right } })
+    }
+    out
+}
+
+fn is_letter(c: Int) -> Bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128 }
+
+// The word that has this byte, and the line that does.
+pub fn word_at(text: Str, at: Int) -> (Int, Int) {
+    let b = text.to_bytes()
+    let mut from = at.min(b.len())
+    let mut to = from
+    while from > 0 && is_letter(b[from - 1]) { from = from - 1 }
+    while to < b.len() && is_letter(b[to]) { to = to + 1 }
+    // a sign by itself
+    if from == to && to < b.len() && b[to] != 10 { to = to + 1 }
+    (from, to)
+}
+
+pub fn line_at(text: Str, at: Int) -> (Int, Int) {
+    let from = (text.slice(0, at).last_index_of("\n") ?? -1) + 1
+    let rest = text.slice(from, text.len())
+    (from, from + (rest.index_of("\n") ?? rest.len()))
+}
+
+// ---------- finding ----------
+
+// A text as it is looked for: on one line, large letters as small ones, and
+// signs that look alike as one. A word that a line's end cut in two is whole
+// again, unless hyphens are looked for. With where each byte came from.
+pub fn folded(text: Str, exact: Bool, hyphens: Bool) -> (Str, List[Int]) {
+    let b = text.to_bytes()
+    let mut out = bytes([])
+    let mut from: List[Int] = []
+    let mut i = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 32 || c == 10 {
+            if out.is_empty() || out[out.len() - 1] != 32 {
+                out.push(32)
+                from.push(i)
+            }
+            i = i + 1
+        } else if c == 45 && i > 0 && is_letter(b[i - 1]) && i + 2 < b.len() && b[i + 1] == 10 && b[i + 2] >= 97 {
+            // "exam-" and "ple" on the next line
+            if hyphens {
+                out.push(45)
+                from.push(i)
+            }
+            i = i + 2
+        } else if c < 128 {
+            out.push(if !exact && c >= 65 && c <= 90 { c + 32 } else { c })
+            from.push(i)
+            i = i + 1
+        } else {
+            let n = (if c >= 240 { 4 } else if c >= 224 { 3 } else { 2 }).min(b.len() - i)
+            let one = b.slice(i, i + n).to_str()
+            let as_ = match one {
+                "’" | "‘" => "'",
+                "“" | "”" => "\"",
+                "‐" | "‑" | "–" | "—" | "−" => "-",
+                _ => if exact { one } else { unicode.fold(one) },
+            }
+            for x in as_.bytes() {
+                out.push(x)
+                from.push(i)
+            }
+            i = i + n
+        }
+    }
+    from.push(b.len())
+    (out.to_str(), from)
+}
+
+// How often a text that is folded already is in another one that is.
+pub fn count(text: Str, what: Str) -> Int {
+    if what == "" { 0 } else { text.split(what).len() - 1 }
+}
+
+// Where each of them is in the page's own text.
+pub fn all(text: Str, what: Str, exact: Bool, hyphens: Bool) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    if what == "" { return out }
+    let (flat, from) = folded(text, exact, hyphens)
+    let mut at = 0
+    let parts = flat.split(what)
+    for p in parts.take(parts.len() - 1) {
+        at = at + p.len()
+        // to the end of its last letter, and not to what a line's end left out
+        let last = from[at + what.len() - 1]
+        out.push((from[at], last + (text.slice(last, last + 4).chars().first() ?? " ").len()))
+        at = at + what.len()
+    }
+    out
+}
+
+// ---------- tests ----------
+
+// The page of a PDF with this program, these fonts and whatever else.
+fn drawn(program: Str, fonts: Str, more: List[Str], page: Str = "") -> Page {
+    let objects = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages /Kids [3 0 R]>>", "<</Type/Page /MediaBox [0 0 600 400] {page} /Contents 4 0 R /Resources <</Font <<{fonts}>> /XObject <</X 5 0 R>>>>>>", "<</Length {program.len()}>>\nstream\n{program}\nendstream"] + more
+    match pdf.read(pdf.made(objects, "")) {
+        Ok(b) => {
+            let mut r = reader(b)
+            r.page(0)
+        },
+        Err(e) => panic(e),
+    }
+}
+
+// A font whose letters are all half as wide as they are high.
+fn half() -> Str { "/F <</Type/Font /Subtype/Type1 /BaseFont/Courier /FirstChar 0 /Widths [{(0..<256).map(|_| "500").join(" ")}] /Encoding <</Differences [1 /fi /acute /uni00E9 /a.small /f_f /dotlessi]>>>>" }
+
+fn streamed(s: Str) -> Str { "<</Length {s.len()}>>\nstream\n{s}\nendstream" }
+
+test "lines, words and where letters are" for (program, want) in [
+    ("BT /F 10 Tf 100 300 Td (Hello) Tj 30 0 Td (there) Tj 0 -12 Td (next \\(one\\)\\051 \\\\) Tj ET", "Hello there\nnext (one)) \\"),
+    // moved less than a space is wide, the letters are of one word
+    ("BT /F 10 Tf 100 300 Td [(ker) 60 (ned) -400 (apart)] TJ ET", "kerned apart"),
+    ("BT /F 10 Tf 12 TL 100 300 Td <48 69> Tj T* (a) Tj (b) ' 0 0 (c) \" ET", "Hi\na\nb\nc"),
+    // names, one shape for two letters, and an accent that TeX puts over one
+    ("BT /F 10 Tf 100 300 Td (\\001x \\003 \\004\\005) Tj ET", "fix é aff"),
+    ("BT /F 10 Tf 100 300 Td [(caf\\002) 500 (e)] TJ [( \\002) 500 (\\006)] TJ ET", "café í"),
+    // a letter that is raised is on the line, and drawn twice it is there once
+    ("BT /F 10 Tf 100 300 Td (x) Tj /F 7 Tf 4 Ts (2) Tj ET BT /F 10 Tf 100 200 Td (bold) Tj ET BT /F 10 Tf 100.4 200 Td (bold) Tj ET", "x2\nbold"),
+    // what is not on the page, and a picture in the program
+    ("BT /F 10 Tf 900 300 Td (far) Tj ET BI /W 1 /H 1 ID (\u{1} EI\u{2} ET\nEI BT /F 10 Tf 9 9 Td (near) Tj ET", "near"),
+    ("/Span <</ActualText <FEFF0066006F0078>>> BDC BT /F 10 Tf 9 9 Td (???) Tj ET EMC", "fox"),
+    ("q 2 0 0 2 0 0 cm /X Do Q /X Do", "inner\ninner"),
+    ("BT /None 10 Tf (a) Tj /F Tf 1 (b", ""),
+] {
+    assert_eq(drawn(program, half(), [streamed("BT /F 10 Tf 9 90 Td (inner) Tj ET").replace("<<", "<</Subtype/Form ")]).text, want)
+}
+
+test "places, also on a page that is turned" {
+    let p = drawn("BT /F 10 Tf 100 300 Td (ab cd) Tj 0 -20 Td (ef) Tj ET", half(), [])
+    let b = p.boxes(1, 2)[0]
+    assert_eq((b.x, b.right), (105.0, 110.0))
+    assert((b.y - 92.0).abs() < 0.01 && (b.low - 102.1).abs() < 0.01)
+    assert_eq(p.boxes(3, 7).len(), 2)
+    // the nearest letter, at the side that is nearer
+    assert_eq([(101.0, 98.0), (104.0, 98.0), (10.0, 97.0), (500.0, 97.0), (500.0, 390.0), (107.0, 119.0)].map(|q| p.at(q.0, q.1)), [Some(0), Some(1), Some(0), Some(5), Some(8), Some(7)])
+    assert_eq(empty().at(1.0, 1.0), None)
+    let t = drawn("BT /F 10 Tf 100 300 Td (ab) Tj ET", half(), [], "/Rotate 90")
+    let b = t.boxes(0, 2)[0]
+    // it goes down there
+    assert_eq((b.y, b.low), (100.0, 110.0))
+    assert_eq((t.at(300.0, 101.0), t.at(300.0, 109.0)), (Some(0), Some(2)))
+}
+
+test "fonts with two bytes for a letter" {
+    let map = "1 begincodespacerange <0000> <ffff> endcodespacerange 2 beginbfchar <0001> <00e9> <0002> <D83DDE00> endbfchar 2 beginbfrange <0010> <0012> <0041> <0020> <0021> [<0066 0069> <0020>] endbfrange"
+    let p = drawn("BT /G 10 Tf 100 300 Td <00010002001000110012002000210010> Tj ET", "/G <</Type/Font /Subtype/Type0 /Encoding/Identity-H /ToUnicode 6 0 R /DescendantFonts [<</DW 500 /W [1 [250 250] 16 18 750]>>]>>", [streamed(""), streamed(map)])
+    assert_eq(p.text, "é😀ABCfi A")
+    let xs = p.lines[0].spots.map(|s| s.box.x)
+    assert_eq(xs, [100.0, 102.5, 105.0, 112.5, 120.0, 127.5, 132.5, 137.5])
+}
+
+test "a text is found over the end of a line, and signs that look alike" for (text, what, exact, want) in [
+    ("The contain-\ners of Ab", "containers", false, ["contain-\ners"]),
+    ("a well-\nknown thing", "well-known", false, ["well-\nknown"]),
+    ("one\ntwo  three", "e two t", false, ["e\ntwo  t"]),
+    ("Ab aB", "ab", false, ["Ab", "aB"]),
+    ("Ab aB", "aB", true, ["aB"]),
+    ("don’t – ÉTÉ", "don't - été", false, ["don’t – ÉTÉ"]),
+    ("aaaa", "aa", false, ["aa", "aa"]),
+    ("abc", "", false, []),
+] {
+    let (flat, _) = folded(what, exact, true)
+    let some = all(text, flat, exact, flat.contains("-"))
+    assert_eq(some.map(|p| text.slice(p.0, p.1)), want)
+    assert_eq(count(folded(text, exact, flat.contains("-")).0, flat), want.len())
+}
+
+test "a word and a line" {
+    assert_eq(word_at("ab cdé, x", 4), (3, 7))
+    assert_eq(word_at("a, b", 1), (0, 1))
+    assert_eq(word_at("(, b", 1), (1, 2))
+    assert_eq((word_at("ab", 2), word_at("", 0), line_at("ab\ncd\ne", 4), line_at("ab", 1)), ((0, 2), (0, 0), (3, 5), (0, 2)))
+}
+
+test "nothing fails on a program that is broken" {
+    let good = "q 1 0 0 1 0 0 cm BT /F 10 Tf [(a) 3 <41>] TJ /X Do ET BI /W 1 ID x EI /S <</ActualText (a)>> BDC (b) Tj EMC Q"
+    for i in 0..<good.len() {
+        let _ = drawn(good.slice(0, i), half(), [streamed(good.slice(i, good.len()))])
+        let _ = drawn(good.slice(0, i) + ")" + good.slice(i, good.len()), half(), [])
+    }
+}

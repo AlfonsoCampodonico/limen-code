@@ -5,6 +5,7 @@
 // An image is one page, which has its own size and what there is to say about
 // it over it.
 use diff
+use letters
 use native
 use ui
 
@@ -39,6 +40,33 @@ pub struct Shelf {
     zoom: Float,
     // how far to the right of its middle it is seen, when it is wider than the canvas
     aside: Float,
+    // what is written on the pages: where each letter is on those near what is
+    // seen, and the words alone of all that were read; which were asked for
+    pages: Map[Int, letters.Page],
+    texts: Map[Int, Str],
+    asked: Map[Int, Bool],
+    // whether the words of all are wanted, and in which order
+    all: Bool,
+    order: List[Int],
+    // what is selected: a page and a byte of its words, for where it began and
+    // where it ends, and that text, None as long as not all of it was read
+    pub picked: Option[(Spot, Spot)],
+    pub taken: Option[Str],
+    // what is looked for, and how often each page has it
+    sought: Sought,
+    counts: Map[Int, Int],
+    // a place to bring in sight once its page was read
+    aim: Option[Spot],
+}
+
+// A page and a byte of what is written on it.
+pub type Spot = (Int, Int)
+
+struct Sought {
+    // as letters.folded has it
+    text: Str,
+    exact: Bool,
+    hyphens: Bool,
 }
 
 // How large the pages of two readings are, and which of them are the same.
@@ -83,7 +111,7 @@ pub fn long() -> Int { 2560 }
 
 pub fn new(stamp: Str, leaves: List[(Float, Float)], trouble: Str) -> Shelf {
     let rows = leaves.with_index().map(|p| Row { cells: [Cell { key: p.0, x: 0.0, wide: p.1.0, tall: p.1.1, ink: None }], old: (0, 0), new: (p.0, p.0 + 1), changed: false, folds: None, words: "" })
-    let mut s = Shelf { stamp: stamp, leaves: [], rows: [], both: None, whole: false, open: map(), count: leaves.len(), room: widest(), trouble: trouble, image: false, words: ("", ""), tops: [], wide: 1.0, photos: map(), sharp: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0, aside: 0.0 }
+    let mut s = Shelf { stamp: stamp, leaves: [], rows: [], both: None, whole: false, open: map(), count: leaves.len(), room: widest(), trouble: trouble, image: false, words: ("", ""), tops: [], wide: 1.0, photos: map(), sharp: map(), lost: map(), area: (0.0, 0.0), zoom: 1.0, aside: 0.0, pages: map(), texts: map(), asked: map(), all: false, order: (0..<leaves.len()).map(|i| i), picked: None, taken: Some(""), sought: Sought { text: "", exact: false, hyphens: false }, counts: map(), aim: None }
     s.lay(rows, leaves)
     s
 }
@@ -120,6 +148,8 @@ pub fn pair(stamp: Str, both: Both, whole: Bool) -> Shelf {
     s.count = both.new.len()
     let alone = both.old.is_empty() || both.new.is_empty()
     s.room = if alone { widest() } else { widest() * 2.0 }
+    // pages that are the same are read once
+    s.order = both.runs.flat_map(|r| (0..<r.n.max(r.m)).flat_map(|k| (if k < r.n && !r.same { [(r.a + k) * 2 + 1] } else { [] }) + if k < r.m { [(r.b + k) * 2] } else { [] }))
     s.arrange()
     s
 }
@@ -423,6 +453,312 @@ fn turned(mut self: Shelf, key: Int, p: ui.Photo) {
     }
 }
 
+// ---------- what is written on the pages ----------
+
+// Whether there is anything to read: an image has nothing.
+pub fn has_words(self: Shelf) -> Bool { !self.image && self.leaves.len() > 0 }
+
+// So many pages are read at once: what else there is to do comes between.
+fn some_pages() -> Int { 8 }
+
+// Which pages to read now, and whether where their letters are is wanted: those
+// in sight once they are drawn, then the words of all, from there on.
+pub fn reads(mut self: Shelf, top: Float) -> (List[Int], Bool) {
+    if !self.has_words() { return ([], false) }
+    let (a, b) = self.seen(top)
+    let mut near: Map[Int, Bool] = map()
+    let mut want: List[Int] = []
+    for i in (a - 1).max(0)..<(b + 2).min(self.rows.len()) {
+        for c in self.rows[i].cells {
+            near[c.key] = true
+            let drawn = self.lost.contains(c.key) || match self.photos.get(c.key) {
+                Some(Some(_)) => true,
+                _ => false,
+            }
+            if i >= a && i <= b && drawn && !self.pages.contains(c.key) { want.push(c.key) }
+        }
+    }
+    for key in self.pages.keys() {
+        if !near.contains(key) { self.pages.remove(key) }
+    }
+    // one after the other
+    if self.asked.len() > 0 { return ([], false) }
+    if want.is_empty() && self.all {
+        let from = self.order.index_where(self.key_at(top)).max(0)
+        let n = self.order.len()
+        for k in 0..<n {
+            let key = self.order[(from + k) % n]
+            if !self.texts.contains(key) { want.push(key) }
+            if want.len() == some_pages() { break }
+        }
+        for key in want { self.asked[key] = true }
+        return (want, false)
+    }
+    for key in want { self.asked[key] = true }
+    (want, true)
+}
+
+fn index_where(self: List[Int], x: Int) -> Int { self.with_index().find(|p| p.1 == x).map(|p| p.0) ?? -1 }
+
+// The first page in sight, the old one of two.
+fn key_at(self: Shelf, top: Float) -> Int {
+    let i = self.first(top)
+    for r in self.rows.skip(i) {
+        if let Some(c) = r.cells.first() { return self.twin(c.key) }
+        if r.folds.is_some() && r.new.1 > r.new.0 { return r.new.0 * 2 }
+    }
+    self.order.last() ?? 0
+}
+
+// Pages that were read. Gives where to be now, when a place on one was waited for.
+pub fn told(mut self: Shelf, some: List[(Int, letters.Page)], close: Bool, top: Float) -> Float {
+    for (key, p) in some {
+        self.asked.remove(key)
+        self.texts[key] = p.text
+        if close { self.pages[key] = p }
+        if self.sought.text != "" { self.count(key) }
+    }
+    if self.taken.is_none() { self.take() }
+    if let Some(at) = self.aim && self.pages.contains(at.0) {
+        self.aim = None
+        return self.bring(at, top)
+    }
+    top
+}
+
+// Whether all of it was read.
+pub fn is_read(self: Shelf) -> Bool { self.order.all(|key| self.texts.contains(key)) }
+
+pub fn is_blank(self: Shelf) -> Bool { self.is_read() && self.texts.values().all(|t| t == "") }
+
+fn count(mut self: Shelf, key: Int) {
+    let (flat, _) = letters.folded(self.texts[key], self.sought.exact, self.sought.hyphens)
+    let n = letters.count(flat, self.sought.text)
+    if n > 0 { self.counts[key] = n } else { self.counts.remove(key) }
+}
+
+// Looks for a text on all pages, "" for none.
+pub fn seek(mut self: Shelf, text: Str, exact: Bool) {
+    let (flat, _) = letters.folded(text, exact, true)
+    let now = Sought { text: flat, exact: exact, hyphens: flat.contains("-") }
+    if now == self.sought { return }
+    self.sought = now
+    self.counts = map()
+    if flat == "" { return }
+    self.all = true
+    for key in self.texts.keys() { self.count(key) }
+}
+
+// Every place it was found at so far: the page, and which one it is there.
+pub fn found(self: Shelf) -> List[(Int, Int)] {
+    self.order.flat_map(|key| (0..<(self.counts.get(key) ?? 0)).map(|n| (key, n)))
+}
+
+// Where one looks from: what is selected, or the top of what is in sight.
+fn from_here(self: Shelf, top: Float) -> Spot {
+    if let Some((a, b)) = self.picked {
+        let at = least(a, b)
+        return (self.twin(at.0), at.1)
+    }
+    let key = self.key_at(top)
+    let mut at = 0
+    if let Some(p) = self.pages.get(key) && let Some((_, y, by)) = self.where_is(key, top) {
+        at = p.lines.find(|l| y + l.box.y * by >= 0.0).map(|l| l.from) ?? p.text.len()
+    }
+    (key, at)
+}
+
+// Which of the places found is the next from here on, by its place in the list.
+pub fn next_found(self: Shelf, top: Float) -> Option[Int] {
+    let (key, at) = self.from_here(top)
+    let place = self.order.index_where(key)
+    let mut before = 0
+    for (i, k) in self.order.with_index() {
+        let n = self.counts.get(k) ?? 0
+        if i > place && n > 0 { return Some(before) }
+        if i == place && n > 0 {
+            let all = letters.all(self.texts[k], self.sought.text, self.sought.exact, self.sought.hyphens)
+            if let Some(p) = all.with_index().find(|p| p.1.0 >= at) { return Some(before + p.0) }
+        }
+        before = before + n
+    }
+    // over again from the first, once there are no more
+    if before > 0 && self.is_read() { Some(0) } else { None }
+}
+
+// Selects one of the places found and brings it in sight.
+pub fn show(mut self: Shelf, key: Int, n: Int, top: Float) -> Float {
+    let all = letters.all(self.texts.get(key) ?? "", self.sought.text, self.sought.exact, self.sought.hyphens)
+    let Some((from, to)) = all.get(n) else { return top }
+    self.picked = Some(((key, from), (key, to)))
+    self.take()
+    let mut top = top
+    // a page that is folded away is shown
+    if !self.rows.any(|r| r.cells.any(|c| c.key == key)) && let Some(i) = self.rows.with_index().find(|p| p.1.folds.is_some() && p.1.new.0 * 2 <= key && p.1.new.1 * 2 > key).map(|p| p.0) && let Some(run) = self.rows[i].folds {
+        self.open[run] = true
+        self.arrange()
+    }
+    self.bring((key, from), top)
+}
+
+// How far down to be for a place to be in sight, not at the very edge.
+fn bring(mut self: Shelf, at: Spot, top: Float) -> Float {
+    let Some(p) = self.pages.get(at.0) else {
+        // where on the page it is comes later
+        self.aim = Some(at)
+        let Some(i) = self.rows.with_index().find(|r| r.1.cells.any(|c| c.key == at.0)).map(|r| r.0) else { return top }
+        let (a, b) = self.seen(top)
+        return if i >= a && i <= b { top } else { self.place(i) }
+    }
+    self.aim = None
+    let Some((x, y, by)) = self.where_is(at.0, top) else { return top }
+    let Some(b) = p.boxes(at.1, at.1 + 1).first() else { return top }
+    let (left, right) = (x + b.x * by, x + b.right * by)
+    if left < 20.0 || right > self.area.0 - 20.0 { self.slide((left + right) / 2.0 - self.area.0 / 2.0) }
+    let (from, to) = (y + b.y * by, y + b.low * by)
+    if from >= 60.0 && to <= self.area.1 - 40.0 { return top }
+    let end = self.most()
+    let to = top + from - self.area.1 / 3.0
+    if to < 0.0 { 0.0 } else if to > end { end } else { to }
+}
+
+// Where a page's corner is on the canvas, and how large its points are.
+fn where_is(self: Shelf, key: Int, top: Float) -> Option[(Float, Float, Float)] {
+    let by = self.scale()
+    for (i, r) in self.rows.with_index() {
+        if let Some(c) = r.cells.find(|c| c.key == key) { return Some(((self.area.0 - self.leaves[i].0 * by) / 2.0 - self.aside + c.x * by, self.down(i, by) - top, by)) }
+    }
+    None
+}
+
+fn least(a: Spot, b: Spot) -> Spot { if a < b { a } else { b } }
+
+// The letter at a place of the canvas, on a page of the same side when that
+// is said.
+fn under(self: Shelf, x: Float, y: Float, top: Float, side: Option[Int]) -> Option[Spot] {
+    let by = self.scale()
+    let i = self.at(top + y).0
+    let mut best: Option[(Float, Spot)] = None
+    // the row that is there, or one beside it that has words
+    for k in [i, i + 1, i - 1] {
+        if best.is_some() { break }
+        let Some(r) = self.rows.get(k) else { continue }
+        let left = (self.area.0 - self.leaves[k].0 * by) / 2.0 - self.aside
+        for c in r.cells {
+            if side.map(|s| self.both.is_some() && c.key % 2 != s % 2) ?? false { continue }
+            let Some(p) = self.pages.get(c.key) else { continue }
+            let (px, py) = ((x - left) / by - c.x, (top + y - self.down(k, by)) / by)
+            let Some(at) = p.at(px, py) else { continue }
+            let far = greater(greater(-px, px - c.wide), 0.0)
+            if best.map(|b| far < b.0) ?? true { best = Some((far, (c.key, at))) }
+        }
+    }
+    best.map(|b| b.1)
+}
+
+// A press on the words of a page: once for a place, twice for a word and three
+// times for a line. `on` goes on from where the last one was.
+pub fn mark(mut self: Shelf, x: Float, y: Float, top: Float, times: Int, on: Bool) -> Bool {
+    let had = self.picked
+    self.picked = None
+    self.taken = Some("")
+    let Some(at) = self.under(x, y, top, if on { had.map(|p| p.0.0) } else { None }) else { return false }
+    let text = self.texts.get(at.0) ?? ""
+    let (from, to) = if times == 2 { letters.word_at(text, at.1) } else if times > 2 { letters.line_at(text, at.1) } else { (at.1, at.1) }
+    self.picked = Some(match had {
+        Some(p) if on => (p.0, at),
+        _ => ((at.0, from), (at.0, to)),
+    })
+    self.take()
+    true
+}
+
+// Nothing is selected any more.
+pub fn unmark(mut self: Shelf) {
+    self.picked = None
+    self.taken = Some("")
+}
+
+// The pointer went there with its button down.
+pub fn stretch(mut self: Shelf, x: Float, y: Float, top: Float) {
+    let Some((a, b)) = self.picked else { return }
+    let Some(at) = self.under(x, y, top, Some(a.0)) else { return }
+    if at == b { return }
+    self.picked = Some((a, at))
+    self.take()
+}
+
+// Everything, of two sides the one that something was selected on, or the new.
+pub fn mark_all(mut self: Shelf) {
+    let side = self.picked.map(|p| p.0.0)
+    let some = self.column(side)
+    let (Some(first), Some(last)) = (some.first(), some.last()) else { return }
+    // the last one goes to its end, wherever that is
+    self.picked = Some(((first, 0), (last, 1 << 40)))
+    self.take()
+}
+
+// All pages of a side, one after the other.
+fn column(self: Shelf, side: Option[Int]) -> List[Int] {
+    let Some(b) = self.both else { return (0..<self.count).map(|i| i) }
+    let old = side.map(|s| s % 2 == 1) ?? b.new.is_empty()
+    if old { (0..<b.old.len()).map(|i| i * 2 + 1) } else { (0..<b.new.len()).map(|i| i * 2) }
+}
+
+// The words of a page: an old one that is the same as its new one has those.
+fn words_of(self: Shelf, key: Int) -> Option[Str] { self.texts.get(self.twin(key)) }
+
+fn twin(self: Shelf, key: Int) -> Int {
+    let Some(b) = self.both else { return key }
+    if key % 2 == 0 { return key }
+    let i = key / 2
+    b.runs.find(|r| r.same && i >= r.a && i < r.a + r.n).map(|r| (r.b + i - r.a) * 2) ?? key
+}
+
+// Puts together what is selected, as far as it was read.
+fn take(mut self: Shelf) {
+    let Some((a, b)) = self.picked else {
+        self.taken = Some("")
+        return
+    }
+    let (from, to) = if a <= b { (a, b) } else { (b, a) }
+    let mut out: List[Str] = []
+    for key in self.column(Some(a.0)) {
+        if key < from.0 || key > to.0 { continue }
+        let Some(text) = self.words_of(key) else {
+            self.all = true
+            self.taken = None
+            return
+        }
+        let part = text.slice(if key == from.0 { from.1 } else { 0 }, if key == to.0 { to.1 } else { text.len() })
+        if part != "" { out.push(part) }
+    }
+    self.taken = Some(out.join("\n"))
+}
+
+// Shows what is found and what is selected on a page that is at a place.
+fn draw_marks(self: Shelf, key: Int, x: Float, y: Float, by: Float, mut out: List[ui.Shape]) {
+    let Some(p) = self.pages.get(key) else { return }
+    let shade = |from: Int, to: Int, ink: ui.Ink, mut out: List[ui.Shape]| {
+        for b in p.boxes(from, to) {
+            let top = y + b.y * by
+            if top > self.area.1 || y + b.low * by < 0.0 { continue }
+            out.push(ui.Box(x + b.x * by, top, (b.right - b.x) * by, (b.low - b.y) * by, ink))
+        }
+    }
+    if self.counts.contains(key) {
+        for (from, to) in letters.all(p.text, self.sought.text, self.sought.exact, self.sought.hyphens) {
+            // the one that is shown is selected, and has that colour
+            if self.picked != Some(((key, from), (key, to))) { shade(from, to, ui.Sheer(ui.Orange, 0.4), mut out) }
+        }
+    }
+    let Some((a, b)) = self.picked else { return }
+    let (from, to) = if a <= b { (a, b) } else { (b, a) }
+    if key < from.0 || key > to.0 || self.both.is_some() && key % 2 != a.0 % 2 { return }
+    let (from, to) = (if key == from.0 { from.1 } else { 0 }, if key == to.0 { to.1 } else { p.text.len() })
+    if from < to { shade(from, to, ui.Sheer(ui.Accent, 0.35), mut out) }
+}
+
 pub fn pictures(self: Shelf) -> List[ui.Photo] {
     self.photos.values().flat_map(|p| match p {
         Some(p) => [p],
@@ -489,6 +825,7 @@ pub fn draw(self: Shelf, top: Float, mut out: List[ui.Shape]) {
                         inside.push(ui.Words(x + pw / 2.0, y + ph / 2.0, if self.image { "This image can't be drawn here" } else { "Page {page + 1} can't be drawn here" }, 13.0, ui.Around, ui.Rgb(130, 130, 130)))
                     },
                 }
+                self.draw_marks(c.key, x, y, by, mut inside)
             }
         }
     }
@@ -630,4 +967,36 @@ test "an image before and after" {
     assert_eq(large.leaves, [(4000.0, 3000.0)])
     let gone = pair("c", Both { old: [(9.0, 9.0)], new: [], runs: [{ one with m: 0 }], words: ("9 × 9, 1 KB", "") }, false)
     assert_eq(gone.summary(), "9 × 9, 1 KB, deleted")
+}
+
+test "words on the pages of two readings" {
+    let page = (100.0, 100.0)
+    let run = |same: Bool, a: Int, b: Int, n: Int, m: Int| diff.Run { same: same, a: a, b: b, n: n, m: m }
+    let mut s = pair("a", Both { old: [page, page, page], new: [page, page, page], runs: [run(true, 0, 0, 2, 2), run(false, 2, 2, 1, 1)], words: ("", "") }, false)
+    let _ = s.fit(0.0, (800.0, 600.0), 1.0)
+    let says = |t: Str| { letters.empty() with text: t }
+    // those that are the same are read once
+    s.seek("Wor", false)
+    let (some, close) = s.reads(0.0)
+    assert_eq((some, close), ([0, 2, 5, 4], false))
+    let _ = s.told([(5, says("a word")), (4, says("words and swords")), (0, says("wor-\nk")), (2, says("none"))], false, 0.0)
+    assert(s.is_read() && !s.is_blank())
+    assert_eq(s.found(), [(0, 0), (5, 0), (4, 0), (4, 1)])
+    // the page that is folded away is shown
+    assert_eq(s.rows.len(), 2)
+    let read = s.show(0, 0, 0.0)
+    assert_eq((s.rows.len(), s.taken, s.first(read)), (3, Some("wor"), 0))
+    let _ = s.show(5, 0, read)
+    assert_eq(s.next_found(0.0), Some(1))
+    // of the side that something is selected on, with what is the same there
+    s.mark_all()
+    assert_eq(s.taken, Some("wor-\nk\nnone\na word"))
+    s.unmark()
+    s.mark_all()
+    assert_eq(s.taken, Some("wor-\nk\nnone\nwords and swords"))
+    s.unmark()
+    // of two pages beside each other the old one comes first
+    assert_eq(s.next_found(s.place(2)), Some(1))
+    s.seek("", false)
+    assert_eq(s.found(), [])
 }

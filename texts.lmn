@@ -1,0 +1,16 @@
+// Writes the text of a PDF as letters.lmn reads it, for dev/compare_text.py to
+// hold against what poppler reads.
+//   build/texts --grant fs=DIR -- FILE.pdf
+// A page ends with a form feed, as poppler's do.
+use letters
+use pdf
+
+fn main(root: Root) -> Result[(), Str] {
+    let data = root.fs.read(root.args()[0]).map_error(|e| e.message())?
+    let b = pdf.read(data.to_bytes())?
+    let mut r = letters.reader(b)
+    let start = root.clock.now_ns()
+    for i in 0..<b.leaves.len() { root.stdout.write(r.page(i).text + "\n\u{c}") }
+    root.stderr.print("{b.leaves.len()} pages in {(root.clock.now_ns() - start).to_float() / 1000000.0:.1} ms")
+    Ok(())
+}

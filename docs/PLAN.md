@@ -98,6 +98,7 @@ to the reader of `.git`.
 30. Two sides with tabs of their own, and several cursors.
 31. Definitions, references, names as one types and what is wrong, through language
     servers.
+32. The text of PDFs, found, selected and copied.
 
 ## Next
 

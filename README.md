@@ -56,7 +56,8 @@ Apple silicon comes first, and it runs on Linux too.
 - **PDFs** show their pages, drawn by macOS, with the form fields filled in. ← and →
   or a press on the page's number in the status bar go to another page,
   and ⌘+ makes them larger. A PDF that is written again, as LaTeX does, shows again
-  at the same place.
+  at the same place. ⌘F finds text on all pages, also a word that a line's end cut
+  in two. A drag selects, two presses take a word and three a line, and ⌘C copies.
 - **A changed PDF** has its old pages at the left and the new ones at the right, each
   that differs with a red or a green edge. Those that are the same are folded, until
   a press or *Whole Files*, and the keys for changes go from one to the next.
@@ -377,9 +378,13 @@ On Linux another font shows from the next start on, and takes a Limen after 0.9.
   says they are not.
 - Pictures from the web in Markdown, which show as their description: the app
   has no network.
-- A PDF can't be searched, its text can't be selected, and its links do nothing.
-  One that is encrypted, also without a password, is coarse or does not open.
-  On Linux nothing draws the pages.
+- A PDF's links do nothing. One that is encrypted, also without a password, is
+  coarse or does not open, and its text can't be read. On Linux nothing draws the
+  pages, though their text is found and copied.
+- The text of a PDF is what its fonts say: a scan has none, unless a program that
+  reads scans put it there, and some old fonts, or those of Chinese, Japanese and
+  Korean that are not in the file, do not say it. Text goes in the order in which it
+  was drawn, and Arabic and Hebrew can come out backwards.
 - What differs within a page of a PDF is not marked, only that something does. It goes by
   what the page draws with, not by how it looks: a program that numbers its letters
   anew can make a page count as changed that looks the same, and a font that alone
@@ -446,6 +451,7 @@ On Linux another font shows from the next start on, and takes a Limen after 0.9.
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
 | `pdf.lmn` | finds a PDF's pages, and makes of one a file that the platform draws |
+| `letters.lmn` | the text of a PDF's page, and where each letter of it is |
 | `book.lmn` | what is shown as pages: a PDF, or an image |
 | `shelf.lmn` | the pages of a PDF or the sides of an image, and which to draw |
 | `sheet.lmn` | which line of a Markdown or LaTeX file is where on its page |
@@ -457,6 +463,7 @@ for f in *.lmn md/*.lmn page/*.lmn tex/*.lmn; do limen test "$f"; done
 limen build probe.lmn -o build/probe && python3 dev/compare.py REPO   # against git itself
 python3 dev/compare_writes.py   # the same for what it writes, in repositories it makes up
 limen build leaves.lmn -o build/leaves && python3 dev/compare_pdf.py FILE.pdf   # its pages against poppler's
+limen build texts.lmn -o build/texts && python3 dev/compare_text.py FILE.pdf   # and its text
 python3 dev/agents.py   # makes the databases in test/ again
 sh dev/places.sh /tmp/places   # makes worktrees, submodules and the like to try that on
 ```

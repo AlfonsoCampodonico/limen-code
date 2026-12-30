@@ -13,6 +13,7 @@ use git
 use gitwork
 use ground
 use json
+use letters
 use path
 use pdf
 use pulls
@@ -63,6 +64,8 @@ pub struct Desk {
     seen: Map[Str, Str],
     // and the two sides of the change in one
     pair: Option[Pair],
+    // what reads the words of a PDF, by which one it is
+    readers: Map[Str, letters.Reader],
     // what is held against what (versus.lmn), and the commits it was last done at
     versus: Str,
     versed: Option[(Str, Str)],
@@ -799,6 +802,12 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 for i in which { inbox.send(app.Msg.Drawn(app.shelf_key(of), stamp, i, half(mut d, desk, of, changes, stamp, long, i, inbox))) }
                 on = Some(d)
             },
+            LeafWords(of, changes, stamp, which, close) => if let Some(d) = on {
+                let mut d = d
+                on = None
+                inbox.send(app.Msg.WordsOf(app.shelf_key(of), stamp, written(mut d, of, changes, stamp, which, close, inbox), close))
+                on = Some(d)
+            },
             Leaves(path, stamp, long, which) => if let Some(d) = on {
                 let mut d = d
                 on = None
@@ -1101,6 +1110,44 @@ fn half(mut d: Desk, desk: Ui, of: app.Target, changes: List[git.Change], stamp:
     ui.photo(desk, b.only(i / 2, long)).ok()
 }
 
+// What is written on some pages of a PDF, or of the two sides of a change: the
+// words alone, or also where each letter is. A page that is not there has none.
+fn written(mut d: Desk, of: app.Target, changes: List[git.Change], stamp: Str, which: List[Int], close: Bool, inbox: Chan[app.Msg]) -> List[(Int, letters.Page)] {
+    let mut out: List[(Int, letters.Page)] = []
+    for i in which {
+        let (book, page, side) = match of {
+            Plain(path) => {
+                if d.book.map(|b| b.path == path && b.stamp == stamp) != Some(true) { shelve(mut d, path, inbox) }
+                (d.book.flat_map(|h| if h.path == path && h.stamp == stamp { h.book.ok() } else { None }), i, 0)
+            },
+            _ => {
+                if d.pair.map(|p| p.of == of && p.stamp == stamp) != Some(true) { match_up(mut d, of, changes, inbox) }
+                (d.pair.flat_map(|p| if p.of != of || p.stamp != stamp { None } else if i % 2 == 1 { p.old } else { p.new }), i / 2, i % 2)
+            },
+        }
+        // the fonts of a PDF are read once for all of its pages
+        let by = "{app.shelf_key(of)} {stamp} {side}"
+        let had = d.readers.get(by)
+        d.readers.remove(by)
+        let had = match (had, book) {
+            (Some(r), _) => Some(r),
+            (None, Some(Pages(b))) => Some(letters.reader(b)),
+            _ => None,
+        }
+        let Some(r) = had else {
+            out.push((i, letters.empty()))
+            continue
+        }
+        let mut r = r
+        let p = r.page(page)
+        // no more than the two sides of one are kept
+        if d.readers.len() > 1 { d.readers = map() }
+        d.readers[by] = r
+        out.push((i, if close { p } else { { p with lines: [] } }))
+    }
+    out
+}
+
 // A text that a file of LaTeX takes in. It is called from beside the file that
 // is made, which can be in a folder over this one.
 fn lent(fs: Fs, path: Str, name: Str) -> Option[Str] {
@@ -1165,7 +1212,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], swaps: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None, quiet: false, renders: 0, rendering: map() }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], swaps: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, readers: map(), versus: "", versed: None, traced: None, quiet: false, renders: 0, rendering: map() }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
