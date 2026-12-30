@@ -291,7 +291,8 @@ pub enum Row {
     // a file's name
     Head(Int),
     // words in place of lines
-    Say(Int),
+    // a line of what is said in place of a file's own
+    Say(Int, Str),
     // lines that did not change and are not shown: which section, which run,
     // and how many
     Gap(Int, Int, Int),
@@ -364,7 +365,10 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
         out.rows.push(Head(i))
         if look.shut.contains(i) { continue }
         if s.torn.map(|t| t.count()) == Some(0) { out.rows.push(Choose(i, -1)) }
-        if s.note != "" { out.rows.push(Say(i)) }
+        // what a program said can be long
+        if s.note != "" {
+            for line in fold(s.note, 110) { out.rows.push(Say(i, line)) }
+        }
         let last = s.runs.len() - 1
         // under each line that shows, on its side
         let remarks = |old: Int, new: Int, mut rows: List[Row]| {

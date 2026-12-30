@@ -157,7 +157,7 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, b
     match l.rows[r] {
         Blank => {},
         Head(i) => head(f, sections[i], y, bold, mut out),
-        Say(i) => out.push(ui.Words(f.letter * 2.0, middle, sections[i].note, f.size, ui.Beside, ui.Faint)),
+        Say(_, line) => out.push(ui.Words(f.letter * 2.0, middle, line, f.size, ui.Beside, ui.Faint)),
         Gap(_, _, n) => {
             out.push(ui.Words(f.pane(true).0, middle, "{n:,} unchanged lines", f.size - 0.5, ui.Beside, ui.Faint))
         },

@@ -1945,8 +1945,10 @@ fn status(a: App) -> Str {
         return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "No conflicts left. ⌥⌘K stages the file" }
     }
     if let Made(id) = t.of && let Some(c) = commit_of(a, id) { return "{c.author}, {day(c)}, {c.id.slice(0, 7)}" }
+    // which one it is stands nowhere else while it is the only tab
+    if let Rendered(..) = t.of { return "{title(a, t.of)}{if t.sections.len() > 1 { ": resource {i + 1} of {t.sections.len()}" } else { "" }}" }
     // the name of the file and how much changed stand over its text
-    if t.sections.len() > 1 { "{if let Rendered(..) = t.of { "Resource" } else { "File" }} {i + 1} of {t.sections.len()}" } else { "" }
+    if t.sections.len() > 1 { "File {i + 1} of {t.sections.len()}" } else { "" }
 }
 
 fn waits(t: Tab) -> Str { if let Rendered(..) = t.of { "Rendering…" } else { "Loading…" } }
@@ -3210,7 +3212,7 @@ fn field(a: App) -> Option[ui.Edit] {
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else if let Manifests(_) = o.what { "A chart or a kustomization" } else if o.what == Values { "Files of values, the last one wins" } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else if o.what == Always { "What it may do from now on" } else if let Comparing(one, _) = o.what { if one == "" { "A branch, tag or commit to look at" } else { "What to compare {versus.called(one)} with" } } else if let Manifests(of) = o.what { "A chart or a kustomization{if of == "" { "" } else { ", as {versus.read(of).map(|v| v.title()) ?? "{if of.starts_with("#") { of } else { versus.called(of) }} has it"}" }}" } else if o.what == Values { "Files of values, the last one wins" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
@@ -4129,7 +4131,7 @@ fn refit(mut a: App, i: Int, t: Tab) {
 fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
     match t.rows.rows.get(row)? {
         Blank | Remark(..) => None,
-        Head(i) | Say(i) => Some((i, -1)),
+        Head(i) | Say(i, _) => Some((i, -1)),
         Gap(i, k, _) => Some((i, t.sections[i].runs[k].b + 3)),
         Choose(i, k) => Some((i, if k < 0 { -1 } else { t.sections[i].runs[k].b })),
         Same(i, _, b) => Some((i, b)),
@@ -8172,7 +8174,7 @@ test "what a chart becomes is held against what it was" {
     let of = Rendered("charts/web", [], "")
     assert_eq((t.state.asks.last(), title(t.state, of)), (Some(Load(of, [c])), "web (Rendered)"))
     give(mut t, [doc.section("Service/web.yaml", "Service/web.yaml", "M", text(9, -1), text(9, 2)), doc.section("Role/web.yaml", "Role/web.yaml", "A", text(0, 0), text(9, 0))])
-    assert(status(t.state).starts_with("Resource 1 of 2"))
+    assert(status(t.state).starts_with("web (Rendered): resource 1 of 2"))
     assert_eq(this_file(t.state), "")
     // with other values, which are taken in one after the other
     assert(t.menu("Values Files…"))

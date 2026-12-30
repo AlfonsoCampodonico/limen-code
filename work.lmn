@@ -251,9 +251,12 @@ pub fn did(mut d: Desk, j: Job, came: Result[json.Value, Str], inbox: Chan[app.M
     if d.at == j.at && let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
 }
 
+fn folder_of(of: app.Target) -> Str { if let Rendered(dir, _, _) = of { rendered.called(dir) } else { "" } }
+
 // Has a folder rendered as it was and as it is.
 fn render(mut d: Desk, of: app.Target, at: Str, from: List[git.Change], inbox: Chan[app.Msg]) {
-    let why = |s: Str| inbox.send(app.Msg.Loaded(of, from, [doc.said("", "", "", s)]))
+    let name = folder_of(of)
+    let why = |s: Str| inbox.send(app.Msg.Loaded(of, from, [doc.said(name, name, "", s)]))
     if !d.helped { return why("Nothing can be rendered now, as the app's helper is not there") }
     d.renders = d.renders + 1
     let x = Rendering { of: of, from: from, old: "HEAD", new: "", parted: false, n: d.renders }
@@ -273,7 +276,7 @@ fn rendered_(d: Desk, j: Job, x: Rendering, came: Result[json.Value, Str], inbox
         (_, Some(why)) => Err(why),
         _ => Err("Nothing came of it"),
     })
-    inbox.send(app.Msg.Loaded(x.of, x.from, rendered.shown(side("old"), side("new")).map(|s| s.hushed(d.quiet))))
+    inbox.send(app.Msg.Loaded(x.of, x.from, rendered.shown(folder_of(x.of), side("old"), side("new")).map(|s| s.hushed(d.quiet))))
 }
 
 // What GitHub said.
