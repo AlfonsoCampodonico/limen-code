@@ -57,13 +57,13 @@ Apple silicon comes first.
   after a yes.
 - **Merge and stash**: Merge Branch… takes another branch into yours, and changes
   can be stashed and brought back, from the ⋯ beside that button or the Git menu.
-- **Up to date or not**: beside the branch, the status bar says *✓ Up to date*, or how
+- **Up to date or not**: beside the branch, at the foot of the sidebar, it says *✓ Up to date*, or how
   many commits only its remote one has (↓) and only yours (↑). To know that, the app has
   git fetch the branch's remote when a folder opens and then every three minutes,
   which changes none of your files or branches. *Not checked* means that the last try
   failed, and a press says why. `git config --global limencode.autofetch false` turns
   it off, and *Fetch* still does it when you ask.
-- **Branches**: a press on the branch in the status bar (⌥⌘B) goes to another one,
+- **Branches**: a press on the branch at the foot of the sidebar (⌥⌘B) goes to another one,
   also one that only a remote has, or makes a new one. The Git menu renames and
   deletes them too. A switch that would lose something names the files and
   changes nothing.
@@ -187,7 +187,7 @@ session open: such a window does not show the reply.
 On a Mac with Apple's command line tools (`xcode-select --install`):
 
 ```sh
-brew install AlfonsoCampodonico/limen/limen   # 0.9.29 or later; `brew upgrade limen`
+brew install AlfonsoCampodonico/limen/limen   # 0.9.30 or later; `brew upgrade limen`
 sh dev/mac_app.sh        # makes build/Limen Code.app
 open "build/Limen Code.app"
 ```
