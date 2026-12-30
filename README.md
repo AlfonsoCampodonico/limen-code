@@ -217,6 +217,8 @@ With `:ro` after the path it can write nothing.
 On Linux Ctrl is ⌘, Alt is ⌥ and Shift is ⇧. In a terminal there, keys with Ctrl
 are the shell's, but for Ctrl+V, which pastes, Ctrl+C while something is selected,
 which copies it, and Ctrl+J, which goes back to the code.
+This takes a Limen after 0.9.30: with that one no key with Ctrl reaches a terminal,
+and code is in the desktop's font, whose words can overlap.
 
 | Keys | |
 |---|---|

@@ -14,6 +14,10 @@ sh dev/release/publish.sh                        # shows what it would do
 sh dev/release/publish.sh --yes                  # the GitHub release and the cask
 ```
 
+The packages for Linux wait for the Limen after 0.9.30, which has keys with Ctrl in
+a terminal and the app's own font for code there: raise `need` in `dev/limen.sh`
+and the line above then.
+
 Then the `.deb`s go to Limen's apt repository, from limen-lang:
 
 ```sh
