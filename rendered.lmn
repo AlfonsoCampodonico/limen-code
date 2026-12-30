@@ -1,0 +1,268 @@
+// What Helm and Kustomize make of a repository's folders, and what changed in
+// that: of each resource, wherever it stands in what they write. They are
+// started elsewhere (renderwork.lmn).
+use doc
+use yaml
+
+// A folder that one of them can render.
+pub struct Place {
+    // "" for the top of the repository
+    pub dir: Str,
+    pub chart: Bool,
+    // the files beside a chart's own values that look like more of them
+    pub values: List[Str],
+}
+
+fn base(path: Str) -> Str { path.slice((path.last_index_of("/") ?? -1) + 1, path.len()) }
+
+fn above(path: Str) -> Str { path.slice(0, path.last_index_of("/") ?? 0) }
+
+pub fn is_yaml(path: Str) -> Bool { path.ends_with(".yaml") || path.ends_with(".yml") }
+
+fn is_kustomize(name: Str) -> Bool { ["kustomization.yaml", "kustomization.yml", "Kustomization"].contains(name) }
+
+// What can be rendered of these files. A chart that another one brought along
+// is part of that.
+pub fn places(files: List[Str]) -> List[Place] {
+    let ends = files.filter(|f| base(f) == "Chart.yaml" || is_kustomize(base(f)))
+    if ends.is_empty() { return [] }
+    let charts = map(ends.filter(|f| base(f) == "Chart.yaml").map(|f| (above(f), true)))
+    let mut more: Map[Str, List[Str]] = map()
+    for f in files {
+        if !is_yaml(f) || !charts.contains(above(f)) { continue }
+        let name = base(f).to_lower()
+        if name.contains("values") && name != "values.yaml" { more[above(f)] = (more.get(above(f)) ?? []) + [f] }
+    }
+    let mut out: List[Place] = []
+    let mut had: Map[Str, Bool] = map()
+    for f in ends {
+        let dir = above(f)
+        if had.contains(dir) { continue }
+        had[dir] = true
+        let up = above(dir)
+        if charts.contains(dir) && base(up) == "charts" && charts.contains(above(up)) { continue }
+        out.push(Place { dir: dir, chart: charts.contains(dir), values: more.get(dir) ?? [] })
+    }
+    out
+}
+
+// The one a file is of: the nearest folder above it.
+pub fn place_of(all: List[Place], path: Str) -> Option[Place] {
+    all.filter(|p| p.dir == "" || path.starts_with("{p.dir}/")).sort_by(|p| -p.dir.len()).first()
+}
+
+// How a folder is called, "" for the top.
+pub fn called(dir: Str) -> Str { if dir == "" { "./" } else { dir } }
+
+// ---------- what they write ----------
+
+// The documents of a stream. A line that begins with "---" is always between
+// two of them, as what a text of several lines has is further in.
+pub fn documents(text: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut from = 0
+    let mut at = 0
+    let add = |s: Str| if s.trim() != "" { [s] } else { [] }
+    for line in text.split("\n") {
+        if line == "---" || line.starts_with("--- ") {
+            out = out + add(text.slice(from, at))
+            from = (at + line.len() + 1).min(text.len())
+        }
+        at = at + line.len() + 1
+    }
+    out + add(text.slice(from.min(text.len()), text.len()))
+}
+
+struct Thing {
+    // "Deployment/web.yaml", with the namespace before it if it has one
+    path: Str,
+    text: Str,
+}
+
+fn named(text: Str) -> Str {
+    let Ok(all) = yaml.parse(text) else { return "" }
+    let s = |n: Option[yaml.Node], key: Str| n.flat_map(|n| n.get(key)).flat_map(|v| v.as_str()) ?? ""
+    let about = all.get("metadata")
+    // a name can have what no path has: "system:node"
+    let parts = [s(about, "namespace"), s(Some(all), "kind"), s(about, "name")].filter(|p| p != "").map(|p| p.replace("/", ":"))
+    if s(Some(all), "kind") == "" { "" } else { parts.join("/") }
+}
+
+// Without the ten letters that Kustomize puts at the end of a ConfigMap's name
+// for what is in it: with another content it is still the same one.
+fn unhashed(path: Str) -> Str {
+    let name = path.slice(0, path.len() - 5)
+    let i = name.last_index_of("-") ?? 0
+    let end = name.slice(i + 1, name.len())
+    let is_hash = end.len() == 10 && end.chars().all(|c| "bcdfghkmt2456789".contains(c))
+    if is_hash && (path.contains("ConfigMap/") || path.contains("Secret/")) { name.slice(0, i) } else { path }
+}
+
+// With one line break at its end.
+fn ended(text: Str) -> Str {
+    let mut n = text.len()
+    while n > 0 && text.slice(n - 1, n) == "\n" { n = n - 1 }
+    "{text.slice(0, n)}\n"
+}
+
+fn things(some: List[Str]) -> List[Thing] {
+    let mut had: Map[Str, Int] = map()
+    let mut out: List[Thing] = []
+    for text in some {
+        // a hook can be there twice, and a document may be no resource
+        let name = if named(text) == "" { "document" } else { named(text) }
+        let n = (had.get(name) ?? 0) + 1
+        had[name] = n
+        out.push(Thing { path: "{name}{if n > 1 { " ({n})" } else { "" }}.yaml", text: ended(text) })
+    }
+    out
+}
+
+// What changed from one rendering to another, a section for each resource,
+// and how many there are now.
+pub fn compare(old: Str, new: Str) -> (List[doc.Section], Int) {
+    let (was, now) = (documents(old), documents(new))
+    // what is the same is not even read
+    let mut left: Map[Str, Int] = map()
+    for d in was { left[d.trim()] = (left.get(d.trim()) ?? 0) + 1 }
+    let mut fresh: List[Str] = []
+    for d in now {
+        let n = left.get(d.trim()) ?? 0
+        if n > 0 { left[d.trim()] = n - 1 } else { fresh.push(d) }
+    }
+    let mut stale: List[Str] = []
+    // those that are over are the last ones
+    for d in was.reverse() {
+        let n = left.get(d.trim()) ?? 0
+        if n > 0 {
+            left[d.trim()] = n - 1
+            stale.push(d)
+        }
+    }
+    let (a, b) = (things(stale.reverse()), things(fresh))
+    let mut by: Map[Str, Thing] = map(a.map(|t| (t.path, t)))
+    let mut loose: Map[Str, Str] = map()
+    for t in a {
+        if !b.any(|x| x.path == t.path) { loose[unhashed(t.path)] = t.path }
+    }
+    let mut pairs: List[(Str, Str, Str, Str, Str)] = []
+    for t in b {
+        let from = if by.contains(t.path) { t.path } else { loose.get(unhashed(t.path)) ?? "" }
+        if let Some(x) = by.get(from) {
+            by.remove(from)
+            loose.remove(unhashed(from))
+            pairs.push((t.path, from, if from == t.path { "M" } else { "R" }, x.text, t.text))
+        } else { pairs.push((t.path, t.path, "A", "", t.text)) }
+    }
+    for t in a {
+        if by.contains(t.path) { pairs.push((t.path, t.path, "D", t.text, "")) }
+    }
+    let out = group g {
+        for some in pairs.chunks(8) {
+            g.go(|| some.map(|p| doc.section(p.0, p.1, p.2, p.3.to_bytes(), p.4.to_bytes())))
+        }
+    }.flat_map(|x| x)
+    (out, now.len())
+}
+
+// What a tab shows of two renderings, or of why there are none.
+pub fn shown(title: Str, old: Result[Str, Str], new: Result[Str, Str]) -> List[doc.Section] {
+    let one = |why: Str| [doc.said(title, title, "", why)]
+    match (old, new) {
+        (Ok(a), Ok(b)) => {
+            let (some, n) = compare(a, b)
+            if some.len() > 0 { some } else if n == 0 { one("Nothing is rendered from it") } else { one("Nothing changes in what is rendered: {if n == 1 { "1 resource" } else { "{n} resources" }}") }
+        },
+        (_, Err(why)) => one(why),
+        (Err(why), _) => one("As it was before it is not rendered: {why}"),
+    }
+}
+
+// ---------- what they read ----------
+
+// The paths above its own folder that a kustomization or a chart's list of
+// dependencies names, and the folders beside it, all from the top of the
+// repository.
+pub fn needs(dir: Str, text: Str) -> List[Str] {
+    let Ok(all) = yaml.parse(text) else { return [] }
+    let mut out: List[Str] = []
+    let mut todo = [all]
+    while let Some(n) = todo.pop() {
+        match n {
+            Seq(some) => { todo = todo + some },
+            Map(some) => { todo = todo + some.map(|p| p.value) },
+            Str(s) => {
+                let s = if s.starts_with("file://") { s.slice(7, s.len()) } else { s }
+                if s.contains("\n") || s.contains("://") { continue }
+                // "key=../file" is how a generator names one
+                let s = s.slice((s.index_of("=") ?? -1) + 1, s.len())
+                if let Some(p) = from_top(dir, s) && p != dir && !out.contains(p) { out.push(p) }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+// A path as the repository has it, or None for one that leaves it.
+fn from_top(dir: Str, path: Str) -> Option[Str] {
+    if path == "" || path.starts_with("/") { return None }
+    let mut out = if dir == "" { [] } else { dir.split("/") }
+    for p in path.split("/") {
+        if p == ".." {
+            if out.is_empty() { return None }
+            let _ = out.pop()
+        } else if p != "" && p != "." { out.push(p) }
+    }
+    Some(out.join("/"))
+}
+
+// ---------- tests ----------
+
+test "charts and kustomizations are found" {
+    let files = ["Chart.yaml", "charts/web/Chart.yaml", "charts/web/charts/db/Chart.yaml", "charts/web/templates/a.yaml", "charts/web/values-prod.yaml", "charts/web/values.yaml", "deploy/base/kustomization.yaml", "deploy/prod/Kustomization", "x/values-a.yaml"]
+    let all = places(files.skip(1))
+    assert_eq(all.map(|p| (p.dir, p.chart)), [("charts/web", true), ("deploy/base", false), ("deploy/prod", false)])
+    assert_eq(all[0].values, ["charts/web/values-prod.yaml"])
+    assert_eq(place_of(all, "charts/web/charts/db/Chart.yaml").map(|p| p.dir), Some("charts/web"))
+    assert_eq(place_of(all, "x/values-a.yaml"), None)
+    // those under a chart at the top came with it
+    assert_eq(places(files).map(|p| p.dir), ["", "deploy/base", "deploy/prod"])
+    assert_eq(place_of(places(files), "x/values-a.yaml").map(|p| p.dir), Some(""))
+}
+
+test "documents are told apart" {
+    assert_eq(documents("---\n# Source: a\na: 1\n---\nb: |\n  ---\n  x\n--- # c\n\n---\nc: 1"), ["# Source: a\na: 1\n", "b: |\n  ---\n  x\n", "c: 1"])
+    assert_eq(documents("--- # c\na: 1\n---\n"), ["a: 1\n"])
+    assert_eq((documents(""), documents("---"), documents("a\n---")), ([], [], ["a\n"]))
+}
+
+fn made_up(kind: Str, name: Str, more: Str) -> Str { "apiVersion: v1\nkind: {kind}\nmetadata:\n  name: {name}\n{more}" }
+
+test "resources are compared by what they are, wherever they stand" {
+    let old = [made_up("Service", "web", "x: 1\n"), made_up("Secret", "s", ""), made_up("ConfigMap", "env-8h2md45fgt", "data: 1\n"), made_up("Role", "a", "")].join("---\n")
+    let new = [made_up("Role", "a", ""), made_up("ConfigMap", "env-9bk2ft4d6h", "data: 2\n"), made_up("Service", "web", "x: 2\n"), made_up("Deployment", "web", "  namespace: shop\n")].join("---\n")
+    let (some, n) = compare(old, new)
+    assert_eq(n, 4)
+    assert_eq(some.map(|s| (s.mark, s.path, s.came, s.gone)), [("R", "ConfigMap/env-9bk2ft4d6h.yaml", 2, 2), ("M", "Service/web.yaml", 1, 1), ("A", "shop/Deployment/web.yaml", 5, 0), ("D", "Secret/s.yaml", 0, 4)])
+    assert_eq(some[0].was, "ConfigMap/env-8h2md45fgt.yaml")
+    // two that are called the same, and one that is no resource
+    let twice = "{made_up("Job", "a", "x: 1\n")}---\n{made_up("Job", "a", "x: 2\n")}---\nhello\n"
+    assert_eq(compare("", twice).0.map(|s| s.path), ["Job/a.yaml", "Job/a (2).yaml", "document.yaml"])
+    assert_eq(compare(twice, made_up("Job", "a", "x: 1\n")).0.map(|s| (s.mark, s.path)), [("D", "Job/a.yaml"), ("D", "document.yaml")])
+}
+
+test "why nothing is shown is said" {
+    let one = |a: Result[Str, Str], b: Result[Str, Str]| shown("web", a, b).map(|s| s.note)
+    assert_eq(one(Ok("a: 1"), Ok("a: 1\n")), ["Nothing changes in what is rendered: 1 resource"])
+    assert_eq(one(Ok(""), Ok("")), ["Nothing is rendered from it"])
+    assert_eq(one(Ok(""), Err("no")), ["no"])
+    assert_eq(one(Err("no"), Ok("a: 1")), ["As it was before it is not rendered: no"])
+}
+
+test "what a kustomization needs is found" {
+    let text = "resources:\n- ../../base\n- web.yaml\n- https://github.com/a/b//c?ref=v1\n- ../../../../x\nconfigMapGenerator:\n- name: a\n  files:\n  - key=../b.txt\npatches:\n- path: p.yaml\n- patch: |-\n    a: ../b\n    c: d\n"
+    assert_eq(needs("deploy/over/prod", text).sort(), ["deploy/over/b.txt", "deploy/over/prod/a", "deploy/over/prod/p.yaml", "deploy/over/prod/web.yaml", "deploy/base"].sort())
+    assert_eq(needs("a/web", "dependencies:\n- name: lib\n  repository: file://../lib\n  version: 1.0.0\n").contains("a/lib"), true)
+    assert_eq(needs("", "resources: [../x]"), [])
+}

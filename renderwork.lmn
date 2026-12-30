@@ -1,0 +1,208 @@
+// Has Helm or Kustomize render a folder of a repository as it is on the disk,
+// or as a commit has it. It is run beside the window, in the program that may
+// start others. What a commit has is laid out in a folder of its own, by a
+// repository there that borrows the objects of the user's: nothing of the
+// user's is written to.
+use gitwork
+use hash
+use json
+use path
+use rendered
+use yaml
+
+// What it takes to render one side.
+struct Side {
+    exec: Exec,
+    // the whole disk, only to read
+    disk: Fs,
+    scratch: (Str, Fs),
+    at: Str,
+    dir: Str,
+    // from the top of the repository, the last one wins
+    values: List[Str],
+    say: fn(Str),
+}
+
+fn text(ask: json.Value, key: Str) -> Str { ask.get(key).flat_map(|v| v.as_str()) ?? "" }
+
+// `old` and `new` are commits, by any name the app has for them, and "" for
+// the new one is the disk. With `parted` the old side is where they parted.
+pub fn answer(exec: Exec, disk: Fs, scratch: (Str, Fs), ask: json.Value, say: fn(Str)) -> Result[json.Value, Str] {
+    let (at, dir) = (text(ask, "at"), text(ask, "dir"))
+    let values = (ask.get("values").flat_map(|v| v.as_list()) ?? []).flat_map(|v| if let Some(s) = v.as_str() { [s] } else { [] })
+    if !at.starts_with("/") { return Err("`{at}` is no folder") }
+    for p in [dir] + values {
+        if p.starts_with("/") || p.split("/").contains("..") || p.contains("\0") { return Err("`{p}` is not in the repository") }
+    }
+    let s = Side { exec: exec, disk: disk, scratch: scratch, at: at, dir: dir, values: values, say: say }
+    let to = text(ask, "new")
+    let new = if to == "" { "" } else { s.commit(to)? }
+    let mut old = if text(ask, "old") == "" { "" } else { s.commit(text(ask, "old"))? }
+    if ask.get("parted").flat_map(|v| v.as_bool()) == Some(true) {
+        let r = gitwork.run(exec, at, ["merge-base", old, new])?
+        if !r.good { return Err("They have no commit in common") }
+        old = r.out.trim()
+    }
+    say("Rendering…")
+    let both = group g {
+        g.go(|| if old == "" { Ok("") } else { s.of_commit(old) })
+        g.go(|| if new == "" { s.of_disk() } else { s.of_commit(new) })
+    }
+    let one = |key: Str, r: Result[Str, Str]| match r {
+        Ok(t) => json.field(key, json.Value.Str(t)),
+        Err(e) => json.field("{key}_error", json.Value.Str(e)),
+    }
+    Ok(json.Value.Obj([one("old", both[0]), one("new", both[1])]))
+}
+
+// The id of a commit, or "" for the parent of one that has none and for a
+// branch without commits.
+fn commit(self: Side, name: Str) -> Result[Str, Str] {
+    // a branch comes before a tag of its name, as in the app's lists
+    for n in ["refs/heads/{name}", "refs/remotes/{name}", "refs/{name}", name] {
+        if n.starts_with("-") { continue }
+        let r = gitwork.run(self.exec, self.at, ["rev-parse", "--quiet", "--verify", "{n}^\{commit\}"])?
+        if r.good { return Ok(r.out.trim()) }
+    }
+    if name == "HEAD" || name.ends_with("^") { Ok("") } else { Err("There is no {name} here") }
+}
+
+fn of_disk(self: Side) -> Result[Str, Str] {
+    let top = self.at.slice(1, self.at.len())
+    self.render(self.disk.under(top), self.at).map_error(|e| if is_short(e) { "The charts it depends on are not here\nhelm dependency build {rendered.called(self.dir)}" } else { e.replace("{self.at}/", "") })
+}
+
+// What a commit makes does not change, so it is kept until the window closes.
+fn of_commit(self: Side, id: Str) -> Result[Str, Str] {
+    let (under, fs) = self.scratch
+    let kept = "rendered-{hash.sha256_hex([self.at, id, self.dir].join("\0").to_bytes() + ("\0" + self.values.join("\0")).to_bytes()).slice(0, 32)}"
+    if let Ok(t) = fs.read(kept) { return Ok(t) }
+    // two can be at it at once
+    let mut n = 0
+    while let Err(_) = path.write_new(fs, "tree-{n}.lock", "") {
+        n = n + 1
+        if n > 1000 { return Err("there is no room to render in") }
+    }
+    let name = "tree-{n}"
+    defer {
+        clear(fs, name)
+        let _ = fs.remove("{name}.lock")
+    }
+    let to = "{under}/{name}"
+    fs.make_dir(name).map_error(|e| e.message())?
+    let there = fs.under(name)
+    self.lay_out(id, to, there)?
+    let first = self.render(there, to)
+    let out = if let Err(e) = first && is_short(e) {
+        self.fetch(there, to)?
+        self.render(there, to)
+    } else { first }
+    // what they say has the paths they were given
+    let out = out.map_error(|e| e.replace("{to}/", "").replace(to, "."))
+    if let Ok(t) = out { let _ = fs.write(kept, t) }
+    out
+}
+
+// Whether that is Helm's word for dependencies that are not there.
+fn is_short(why: Str) -> Bool { why.contains("missing in charts/") }
+
+fn render(self: Side, fs: Fs, top: Str) -> Result[Str, Str] {
+    let own = |name: Str| if self.dir == "" { name } else { "{self.dir}/{name}" }
+    let folder = if self.dir == "" { top } else { "{top}/{self.dir}" }
+    let args = if let Ok(t) = fs.read(own("Chart.yaml")) {
+        let mut args = ["chart", folder, release(t)]
+        for v in self.values {
+            if fs.exists(v) { args = args + ["--values", "{top}/{v}"] }
+        }
+        args
+    } else if ["kustomization.yaml", "kustomization.yml", "Kustomization"].any(|n| fs.exists(own(n))) {
+        ["kustomize", folder]
+    } else {
+        // it was not there yet, or is not any more
+        return Ok("")
+    }
+    let r = self.exec.run("./render", args).map_error(|e| "it cannot be rendered: {e.message()}")?
+    if r.code == 0 { return Ok(r.stdout) }
+    let why = gitwork.plain(r.stderr)
+    let hint = "\n\nUse --debug flag to render out invalid YAML"
+    Err(if why == "" { "it stopped with {r.code}" } else { why.replace(hint, "") })
+}
+
+// What Helm calls the release: as the chart, which is what most templates
+// then leave out of their names.
+fn release(chart: Str) -> Str {
+    let name = yaml.parse(chart).ok().flat_map(|n| n.get("name")).flat_map(|n| n.as_str()) ?? ""
+    let fits = name != "" && name.len() <= 53 && name.chars().all(|c| "abcdefghijklmnopqrstuvwxyz0123456789-".contains(c)) && !name.starts_with("-") && !name.ends_with("-")
+    if fits { name } else { "release" }
+}
+
+// Puts the folder there as the commit has it, and what it needs from others.
+fn lay_out(self: Side, id: Str, to: Str, there: Fs) -> Result[(), Str] {
+    let ask = |args: List[Str]| {
+        let r = gitwork.run(self.exec, self.at, args)?
+        if r.good { Ok(r.out.trim()) } else { Err(r.said) }
+    }
+    let objects = ask(["rev-parse", "--path-format=absolute", "--git-path", "objects"])?
+    let kind = ask(["rev-parse", "--show-object-format"])?
+    // a template can have hooks in it
+    let r = gitwork.run(self.exec, to, ["init", "--quiet", "--template=", "--object-format={kind}", "."])?
+    if !r.good { return Err(r.said) }
+    if !there.is_dir(".git/objects/info") { there.make_dir(".git/objects/info").map_error(|e| e.message())? }
+    there.write(".git/objects/info/alternates", "{objects}\n").map_error(|e| e.message())?
+    let mut had: Map[Str, Bool] = map()
+    let mut todo = [self.dir] + self.values
+    while todo.len() > 0 {
+        let p = todo[0]
+        todo = todo.skip(1)
+        if had.contains(p) { continue }
+        had[p] = true
+        let over = had.keys().any(|h| h != p && (h == "" || p.starts_with("{h}/")))
+        if !over {
+            // a path with a colon in it is still one
+            let is_there = gitwork.run(self.exec, to, ["cat-file", "-e", "{id}:{p}"])?
+            if !is_there.good { continue }
+            let r = gitwork.run(self.exec, to, ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force", id, "--", if p == "" { "." } else { p }])?
+            if !r.good { return Err(r.said) }
+        }
+        for name in ["kustomization.yaml", "kustomization.yml", "Kustomization", "Chart.yaml"] {
+            if let Ok(t) = there.read(if p == "" { name } else { "{p}/{name}" }) { todo = todo + rendered.needs(p, t) }
+        }
+    }
+    Ok(())
+}
+
+// Gets the charts that the commit's chart depends on: those of the disk, where
+// they are the same ones, or else from where they are published.
+fn fetch(self: Side, there: Fs, to: Str) -> Result[(), Str] {
+    let own = |name: Str| if self.dir == "" { name } else { "{self.dir}/{name}" }
+    let here = self.disk.under(self.at.slice(1, self.at.len()))
+    // the lock says it, and without one the chart does
+    let same = if let Ok(lock) = there.read(own("Chart.lock")) { here.read(own("Chart.lock")) == Ok(lock) } else {
+        let all = |t: Result[Str, IoError]| yaml.parse(t ?? "").ok().flat_map(|n| n.get("dependencies"))
+        all(there.read(own("Chart.yaml"))) == all(here.read(own("Chart.yaml")))
+    }
+    if same && here.is_dir(own("charts")) && !there.exists(own("charts")) {
+        if path.make_link(there, own("charts"), "{self.at}/{own("charts")}").is_ok() {
+            // it can be old there, too
+            if let Err(e) = self.render(there, to) && is_short(e) {
+                let _ = there.remove(own("charts"))
+            } else { return Ok(()) }
+        }
+    }
+    (self.say)("Fetching the charts it depends on…")
+    let r = self.exec.run("./render", ["deps", if self.dir == "" { to } else { "{to}/{self.dir}" }]).map_error(|e| e.message())?
+    if r.code == 0 { Ok(()) } else { Err(gitwork.plain(r.stderr)) }
+}
+
+// Removes a folder with all that is in it, but nothing that a link leads to.
+fn clear(fs: Fs, dir: Str) {
+    for i in path.items(fs, dir) ?? [] {
+        if i.is_dir && !i.is_link { clear(fs, "{dir}/{i.name}") } else { let _ = fs.remove("{dir}/{i.name}") }
+    }
+    let _ = fs.remove(dir)
+}
+
+test "a release is called as its chart" {
+    assert_eq(release("name: web-app\nversion: 1.0.0\n"), "web-app")
+    for s in ["", "name: Web", "name: -a", "name: a.b/c", "[", "name: {"abcdefghijklmnopqrstuvwxyz".replace("z", "abcdefghijklmnopqrstuvwxyzabcdefghijkl")}"] { assert_eq(release(s), "release") }
+}
