@@ -1,0 +1,43 @@
+// Keys in the texts of the window, which are written as a Mac writes them. On
+// Linux they are said as the keyboard has them there.
+@os("macos", "ios")
+pub fn said(text: Str) -> Str { text }
+
+@os("linux", "wasi", "bare")
+pub fn said(text: Str) -> Str { spelled(text) }
+
+// What shows the hidden folders in the system's dialog.
+@os("macos", "ios")
+pub fn hidden() -> Str { "⇧⌘." }
+
+@os("linux", "wasi", "bare")
+pub fn hidden() -> Str { "Ctrl+H" }
+
+// "⇧⌘C to write" is "Ctrl+Shift+C to write".
+fn spelled(text: Str) -> Str {
+    let mut out: List[Str] = []
+    let mut held: List[Str] = []
+    for c in text.chars() {
+        if ["⌘", "⌥", "⇧"].contains(c) {
+            held.push(c)
+        } else if held.is_empty() && c != "⏎" {
+            out.push(c)
+        } else {
+            for (sign, name) in [("⌘", "Ctrl+"), ("⌥", "Alt+"), ("⇧", "Shift+")] { if held.contains(sign) { out.push(name) } }
+            out.push(match c {
+                "⏎" => "Enter",
+                "↑" => "Up",
+                "↓" => "Down",
+                "←" => "Left",
+                "→" => "Right",
+                _ => c,
+            })
+            held = []
+        }
+    }
+    out.join("")
+}
+
+test "keys as Linux says them" for (mac, linux) in [("⇧⌘C to write the message", "Ctrl+Shift+C to write the message"), ("Message (⌘⏎ to commit)", "Message (Ctrl+Enter to commit)"), ("⌥⌘→", "Ctrl+Alt+Right"), ("=", "="), ("one → two", "one → two"), ("", "")] {
+    assert_eq(spelled(mac), linux)
+}

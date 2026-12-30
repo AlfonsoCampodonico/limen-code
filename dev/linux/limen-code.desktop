@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Limen Code
+GenericName=Code Editor
+Comment=Look at what changed in git repositories, and edit it
+Exec=limen-code
+Icon=limen-code
+Terminal=false
+Categories=Development;TextEditor;RevisionControl;
+Keywords=git;diff;code;editor;
+StartupNotify=true
+StartupWMClass=limen-code

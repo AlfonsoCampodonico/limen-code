@@ -21,6 +21,7 @@ use sheet
 use shelf
 use shell
 use shells
+use signs
 use time
 use torn
 use ui
@@ -1516,7 +1517,7 @@ fn to_branch(a: App) -> Msg { if a.is_repo && a.head.commit != "" { Field(Which(
 // Over the changes, the message for a commit, and what is done with it.
 fn to_write(a: App, page: ui.Node[Msg]) -> ui.Node[Msg] {
     if a.side != Source || !a.is_repo || a.away != "" { return page }
-    let hint = if a.busy == "rebase" { "The rebase has its messages" } else if branch_name(a) == "" { "Message (⌘⏎ to commit)" } else { "Message (⌘⏎ to commit on {branch_name(a)})" }
+    let hint = if a.busy == "rebase" { "The rebase has its messages" } else if branch_name(a) == "" { signs.said("Message (⌘⏎ to commit)") } else { "{signs.said("Message (⌘⏎ to commit on")} {branch_name(a)})" }
     let ways = [
         usable(committable(a), ui.Item("Commit", "", CommitIt(false, ""))),
         usable(committable(a) && a.helped && a.remotes.len() > 0, ui.Item("Commit & Push", "", CommitIt(false, "push"))),
@@ -1765,7 +1766,7 @@ fn status(a: App) -> Str {
         return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
     }
     if let Letter(what) = t.of {
-        return if what == Proposal { "The first line is the title. ⌘S creates the pull request" } else { "⌘S when it is done" }
+        return signs.said(if what == Proposal { "The first line is the title. ⌘S creates the pull request" } else { "⌘S when it is done" })
     }
     if let Pull(n) = t.of { return a.reads.get(n).map(|r| "{r.0.pull.head} into {r.0.pull.base}{if pulls.how(r.0.pull) == "" { "" } else { ", {pulls.how(r.0.pull)}" }}") ?? "" }
     let i = if t.sections.is_empty() { 0 } else { section_of(a, t) }
@@ -1775,7 +1776,7 @@ fn status(a: App) -> Str {
         return if x.both.is_some() { "{s.path}, {x.summary()}" } else { s.path }
     }
     if let Some(x) = s.torn {
-        return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { "No conflicts left. ⌥⌘K stages the file" }
+        return if x.count() > 0 { "{many(x.count(), "conflict")} left: ours at the left, theirs at the right" } else { signs.said("No conflicts left. ⌥⌘K stages the file") }
     }
     if let Made(id) = t.of && let Some(c) = commit_of(a, id) { return "{c.author}, {day(c)}, {c.id.slice(0, 7)}" }
     // the name of the file and how much changed stand over its text
@@ -1994,11 +1995,11 @@ fn entry(c: Command) -> ui.Entry[Msg] {
     })
 }
 
-// A command's keys as the Mac's menus write them.
-fn said_keys(keys: Str) -> Str {
-    if keys == "" { return "" }
-    if keys.len() > 1 && keys.starts_with("=") { return keys.slice(1, keys.len()) }
-    let last = keys.slice((keys.last_index_of("+") ?? -1) + 1, keys.len())
+// A command's keys as the menus write them.
+fn said_keys(of: Str) -> Str {
+    if of == "" { return "" }
+    if of.len() > 1 && of.starts_with("=") { return signs.said(of.slice(1, of.len())) }
+    let last = of.slice((of.last_index_of("+") ?? -1) + 1, of.len())
     let sign = match last {
         "Up" => "↑",
         "Down" => "↓",
@@ -2006,7 +2007,7 @@ fn said_keys(keys: Str) -> Str {
         "Right" => "→",
         _ => last,
     }
-    "{if keys.contains("alt+") { "⌥" } else { "" }}{if keys.contains("shift+") { "⇧" } else { "" }}⌘{sign}"
+    signs.said("{if of.contains("alt+") { "⌥" } else { "" }}{if of.contains("shift+") { "⇧" } else { "" }}⌘{sign}")
 }
 
 // The file the tab is of, or that is in sight in it.
@@ -2742,7 +2743,7 @@ fn shelf_shapes(a: App, t: Tab) -> List[ui.Shape] {
 // Once nothing is left to look at, what comes next.
 fn all_staged(w: Float, h: Float, mut out: List[ui.Shape]) {
     out.push(ui.Words(w / 2.0, h * 0.35, "Every change is staged", 17.0, ui.Around, ui.Plain))
-    out.push(ui.Words(w / 2.0, h * 0.35 + 28.0, "⇧⌘C to write the message", 13.0, ui.Around, ui.Faint))
+    out.push(ui.Words(w / 2.0, h * 0.35 + 28.0, signs.said("⇧⌘C to write the message"), 13.0, ui.Around, ui.Faint))
 }
 
 fn empty_top(h: Float) -> Float { (h * 0.28).to_int().to_float() }
@@ -2770,7 +2771,7 @@ fn nothing_open(a: App) -> List[ui.Shape] {
     }
     // a terminal leaves less room
     if top + 90.0 > h { return out }
-    let keys = [("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Terminal", "⌘J"), ("Show All Commands", "⇧⌘P")]
+    let keys = [("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Terminal", "⌘J"), ("Show All Commands", "⇧⌘P")].map(|k| (k.0, signs.said(k.1)))
     for (i, (text, k)) in keys.with_index() {
         let y = top + i.to_float() * 26.0
         out.push(ui.Words(w / 2.0 - 10.0, y, text, 13.0, ui.Before, ui.Faint))
@@ -4376,7 +4377,7 @@ fn drop_part(mut a: App) {
         _ => false,
     })
     if let Some(b) = if next.is_some() { next } else { left.last() } { go_block(mut a, b) } else { go_line(mut a, n, false, r.b.min(d.lines.len() - 1), 0, 0) }
-    a.said = "Discarded. ⌘Z brings it back"
+    a.said = signs.said("Discarded. ⌘Z brings it back")
     // what else is not saved in it stays so
     if !was {
         a.struck[c.path] = d.version()
@@ -6696,8 +6697,17 @@ fn shell_field(a: App) -> Option[ui.Edit] {
     let text = held_text(a)
     let named = ["Up", "Down", "Left", "Right", "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"] + (1..<13).map(|n| "F{n}")
     let e = ui.edit(-4.0, lesser(y, a.room.1 - 16.0), 2.0, 16.0, text, if s.has_selected() { 0 } else { text.len() }, text.len())
-    Some({ e with takes: named + (1..<32).map(|c| c.to_char()) })
+    Some({ e with takes: named + (1..<32).filter(|c| !kept_keys(s.has_selected()).contains(c)).map(|c| c.to_char()) })
 }
+
+// The keys with Control that are not the terminal's, but the menus' as in the
+// rest of the window. On a Mac those have Command. Elsewhere Control is all
+// there is: V pastes, C copies what is selected, and J puts the terminal away.
+@os("macos", "ios")
+fn kept_keys(selected: Bool) -> List[Int] { [] }
+
+@os("linux", "wasi", "bare")
+fn kept_keys(selected: Bool) -> List[Int] { [10, 22] + if selected { [3] } else { [] } }
 
 fn held_text(a: App) -> Str {
     let s = a.shells[a.shell]
@@ -7503,7 +7513,7 @@ test "what changed is staged, and a commit is made of it" {
     assert_eq(t.state.asks.last(), Some(Stage([a])))
     let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files }
     // the message is over the changes, and there is no commit without it
-    let hint = "Message (⌘⏎ to commit on main)"
+    let hint = signs.said("Message (⌘⏎ to commit on main)")
     assert(t.menu("Commit…"))
     assert_eq((t.state.side, t.state.jots), (Source, 1))
     // with nothing staged, a commit has all of it, and says so
@@ -8736,7 +8746,7 @@ test "one change is taken back, and undone" {
     assert_eq((path, text, base), ("a.go", now, Some(was)))
     t.tell(Saved(path, n, text))
     assert_eq((t.state.has_unsaved(), counted(t.state, t.state.tabs[0])), (false, "Change 1 of 1"))
-    assert_eq(t.state.said, "Discarded. ⌘Z brings it back")
+    assert_eq(t.state.said, signs.said("Discarded. ⌘Z brings it back"))
     assert(t.menu("Undo"))
     let Some(Save(_, back, _, m)) = t.state.asks.last() else { panic("not saved") }
     assert_eq(back, was)

@@ -1,13 +1,29 @@
 #!/bin/bash
-# What the Finder starts: the window, and beside it the runner, which starts
-# other programs for it (errands.lmn). A pipe each way joins them. The window
-# takes this process's place, or the Dock would not know it.
+# What the Finder starts, or a desktop on Linux: the window, and beside it the
+# runner, which starts other programs for it (errands.lmn). A pipe each way
+# joins them. The window takes this process's place, or the Dock would not know it.
 #
 # The pipes have names, so that the two can be started apart. macOS does not
 # tell who waits on such a pipe with kqueue that its other end is closed, only
 # who is reading it. So at both ends a cat reads it, into one without a name.
-here=$(cd "$(dirname "$0")" && pwd)
+self=$0
+# /usr/bin/limen-code is a link to it
+[ -L "$self" ] && self=$(readlink -f "$self")
+here=$(cd "$(dirname "$self")" && pwd)
+window=$here/limen-code-window runner=$here/../Resources/runner
+if [ "$(uname)" = Linux ]; then
+  # a desktop knows a window by its program's name, so that is limen-code there
+  window=$here/limen-code runner=$here/runner
+  at=${WAYLAND_DISPLAY:-wayland-0}
+  case $at in /*) ;; *) at=$XDG_RUNTIME_DIR/$at ;; esac
+  if [ -z "$WAYLAND_SOCKET" ] && [ ! -S "$at" ]; then
+    why="It needs a Wayland session, and this one has none."
+    echo "Limen Code: $why" >&2
+    "$runner/notify" "Limen Code" "$why" 2> /dev/null
+    exit 1
+  fi
+fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/limen-code.XXXXXX") && mkfifo -m 600 "$dir/ask" "$dir/tell" ||
-  exec "$here/limen-code-window" "$@" < /dev/null
-/bin/sh "$here/../Resources/runner/start" "$dir" < /dev/null > /dev/null 2>&1 &
-exec "$here/limen-code-window" "$@" < <(exec cat "$dir/tell") > "$dir/ask"
+  exec "$window" "$@" < /dev/null
+/bin/sh "$runner/start" "$dir" < /dev/null > /dev/null 2>&1 &
+exec "$window" "$@" < <(exec cat "$dir/tell") > "$dir/ask"

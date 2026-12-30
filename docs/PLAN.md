@@ -77,4 +77,5 @@ to the reader of `.git`.
 1. Compare two branches or commits.
 2. A history of one file.
 3. Rename and delete files in the explorer.
-4. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
+4. A first release of the packages that `dev/release` makes: a notarised image,
+   Homebrew, and Linux, where Limen's `ui` uses GTK 4 and draws no PDFs yet.
