@@ -14,6 +14,7 @@ use graph
 use page/fonts
 use page/layout
 use page/marks
+use peer
 use json
 use native
 use paint
@@ -355,6 +356,8 @@ enum What {
     Toward,
     // a comment on a line, with what it said until now, for a review
     Remarking(Int, pulls.Note),
+    // and to an agent, wherever the line is
+    Telling(About),
     // to a conversation by its number, or 0 for the pull request as a whole
     Replying(Int, Int),
     // what a review ends with: "APPROVE", "REQUEST_CHANGES" or "COMMENT"
@@ -464,6 +467,15 @@ enum Land {
 
 // From one place to another on one side, each a row and a byte in its line.
 // With both the same it is only where the caret is.
+// Lines that an agent is told something about.
+pub struct About {
+    // as it is in the folder, and which lines of it, as one says it
+    path: Str,
+    lines: Str,
+    // the lines themselves, with signs where some changed
+    text: Str,
+}
+
 struct Selected {
     old: Bool,
     from: (Int, Int),
@@ -829,6 +841,8 @@ pub enum Msg {
     Say_(Str),
     // done with what was written in a field or such a tab
     Post(What, Str),
+    // the same to a new session of an agent
+    Brief(agents.Kind, About, Str),
     Forego(Int, pulls.Note),
     // the ways to end a review, and to merge
     ToReview(Int),
@@ -1692,8 +1706,12 @@ pub fn view(a: App) -> ui.Node[Msg] {
     let page = if a.name == "" && a.tabs.is_empty() {
         ui.Canvas({ ui.board(start(a)) with controls: controls(a) }, "Start", [], |i| In(i))
     } else {
+        let to_agent = match about_here(a) {
+            Some(x) => [usable(a.helped && a.path != "", ui.Item("Comment for an Agent…", "shift+M", Field(Telling(x))))],
+            None => [],
+        }
         let menu = if line_here(a).is_some() {
-            pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
+            to_agent + pull_commands(a).map(|c| entry(c)) + [ui.Line, usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)), ui.Item("Open File", "", OpenFile), ui.Item("Show All Lines", "", Unfold)]
         } else if in_tree(a) {
             commit_menu(a, a.picked)
         } else if shown.is_some() {
@@ -1702,6 +1720,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
                 usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)),
                 usable(free_section(a).is_some() && !aside_types(a), ui.Item("Paste", "V", PasteHere)),
                 ui.Line,
+            ] + to_agent + [
                 ui.Item("Open File", "", OpenFile),
                 ui.Item("Show All Lines", "", Unfold),
                 ui.Line,
@@ -2243,6 +2262,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("New Claude Code Session", "alt+N", a.helped && folder, NewWith(agents.Kind.Claude)),
             c("New Codex Session", "", a.helped && folder, NewWith(agents.Kind.Codex)),
             c("New OpenCode Session", "", a.helped && folder, NewWith(agents.Kind.OpenCode)),
+            line,
+            match about_here(a) {
+                Some(x) => c("Comment for an Agent…", "shift+M", a.helped && a.path != "", Field(Telling(x))),
+                None => c("Comment for an Agent…", "shift+M", false, All([])),
+            },
             line,
             c("Stop", "", held.map(|c| c.busy) ?? false, StopChat),
             c("End Session", "", held.is_some(), EndChat(held.map(|c| c.id) ?? 0)),
@@ -3472,6 +3496,17 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             let some = all.filter(|b| has(b, line.to_lower())).take(50)
             if some.is_empty() { [said("No branch there is called so")] } else { some.map(|b| one(b, Onto(b))) }
         },
+        Telling(x) => {
+            let more = one("Write more than a line…", Compose(what, text))
+            if line == "" { return [said("Type what an agent is to do about {base(x.path)}, {x.lines}"), more] }
+            let now = told_now(a)
+            let first = match now {
+                Some(c) if !c.is_blank() => [one("Send to {agents.called(c.kind)}: {c.called()}", Post(what, line))],
+                _ => [],
+            }
+            let kind = now.map(|c| c.kind) ?? a.talker
+            first + ([kind] + agents.every().filter(|k| k != kind)).map(|k| one("Send to a new session of {agents.called(k)}", Brief(k, x, line))) + [more]
+        },
         Remarking(n, note) => {
             let more = one("Write more than a line…", Compose(what, text))
             if line == "" { [said("Type a comment on {base(note.path)} line {note.line}, for your review of #{n}"), more] } else { [one("Add it to your review of #{n}", Post(what, line)), more] }
@@ -4606,6 +4641,7 @@ fn letter_name(what: What) -> Str {
     match what {
         Proposal => "New Pull Request",
         Remarking(n, note) => "Comment on {base(note.path)} line {note.line}, #{n}",
+        Telling(x) => "Comment on {base(x.path)}, {x.lines}",
         Replying(n, _) => "Reply in #{n}",
         Verdict(n, _) => "Review of #{n}",
         _ => "",
@@ -4678,6 +4714,72 @@ fn line_here(a: App) -> Option[(Int, Result[pulls.Note, Str])] {
     let near = x.runs.any(|r| !r.same && (if old { at >= r.a && at < r.a + r.n } else { at >= r.b - 3 && at < r.b + r.m + 3 }))
     if !near { return Some((n, Err("GitHub takes comments only within three lines of a change"))) }
     Some((n, Ok(pulls.Note { path: x.path, old: old, line: at + 1, body: "", sha: a.reads.get(n).map(|r| r.0.pull.sha) ?? "" })))
+}
+
+// The lines that are selected, or that of the caret, for an agent.
+fn about_here(a: App) -> Option[About] {
+    if only_page(a) || aside_types(a) || a.typing { return None }
+    let t = a.tabs.get(a.at)?
+    let s = t.selected?
+    let (from, to) = (s.from.0.min(s.to.0), s.from.0.max(s.to.0))
+    let one = !is_split(a, t)
+    let i = t.rows.section_at(s.to.0)
+    let x = t.sections.get(i)?
+    if x.path == "" || is_letter(x.path) { return None }
+    let mut some: List[(Str, Str)] = []
+    let mut news: List[(Str, Str)] = []
+    let mut now: List[Int] = []
+    let mut then: List[Int] = []
+    for n in from..<to + 1 {
+        // of the new side what was there before is told as well
+        for old in if one || !s.old { [true, false] } else { [true] } {
+            let Some(l) = t.rows.line(t.sections, n, old) else { continue }
+            // one that stayed is there once
+            if l.section != i || old && !l.changed && (one || !s.old) { continue }
+            if old { then.push(l.at + 1) } else { now.push(l.at + 1) }
+            let text = if old { x.old.lines[l.at] } else { x.new.lines[l.at] }
+            // as in a diff: what goes, and then what comes in its place
+            if !l.changed {
+                some = some + news + [(" ", text)]
+                news = []
+            } else if old { some.push(("-", text)) } else { news.push(("+", text)) }
+        }
+    }
+    some = some + news
+    let all = if now.is_empty() { then } else { now }
+    let first = all.first()?
+    let last = all.last() ?? first
+    let lines = if first == last { "line {first}" } else { "lines {first} to {last}" }
+    let signs = some.any(|l| l.0 != " ")
+    let shown = some.take(40).map(|l| if signs { l.0 + l.1 } else { l.1 }) + if some.len() > 40 { ["…"] } else { [] }
+    let where = match t.of {
+        Made(id) | PartOf(id, _) => if id.starts_with("#") { ", in pull request {id}" } else { ", in commit {id.slice(0, 12)}" },
+        _ => "",
+    }
+    Some(About { path: x.path, lines: "{lines}{if now.is_empty() { " before the change" } else { "" }}{where}", text: shown.join("\n") })
+}
+
+// The session that it goes to by itself: the one that is shown, or was last.
+fn told_now(a: App) -> Option[chat.Chat] {
+    if let Some(Chat(n)) = a.aside_tab.first().map(|t| t.of) { chat_of(a, n) } else { None }
+}
+
+fn tell_about(mut a: App, n: Int, x: About, text: Str) {
+    let Some(c) = chat_of(a, n) else { return }
+    if !a.helped { return }
+    posted(mut a, Telling(x))
+    // one that works elsewhere has to be told where that is
+    let path = if c.at == a.path { x.path } else { "{a.path}/{x.path}" }
+    aside_to(mut a, n)
+    let had = c.typed()
+    say_in_chat(mut a, c, "{text}\n\nThis is about {agents.code(path)}, {x.lines}:\n\n{peer.fenced(x.text)}")
+    // what was typed there stays, and one goes on in the code
+    if let Some(c) = chat_of(a, n) && had != "" {
+        let mut c = c
+        c.write(had, had.len())
+        keep_chat(mut a, c)
+    }
+    a.aside_keys = false
 }
 
 // What is under the caret's line and can be answered.
@@ -5562,6 +5664,19 @@ fn hear(mut a: App, what: ui.Input) {
         ui.Down(x, y, times, held) => {
             a.goal = -1
             down(mut a, x, y, times, held.shift)
+        },
+        // the menu is about the line under the pointer, or about what is
+        // selected, if that is there
+        ui.Aside(x, y) => if x < a.room.0 && y < a.area.1 {
+            let t = a.tabs[a.at]
+            let f = frame(a, t)
+            let old = f.split && x < (f.width - draw.strip()) / 2.0
+            let row = ((t.top + y) / f.tall).to_int()
+            let within = t.selected.map(|s| s.old == old && s.from != s.to && row >= s.from.0.min(s.to.0) && row <= s.from.0.max(s.to.0)) ?? false
+            if !within && x < f.width - draw.strip() && text_of(t, row, old, !f.split).is_some() {
+                let to = under(a, t, old, x, y)
+                a.tabs[a.at].selected = Some(Selected { old: old, from: to, to: to })
+            }
         },
         ui.Moved(x, y) => match a.drag {
             Selecting => {
@@ -6635,7 +6750,19 @@ fn act_on(mut a: App, m: Msg) {
             a.said = "Creating a pull request…"
             a.asks.push(Hub("create", 0, [("title", json.Value.Str(title_in(text))), ("body", json.Value.Str(text.slice(end, text.len()).trim())), ("base", json.Value.Str(s.base)), ("draft", json.Value.Bool(draft))]))
         },
+        Brief(kind, x, text) => {
+            // one with something typed in it stays as it is
+            a.chats = a.chats.filter(|c| !c.is_blank() || c.typed().trim() != "")
+            a.talker = kind
+            a.chats_ever = a.chats_ever + 1
+            a.chats.push(chat.new(a.chats_ever, kind, a.path))
+            tell_about(mut a, a.chats_ever, x, text)
+        },
         Post(what, text) => match what {
+            Telling(x) => match told_now(a) {
+                Some(c) if !c.is_blank() => tell_about(mut a, c.id, x, text),
+                _ => act_on(mut a, Brief(a.talker, x, text)),
+            },
             Remarking(n, note) => {
                 // in place of what it said before
                 let others = (a.notes.get(n) ?? []).filter(|x| x != note || note.body == "")
@@ -9807,6 +9934,46 @@ test "Codex goes on here as well, and a new session is of the agent that is pick
     hears(mut t, ui.Pressed("Enter", no_keys()))
     assert_eq((t.state.chats.len(), t.state.chats[1].kind, t.state.chats[1].text), (2, agents.Kind.OpenCode, "Fix"))
     assert(page_text(t.state).contains("OpenCode in"))
+}
+
+test "a comment on lines goes to an agent" {
+    let mut t = reviewed()
+    assert(!t.menu("Comment for an Agent…"))
+    t.tell(Helped(true))
+    t.state.path = "/r/demo"
+    // the menu of the other button is about the line under it
+    let f = frame(t.state, t.state.tabs[t.state.at])
+    let row = t.state.tabs[t.state.at].rows.rows.with_index().find(|r| text_of(t.state.tabs[t.state.at], r.0, false, true) == Some("three")).map(|r| r.0) ?? 0
+    hears(mut t, ui.Aside(f.pane(false).0 + 4.0, (row.to_float() + 0.5) * f.tall - t.state.tabs[t.state.at].top))
+    assert_eq(about_here(t.state).map(|x| (x.path, x.lines, x.text)), Some(("a.go", "line 3", "three")))
+    // lines that changed have their signs
+    let last = t.state.tabs[t.state.at].rows.rows.len() - 1
+    t.state.tabs[t.state.at].selected = Some(Selected { old: false, from: (0, 0), to: (last, 0) })
+    assert_eq(about_here(t.state).map(|x| (x.lines, x.text)), Some(("lines 1 to 5", " one\n-two\n+2\n three\n-four\n five\n ")))
+    t.state.tabs[t.state.at].selected = Some(Selected { old: false, from: (row, 0), to: (row, 0) })
+    let said = |a: App| a.asks.flat_map(|x| match x {
+        Session(n, Tell_(s)) => [(n, s)],
+        _ => [],
+    })
+    assert(t.menu("Comment for an Agent…"))
+    enters(mut t, "make it 3")
+    assert_eq(aside_of(t.state), Some(Chat(1)))
+    assert(!aside_types(t.state) && t.state.chats[0].busy)
+    let first = said(t.state)
+    assert(first.len() == 1 && first[0].1.contains("make it 3") && first[0].1.contains("`a.go`, line 3:") && first[0].1.contains("three"))
+    // the next one goes to the same, and what is typed there stays
+    t.state.chats[0].text = "half"
+    assert(t.menu("Comment for an Agent…"))
+    enters(mut t, "and here")
+    assert_eq((said(t.state).map(|x| x.0), t.state.chats[0].text), ([1, 1], "half"))
+    // or to a new one of another agent
+    assert(t.menu("Comment for an Agent…"))
+    hears(mut t, ui.Edited("you too", 7, 7))
+    let at = t.state.over.map(|o| o.list.with_index().find(|p| p.1.text == "Send to a new session of Codex").map(|p| p.0) ?? -1) ?? -1
+    for _ in 0..<at { hears(mut t, ui.Pressed("Down", no_keys())) }
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.chats.map(|c| c.kind), [agents.Kind.Claude, agents.Kind.Codex])
+    assert(said(t.state).last().map(|x| x.1.contains("initialize")) ?? false)
 }
 
 test "several lines in a session's field" {
