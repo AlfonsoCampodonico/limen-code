@@ -90,7 +90,11 @@ pub fn new(id: Int, at: Str) -> Chat {
 pub fn resumed(id: Int, x: agents.Agent, before: Str) -> Chat {
     let c = new(id, x.at)
     let turns = if x.open == agents.Open.Shown { [agents.Turn.Noted("It is open elsewhere, and stays as it is there: a copy of it goes on here")] } else { [] }
-    { c with turns: turns, session: x.id, title: x.title, fork: x.open == agents.Open.Shown, behind: x.open == agents.Open.Behind, before: before.trim() }
+    { c with turns: turns, session: x.id, title: x.title, fork: x.open == agents.Open.Shown, behind: x.open == agents.Open.Behind, before: untitled(before.trim()) }
+}
+
+fn untitled(s: Str) -> Str {
+    if s.starts_with("# ") { s.slice(s.index_of("\n") ?? s.len(), s.len()).trim() } else { s }
 }
 
 fn word(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
@@ -254,7 +258,7 @@ pub fn hear(mut self: Chat, line: Str) -> (News, Str) {
             if word(r, "subtype") != "can_use_tool" {
                 return (Nothing, json.stringify(obj([("type", str("control_response")), ("response", obj([("subtype", str("error")), ("request_id", str(id)), ("error", str("Limen Code does not know how to do that"))]))])))
             }
-            let w = wish(id, r)
+            let w = wish(id, r, self.at)
             self.spell(word(r, "tool_use_id"), w.tool, w.input)
             self.wishes.push(w)
             return (Asks(w.title), "")
@@ -319,7 +323,7 @@ fn options(q: json.Value) -> List[(Str, Answer)] {
     })
 }
 
-fn wish(id: Str, r: json.Value) -> Wish {
+fn wish(id: Str, r: json.Value, at: Str) -> Wish {
     let tool = word(r, "tool_name")
     let input = r.get("input") ?? json.Null
     if tool == "AskUserQuestion" && let Some(q) = items(input, "questions").first() {
@@ -338,7 +342,8 @@ fn wish(id: Str, r: json.Value) -> Wish {
     // the command as a whole is what is allowed
     let all = match input.get("command") {
         Some(Str(s)) if tool == "Bash" => s.trim().replace("\n", " ⏎ "),
-        _ => what,
+        // a file in its folder is called as it is there
+        _ => if at != "" && what.starts_with("{at}/") { what.slice(at.len() + 1, what.len()) } else { what },
     }
     Wish { id: id, tool: tool, input: input, title: "Allow {name}{if all == "" { "" } else { ": {all}" }}{if yes(input, "replace_all") { ", everywhere in it" } else { "" }}?", answers: [("Yes", Yes)] + more + [("No", No)], given: [] }
 }
@@ -397,7 +402,8 @@ pub fn note(self: Chat) -> Str {
 pub fn is_blank(self: Chat) -> Bool { self.turns.is_empty() && self.session == "" }
 
 pub fn page(self: Chat) -> Str {
-    let mut out = if self.before != "" { [self.before] } else { ["# {self.called()}", "", "*Claude Code in* {agents.code(self.at)}"] }
+    // its title stands over the page
+    let mut out = if self.before != "" { [self.before] } else { ["*Claude Code in* {agents.code(self.at)}"] }
     out = out + agents.spoken(self.turns, self.at)
     if self.live.trim() != "" { out = out + ["", self.live.trim()] }
     if self.busy && self.wishes.is_empty() {
@@ -448,7 +454,7 @@ test "a turn, as it comes" {
         `{"type":"assistant","message":{"content":[{"type":"text","text":"On it."},{"type":"tool_use","name":"Edit","input":{"file_path":"/w/app/a.go","old_string":"1","new_string":"2"}}]}}`,
         `{"type":"result","subtype":"success","is_error":false,"result":"On it.","session_id":"s1"}`,
     ]), Ended)
-    assert_eq(c.page(), "# Fix \"it\"\n\n*Claude Code in* `/w/app`\n\n> Fix \"it\"  \n> please\n\nOn it.\n\n**Change to** `a.go`\n\n```diff\n-1\n+2\n```\n")
+    assert_eq(c.page(), "*Claude Code in* `/w/app`\n\n> Fix \"it\"  \n> please\n\nOn it.\n\n**Change to** [`a.go`](a.go)\n\n```diff\n-1\n+2\n```\n")
     assert_eq((c.session, c.busy, c.way), ("s1", false, "default"))
 }
 

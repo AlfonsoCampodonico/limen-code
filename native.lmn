@@ -59,6 +59,24 @@ pub fn sign(what: Sign, x: Float, y: Float, by: Float, ink: ui.Ink, mut out: Lis
     }
 }
 
+// The same shape that much further right and down.
+pub fn shifted(s: ui.Shape, by: Float, down: Float) -> ui.Shape {
+    match s {
+        ui.Stroke(points, wide, ink) => ui.Stroke(points.map(|p| (p.0 + by, p.1 + down)), wide, ink),
+        ui.Fill(points, ink) => ui.Fill(points.map(|p| (p.0 + by, p.1 + down)), ink),
+        ui.Box(x, y, w, h, ink) => ui.Box(x + by, y + down, w, h, ink),
+        ui.Disc(x, y, r, ink) => ui.Disc(x + by, y + down, r, ink),
+        ui.Ring(x, y, r, wide, ink) => ui.Ring(x + by, y + down, r, wide, ink),
+        ui.Words(x, y, text, size, side, ink) => ui.Words(x + by, y + down, text, size, side, ink),
+        ui.Within(x, y, w, h, some) => ui.Within(x + by, y + down, w, h, some.map(|s| shifted(s, by, down))),
+        ui.Lettered(x, y, text, size, bold, italic, side, ink) => ui.Lettered(x + by, y + down, text, size, bold, italic, side, ink),
+        ui.Coded(x, y, text, size, bold, italic, side, ink) => ui.Coded(x + by, y + down, text, size, bold, italic, side, ink),
+        ui.Placed(x, y, p) => ui.Placed(x + by, y + down, p),
+        ui.Shot(x, y, w, h, p) => ui.Shot(x + by, y + down, w, h, p),
+        _ => s,
+    }
+}
+
 // The system's own controls as they are in a picture of the window, which has
 // none: only like them.
 pub fn stand_in(c: ui.Control, mut out: List[ui.Shape]) {
@@ -73,7 +91,16 @@ pub fn stand_in(c: ui.Control, mut out: List[ui.Shape]) {
         _ => {
             if c.on { out.push(round(c.x, c.y, c.width, c.height, 7.0, ui.Sheer(ui.Grey, 0.2))) }
             let ink = if c.on { ui.Plain } else { ui.Faint }
+            if c.both {
+                out.push(ui.Within(c.x, c.y, c.width, c.height, [ui.Words(c.x + 24.0, y, c.text, 12.0, ui.Beside, ink)]))
+                if c.icon == Some(ui.Icon.Down) { sign(Down, c.x + 12.0, y, 4.0, ink, mut out) }
+                return
+            }
             match c.icon {
+                Some(ui.Copies) => {
+                    out.push(edge(x - 6.0, y - 6.0, 9.0, 9.0, 2.0, 1.2, ink))
+                    out.push(edge(x - 3.0, y - 3.0, 9.0, 9.0, 2.0, 1.2, ink))
+                },
                 Some(ui.Plus) => sign(Plus, x, y, 4.5, ink, mut out),
                 Some(ui.Icon.Down) => sign(Down, x, y, 4.5, ink, mut out),
                 Some(ui.Icon.Up) => sign(Up, x, y, 4.5, ink, mut out),

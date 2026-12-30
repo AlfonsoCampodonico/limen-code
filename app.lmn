@@ -165,6 +165,23 @@ pub struct App {
     // what came to a session's field at once and may be of several lines, with
     // what was before it: one for each time that the clipboard was asked
     dropped: List[(Str, Str)],
+    // the agent's view beside the code: whether it is shown, how wide it is and
+    // whether it has the keys; its session as a tab, none before the first, with
+    // the page of that and what stands over it. `pane` does the rest
+    aside: Bool,
+    aside_wide: Float,
+    aside_keys: Bool,
+    aside_tab: List[Tab],
+    aside_sheet: sheet.Sheet,
+    aside_over: Option[Over],
+    // set while that view is what the app is for a moment, when what is to be
+    // done waits here until it is over
+    inside: Bool,
+    then: List[Msg],
+    // how often a line of the sidebar was pressed that leads nowhere, and
+    // whether that was the last thing done
+    nudges: Int,
+    nudged: Bool,
     // whether the worker looks at them, and which conversations it is to follow
     watched: (Bool, List[(agents.Kind, Str)]),
     // how a conversation is shown
@@ -185,9 +202,10 @@ pub struct App {
     reveal: Bool,
     // where the folder is
     path: Str,
-    // the canvas's size without the bar, of which `area` is what the terminals
-    // leave; those, which one shows, how many there were, whether they are
+    // the canvas's size, that without the bar and the agent's view, and `area`
+    // is what the terminals leave of it; those, which one shows, how many there were, whether they are
     // shown, how high, and whether they have the keys
+    window: (Float, Float),
     room: (Float, Float),
     shells: List[shell.Shell],
     shell: Int,
@@ -204,6 +222,8 @@ pub struct App {
     later: Str,
     // what a turn of the wheel left of a line
     wheel: Float,
+    // where the pointer was when the wheel last turned
+    wheel_at: Option[(Float, Float)],
     // what the worker is to do, in order
     pub asks: List[Ask],
 }
@@ -266,6 +286,9 @@ enum What {
     Called,
     // what to say to an agent
     Answer(agents.Kind, Str),
+    // another session for the agent's view, and how the one there goes about it
+    Sessions,
+    Ways,
     // a new pull request's text, its title first, and the branch it is for
     Proposal,
     Toward,
@@ -298,8 +321,9 @@ enum Drag {
     Nothing,
     Selecting,
     Strip,
-    // the edge between the text and the terminals
+    // the edge between the text and the terminals, and that of the agent's view
     Edge,
+    Rim,
     // in a terminal; or its pen is to go there, or a program hears of the pointer
     Marking,
     Placing(Str),
@@ -659,6 +683,9 @@ pub enum Msg {
     // a new session of Claude Code in this folder, lines that came of one, and
     // that its program is gone, with why
     NewChat,
+    // shows the agent's view, gives it the keys, or puts it away; or just away
+    ToAgent,
+    NoAgent,
     Heard(Int, Str),
     ChatOver(Int, Result[(), Str]),
     // that its folder is trusted, or not
@@ -830,6 +857,16 @@ pub fn first() -> App {
         trusted: map(),
         going: "",
         dropped: [],
+        aside: false,
+        aside_wide: 420.0,
+        aside_keys: false,
+        aside_tab: [],
+        aside_sheet: sheet.blank(),
+        aside_over: None,
+        inside: false,
+        then: [],
+        nudges: 0,
+        nudged: false,
         watched: (false, []),
         talked: Page,
         pulls: None,
@@ -841,6 +878,7 @@ pub fn first() -> App {
         seeking: false,
         reveal: false,
         path: "",
+        window: (900.0, 600.0 + bar()),
         room: (900.0, 600.0),
         shells: [],
         shell: 0,
@@ -853,6 +891,7 @@ pub fn first() -> App {
         maybe: "",
         later: "",
         wheel: 0.0,
+        wheel_at: None,
         asks: [],
     }
 }
@@ -1385,7 +1424,15 @@ fn icon(t: Target) -> ui.Icon {
 
 pub fn view(a: App) -> ui.Node[Msg] {
     let shown = a.tabs.get(a.at)
+    let held = chat_here(a)
     let at = match shown {
+        // the system has a line chosen that was pressed: that it is not is said
+        // anew, or it could not be pressed again
+        _ if a.nudged => -1 - a.nudges % 2,
+        _ if a.side == Side.Agents && held.is_some() => a.list.with_index().find(|p| match p.1.1 {
+            To(Chat(n)) => Some(n) == held.map(|c| c.id),
+            _ => false,
+        }).map(|p| p.0) ?? -1,
         Some(t) => a.list.with_index().find(|p| match p.1.1 {
             To(x) => x == t.of,
             Commit(c) => Made(c.id) == t.of,
@@ -1404,9 +1451,9 @@ pub fn view(a: App) -> ui.Node[Msg] {
             commit_menu(a, a.picked)
         } else if shown.is_some() {
             [
-                usable(free_section(a).is_some(), ui.Item("Cut", "X", Cut)),
+                usable(free_section(a).is_some() && !aside_types(a), ui.Item("Cut", "X", Cut)),
                 usable(chosen_text(a) != "", ui.Item("Copy", "C", Copy)),
-                usable(free_section(a).is_some(), ui.Item("Paste", "V", PasteHere)),
+                usable(free_section(a).is_some() && !aside_types(a), ui.Item("Paste", "V", PasteHere)),
                 ui.Line,
                 ui.Item("Open File", "", OpenFile),
                 ui.Item("Show All Lines", "", Unfold),
@@ -1445,7 +1492,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split)]
-    } + [ui.Space, if a.is_repo { ui.Toggle(ui.Branch, "Git Graph", in_tree(a), History) } else { ui.NoAction(ui.Branch, "Git Graph") }], titled))
+    } + [ui.Space] + (if a.helped && a.name != "" { [ui.Toggle(ui.Star, "Agent", a.aside, if a.aside { NoAgent } else { ToAgent })] } else { [] }) + [if a.is_repo { ui.Toggle(ui.Branch, "Git Graph", in_tree(a), History) } else { ui.NoAction(ui.Branch, "Git Graph") }], titled))
 }
 
 // Over the changes, the message for a commit, and what is done with it.
@@ -1509,7 +1556,6 @@ fn commit_with(a: App, message: Str, amend: Bool, then: Str) -> Commit {
 fn what_is_next(a: App) -> List[ui.Tool[Msg]] {
     let changes = |does: Msg| [ui.Action(ui.Copies, "Open Changes", does), ui.Space]
     if let Some(x) = shown_agent(a) { return changes(ItsChanges(x.at)) }
-    if let Some(c) = shown_chat(a) { return changes(ItsChanges(c.at)) }
     match a.tabs.get(a.at).map(|t| t.of) {
         Some(Letter(what)) => [ui.Action(ui.Compose, if what == Proposal { "Create" } else { "Done" }, Finish), ui.Space],
         Some(Pull(n)) => changes(Reveal(Made("#{n}"))),
@@ -1700,11 +1746,6 @@ fn status(a: App) -> Str {
     if let Talk(kind, _) = t.of {
         return agent_of(a, t.of).map(|x| "{agent_note(x)}{if x.state == agents.State.Working { "" } else if x.doing != "" { ", {x.ago}" } else if x.ago == "now" { "" } else { " ago" }}") ?? agents.called(kind)
     }
-    if let Some(c) = shown_chat(a) {
-        let way = chat.ways().find(|w| w.0 == c.way).map(|w| w.1) ?? c.way
-        let how = if c.busy { "Escape stops it" } else { "Enter sends, ⇧Enter begins a line" }
-        return ["Claude Code", base(c.at), c.note(), way, how].filter(|w| w != "").join(", ")
-    }
     if let Letter(what) = t.of {
         return if what == Proposal { "The first line is the title. ⌘S creates the pull request" } else { "⌘S when it is done" }
     }
@@ -1762,8 +1803,11 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let talk = shown.flat_map(|t| agent_of(a, t.of))
     let tab = shown.is_some()
     let path = this_file(a)
-    let free = free_section(a).is_some()
-    let prompts = a.low && a.shells.get(a.shell).map(|s| !s.term.is_full()) ?? false
+    // in the agent's view they are for its field, which has its own
+    let keys = !aside_types(a)
+    let held = chat_here(a)
+    let free = keys && free_section(a).is_some()
+    let prompts = keys && a.low && a.shells.get(a.shell).map(|s| !s.term.is_full()) ?? false
     let torn = conflict_here(a).is_some()
     // another computer can be asked
     let away = a.helped && a.remotes.len() > 0 && a.doing == ""
@@ -1793,14 +1837,13 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Refresh", "R", folder, Refresh),
         ]),
         ("Edit", [
-            c("Undo", "Z", undoable(a).is_some() || (a.drafts.get(path).map(|d| d.can_undo()) ?? false), Undo),
-            c("Redo", "shift+Z", a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
+            c("Undo", "Z", keys && (undoable(a).is_some() || (a.drafts.get(path).map(|d| d.can_undo()) ?? false)), Undo),
+            c("Redo", "shift+Z", keys && a.drafts.get(path).map(|d| d.can_redo()) ?? false, Redo),
             line,
             c("Cut", "X", free && !a.typing, Cut),
-            c("Copy", "C", chosen_text(a) != "", Copy),
+            c("Copy", "C", keys && chosen_text(a) != "", Copy),
             c("Paste", "V", free || a.typing, PasteHere),
-            // in a session's field that is the field's own
-            c("Select All", "A", tab && !a.typing && shown_chat(a).is_none(), Everything),
+            c("Select All", "A", tab && keys && !a.typing, Everything),
             line,
             c("Find", "F", tab, Find),
             c("Find Next", "G", a.matches.len() > 0, FindNext),
@@ -1881,11 +1924,12 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ]),
         ("Pull Request", pull_commands(a)),
         ("Agent", [
+            Command { title: "Agent View", keys: "L", on: a.helped && folder, ticked: Some(a.aside), does: Some(ToAgent) },
             c("New Claude Code Session", "alt+N", a.helped && folder, NewChat),
-            c("Stop", "", shown_chat(a).map(|c| c.busy) ?? false, StopChat),
-            c("End Session", "", shown_chat(a).is_some(), EndChat(shown_chat(a).map(|c| c.id) ?? 0)),
+            c("Stop", "", held.map(|c| c.busy) ?? false, StopChat),
+            c("End Session", "", held.is_some(), EndChat(held.map(|c| c.id) ?? 0)),
             line,
-        ] + chat.ways().map(|w| Command { title: w.1, keys: "", on: shown_chat(a).is_some(), ticked: Some(shown_chat(a).map(|c| c.way) == Some(w.0)), does: Some(GoAbout(w.0)) }) + [
+        ] + chat.ways().map(|w| Command { title: w.1, keys: "", on: held.is_some(), ticked: Some(held.map(|c| c.way) == Some(w.0)), does: Some(GoAbout(w.0)) }) + [
             line,
             c(if talk.map(|x| x.kind) == Some(agents.Kind.Claude) { "Continue Here" } else { "Reply…" }, "alt+R", a.helped && talk.is_some(), if let Some(x) = talk { Reply(x.kind, x.id) } else { Show(Side.Agents) }),
             c("Next One That Waits", "alt+W", a.agents.any(|x| x.state == agents.State.Waiting), NextWaiting),
@@ -2085,7 +2129,7 @@ fn half(a: App) -> Float { (a.area.0 / 2.0).to_int().to_float() }
 // Where the page is, where its text starts in that, and how wide it is.
 fn sheet_box(a: App) -> (Float, Float, Float) {
     let x = if paged(a) == Both { half(a) + 1.0 } else { 0.0 }
-    let room = a.area.0 - x - 56.0
+    let room = a.area.0 - x - if a.inside { 32.0 } else { 56.0 }
     let wide = greater(if room > 760.0 { 760.0 } else { room }, 120.0)
     (x, x + (a.area.0 - x - wide) / 2.0, wide)
 }
@@ -2150,7 +2194,7 @@ fn prepare_sheet(mut a: App) {
         if key.0 == path && let Some(s) = one { texts[key.1] = s }
     }
     let (_, _, wide) = sheet_box(a)
-    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + 1.5, photos, texts)
+    a.sheet.update(letters, path, t.sections[0].new.lines, wide, a.size + if a.inside { 0.5 } else { 1.5 }, photos, texts)
     // what it takes in may take in more
     let more = a.sheet.needs.filter(|n| !a.texts.contains((path, n)))
     if more.len() > 0 && this_file(a) != "" {
@@ -2528,7 +2572,15 @@ pub fn controls(a: App) -> List[ui.Control] {
             out.push(float(1, ui.Push, x - deed_wide() - 8.0, "Discard"))
         }
     }
-    let Some(o) = a.over else { return out }
+    over_controls(a, mut out)
+    if !aside_shown(a) { return out }
+    let edge = a.window.0 - aside_room(a)
+    out + pane_controls(lifted(a)).map(|c| { c with id: outer(c.id), x: c.x + edge })
+}
+
+fn over_controls(a: App, mut out: List[ui.Control]) {
+    let quiet = |id: Int, x: Float, y: Float, wide: Float, tall: Float, text: Str| ui.control(id, ui.Quiet, x, y, wide, tall, text)
+    let Some(o) = a.over else { return }
     // what stands over the text hides what is under it
     let (left, top, wide, tall) = over_box(a, o)
     let both = out.count(|c| c.id == acts() || c.id == acts() + 1) == 2
@@ -2548,7 +2600,6 @@ pub fn controls(a: App) -> List[ui.Control] {
             out.push({ quiet(finds() + 1 + i, left + wide - 78.0 + i.to_float() * 24.0, top + 9.0, 22.0, 22.0, text) with icon: Some(icon) })
         }
     }
-    out
 }
 
 // What a picture of the window shows, with stand-ins for the system's.
@@ -2595,9 +2646,11 @@ fn pressed(mut a: App, id: Int) {
     }
     // it may be gone since
     if !controls(a).any(|c| c.id == id && !c.off) { return }
-    if id >= replies() {
-        if let Some(c) = shown_chat(a) { allow(mut a, c.id, id % 100) }
-    } else if id >= picks() {
+    if inner(id) >= 0 {
+        aside_focus(mut a)
+        return within_pane(mut a, |mut p: App| pane_pressed(mut p, inner(id)))
+    }
+    if id >= picks() {
         if let Some(o) = a.over { choose(mut a, o, id % 100) }
     } else if id >= shells() {
         if let Some(i) = shell_at(a, id - shells()) {
@@ -2610,14 +2663,12 @@ fn pressed(mut a: App, id: Int) {
     } else if id > adds() {
         turn_to_shell(mut a, false)
         a.low = false
-    } else if id == talks() {
-        turn_to_shell(mut a, false)
-        a.over = None
     } else if id >= finds() {
         let Some(o) = a.over else { return }
         match id - finds() {
             0 => {
                 turn_to_shell(mut a, false)
+                a.aside_keys = false
                 a.over = Some({ o with typing: true })
             },
             1 => to_match(mut a, -1),
@@ -2641,10 +2692,13 @@ pub fn board(a: App) -> List[ui.Shape] {
         None => nothing_open(a),
     }
     if paged(a) != Text && reads(a) { draw_sheet(a, a.tabs[a.at], mut out) }
-    draw_box(a, mut out)
     draw_shells(a, mut out)
     draw_bar(a, mut out)
     if let Some(o) = a.over { draw_over(a, o, mut out) }
+    if aside_shown(a) {
+        let edge = a.window.0 - aside_room(a)
+        out = out + pane_shapes(lifted(a)).map(|s| native.shifted(s, edge, head()))
+    }
     out
 }
 
@@ -2914,13 +2968,14 @@ fn in_sight(h: Float, o: Over) -> Int {
 }
 
 fn field(a: App) -> Option[ui.Edit] {
+    if aside_types(a) { return field(lifted(a)).map(|e| { e with x: e.x + a.window.0 - aside_room(a), y: e.y + head() }) }
     if types_in_shell(a) { return shell_field(a) }
     if a.over.is_none() { return box_field(a) }
     let o = a.over?
     if !o.typing || o.title != "" { return None }
     let (x, y, wide, _) = over_box(a, o)
     let room = if o.picks { wide - 16.0 } else { wide - 186.0 }
-    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else { "" }
+    let hint = if !o.picks { "Find" } else if o.what == Any { "Files by name, or > for commands and : for a line" } else if o.what == Sessions { "Sessions by title" } else if o.what == Ways { "What it may do" } else { "" }
     Some({ ui.edit(x + 8.0, y + 8.0, room, 24.0, o.text, o.from, o.to) with bezel: true, hint: hint, takes: ["Up", "Down", "PageUp", "PageDown", "Enter", "Escape", "Tab", "F7"] })
 }
 
@@ -3035,6 +3090,8 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             [if line == "" { said("Type what to say to {agents.called(kind)} in {base(x.at)}") } else { one("Send to {agents.called(kind)} in {base(x.at)}", Say(kind, id, line)) }] + how
         },
         Proposal => [],
+        Sessions => session_picks(a, line.to_lower()),
+        Ways => chat.ways().filter(|w| has(w.1, line.to_lower())).map(|w| { one(w.1, GoAbout(w.0)) with note: if chat_here(a).map(|c| c.way) == Some(w.0) { "now" } else { "" } }),
         Toward => {
             let all = a.start.map(|s| s.bases) ?? []
             let some = all.filter(|b| has(b, line.to_lower())).take(50)
@@ -3760,7 +3817,14 @@ fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
 
 // ---------- the steps ----------
 
+fn new_tab(a: App, of: Target) -> Tab {
+    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
+    Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "", inside: "", land: None }
+}
+
 fn open(mut a: App, of: Target, ask: Ask) {
+    // to a text is to write there
+    a.aside_keys = false
     if let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) {
         // a second press keeps it
         if a.at == p.0 { a.tabs[p.0].kept = true }
@@ -3768,8 +3832,7 @@ fn open(mut a: App, of: Target, ask: Ask) {
         return
     }
     if let Plain(path) = of { a.recent = ([path] + a.recent.filter(|f| f != path)).take(30) }
-    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
-    let t = Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "", inside: "", land: None }
+    let t = new_tab(a, of)
     // what is passed through takes the place of its like: the history opens
     // beside the code, which is there to go back to
     match a.tabs.with_index().find(|p| !p.1.kept && is_past(p.1.of) == is_past(of)) {
@@ -3798,12 +3861,7 @@ fn current(a: App, of: Target) -> List[git.Change] {
 fn go_to(mut a: App, of: Target) {
     // a session that is held here is shown as it is here
     if let Talk(Claude, id) = of && let Some(c) = a.chats.find(|c| c.session == id) { return go_to(mut a, Chat(c.id)) }
-    if let Chat(n) = of {
-        if chat_of(a, n).is_none() { return }
-        open(mut a, of, Look)
-        a.tabs[a.at].kept = true
-        return show_chat(mut a, n)
-    }
+    if let Chat(n) = of { return aside_to(mut a, n) }
     // a submodule's folder is no file: it opens as the repository it is
     if let Plain(path) = of && let Some(n) = is_module(a, path) {
         if !n.gone { return act_on(mut a, GoIn(n.path)) }
@@ -3978,6 +4036,8 @@ fn open_commit(mut a: App, c: git.Commit) {
 fn act(mut a: App, what: Act) {
     match what {
         Stay => {},
+        // one that can go on is there to go on with
+        To(Talk(Claude, id)) if a.helped && (agent_of(a, Talk(agents.Kind.Claude, id)).map(|x| agents.deaf(x) == "") ?? false) => go_on(mut a, id),
         To(of) => go_to(mut a, of),
         Fold(path) => turn(mut a, path),
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
@@ -4069,10 +4129,7 @@ fn close(mut a: App, i: Int) {
         return
     }
     let of = a.tabs[i].of
-    // one in which nothing was said is no loss
-    if let Chat(n) = of && chat_of(a, n).map(|c| c.is_blank()) == Some(true) { a.chats = a.chats.filter(|c| c.id != n) } else {
-        a.closed = a.closed.filter(|x| x != of) + [of]
-    }
+    a.closed = a.closed.filter(|x| x != of) + [of]
     a.tabs = a.tabs.take(i) + a.tabs.skip(i + 1)
     if a.at > i || a.at == a.tabs.len() { a.at = (a.at - 1).max(0) }
 }
@@ -4610,7 +4667,7 @@ fn tab_by(mut a: App, by: Int) {
 
 fn hear(mut a: App, what: ui.Input) {
     if let ui.Sized(w, h) = what {
-        a.room = (w, h - bar())
+        a.window = (w, h)
         fit(mut a)
         return
     }
@@ -4620,6 +4677,11 @@ fn hear(mut a: App, what: ui.Input) {
         return
     }
     if a.name == "" && a.tabs.is_empty() { return }
+    if let ui.WheelAt(x, y) = what {
+        a.wheel_at = Some((x, y))
+        return
+    }
+    if aside_hears(mut a, what) { return }
     if shell_hears(mut a, what) { return }
     if let Some(o) = a.over {
         match what {
@@ -4649,7 +4711,6 @@ fn hear(mut a: App, what: ui.Input) {
         return
     }
     if in_tree(a) { return tree_hears(mut a, what) }
-    if box_hears(mut a, what) { return }
     if let ui.Down(..) | ui.Pressed(..) = what { a.said = "" }
     if let Some((path, _)) = shelf_of(a) {
         match what {
@@ -4785,6 +4846,15 @@ fn found(mut a: App, s: git.Status) {
 }
 
 fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
+    if a.aside_tab.any(|t| t.of == of) { within_pane(mut a, |mut p: App| put(mut p, of, from, sections)) }
+    put(mut a, of, from, sections)
+    if let Talk(Claude, id) = of && a.going == id && !a.inside {
+        a.going = ""
+        go_on(mut a, id)
+    }
+}
+
+fn put(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
     // the tab may be gone by now
     let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) else { return }
     let i = p.0
@@ -4817,10 +4887,6 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
     refit(mut a, i, old)
     a.tabs[i].top = was
     if ended { a.tabs[i].read = 1.0e9 }
-    if let Talk(Claude, id) = of && a.going == id {
-        a.going = ""
-        return go_on(mut a, id)
-    }
     if a.tabs[i].land.is_some() {
         if i == a.at { land(mut a) } else { a.tabs[i].land = None }
     } else if let Some(place) = a.tabs[i].wanted && i == a.at {
@@ -4839,6 +4905,11 @@ fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sec
 
 pub fn step(mut a: App, m: Msg) {
     let (was, tabs) = (a.tabs.get(a.at).map(|t| t.of), a.tabs.len())
+    a.nudged = false
+    if let Go(i) = m && let Some(p) = a.list.get(i) {
+        a.nudged = if let To(_) = p.1 { false } else { true }
+        if a.nudged { a.nudges = a.nudges + 1 }
+    }
     act_on(mut a, m)
     let now = a.tabs.get(a.at).map(|t| t.of)
     if now != was { unfold_to(mut a) }
@@ -4859,12 +4930,13 @@ pub fn step(mut a: App, m: Msg) {
     fit(mut a)
     prepare(mut a)
     prepare_shells(mut a)
+    if aside_shown(a) { within_pane(mut a, |mut p: App| prepare_sheet(mut p)) }
 }
 
 // The agents are looked at while something of them is shown, or to notify.
 fn watch(mut a: App) {
     let mut talks: List[(agents.Kind, Str)] = []
-    for t in a.tabs {
+    for t in a.tabs + a.aside_tab {
         if let Talk(kind, id) = t.of { talks.push((kind, id)) }
     }
     let now = (a.side == Side.Agents && !a.hidden || talks.len() > 0 || a.helped && a.notifies, talks)
@@ -4884,9 +4956,20 @@ fn watch(mut a: App) {
 }
 
 fn act_on(mut a: App, m: Msg) {
+    if a.inside {
+        a.then.push(m)
+        return
+    }
     match m {
         In(what) => hear(mut a, what),
-        At(path) => { a.path = path },
+        At(path) => {
+            a.path = path
+            // one in which nothing was said goes along
+            for i in 0..<a.chats.len() {
+                if a.chats[i].is_blank() { a.chats[i].at = path }
+            }
+            if let Some(c) = chat_here(a) { show_chat(mut a, c.id) }
+        },
         ToTerminal => to_terminal(mut a),
         NewTerminal => new_shell(mut a),
         ChooseShell => a.asks.push(Shell(0, Kinds(""))),
@@ -4996,23 +5079,32 @@ fn act_on(mut a: App, m: Msg) {
             a.said = ""
             a.trouble = "Not sent, or broken off: {why}"
         },
-        NewChat => if a.helped && a.path != "" {
-            a.chats_ever = a.chats_ever + 1
-            a.chats.push(chat.new(a.chats_ever, a.path))
-            go_to(mut a, Chat(a.chats_ever))
+        NewChat => new_chat(mut a),
+        ToAgent => if !a.aside {
+            match a.aside_tab.first() {
+                Some(t) if a.helped => {
+                    a.aside = true
+                    aside_focus(mut a)
+                },
+                _ => new_chat(mut a),
+            }
+        } else if aside_types(a) { act_on(mut a, NoAgent) } else { aside_focus(mut a) },
+        NoAgent => {
+            a.aside = false
+            a.aside_keys = false
         },
         Heard(n, lines) => chat_heard(mut a, n, lines),
         ChatOver(n, how) => chat_over(mut a, n, how),
         Trust(n, yes) => trust(mut a, n, yes),
         Allowed(n, i) => allow(mut a, n, i),
-        StopChat => if let Some(c) = shown_chat(a) && c.busy && !c.stopping {
+        StopChat => if let Some(c) = chat_here(a) && c.busy && !c.stopping {
             let mut c = c
             let line = c.stop()
             a.asks.push(Session(c.id, Tell_(line)))
             keep_chat(mut a, c)
         },
         EndChat(n) => end_chat(mut a, n),
-        GoAbout(way) => if let Some(c) = shown_chat(a) {
+        GoAbout(way) => if let Some(c) = chat_here(a) {
             let mut c = c
             let line = c.go_about(way)
             if c.runs { a.asks.push(Session(c.id, Tell_(line))) }
@@ -5034,7 +5126,8 @@ fn act_on(mut a: App, m: Msg) {
             a.entering = None
             a.asks.push(AskAgain(path))
         },
-        Before_(some) => { a.before = some },
+        // those where agents keep their sessions are no projects
+        Before_(some) => { a.before = some.filter(|p| !agents.every().any(|k| p.ends_with(agents.home(k).replace("~", "")))) },
         ForgetBefore => a.asks.push(ForgetAll),
         // what went wrong before is not about this
         Question(title, all) => {
@@ -5413,7 +5506,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -5651,7 +5744,6 @@ fn shown_chat(a: App) -> Option[chat.Chat] {
 fn holds(a: App, x: agents.Agent) -> Bool { x.kind == agents.Kind.Claude && a.chats.any(|c| c.session == x.id) }
 
 fn chat_tools(a: App) -> List[ui.Tool[Msg]] {
-    if let Some(c) = shown_chat(a) && c.busy { return [ui.Action(ui.Cross, "Stop", StopChat)] }
     if !a.helped { return [] }
     if let Some(x) = shown_agent(a) {
         return [ui.Action(ui.Compose, if x.kind == agents.Kind.Claude { "Continue Here" } else { "Reply" }, Reply(x.kind, x.id))]
@@ -5667,7 +5759,7 @@ fn keep_chat(mut a: App, c: chat.Chat) {
 
 fn show_chat(mut a: App, n: Int) {
     let Some(c) = chat_of(a, n) else { return }
-    if a.tabs.any(|t| t.of == Chat(n)) { loaded(mut a, Chat(n), [], [doc.whole("Claude Code.md", c.page().replace("\0", "").to_bytes())]) }
+    if (a.tabs + a.aside_tab).any(|t| t.of == Chat(n)) { loaded(mut a, Chat(n), [], [doc.whole("Claude Code.md", c.page().replace("\0", "").to_bytes())]) }
 }
 
 // Goes on here with a session that was held elsewhere. What was said in it is
@@ -5681,19 +5773,24 @@ fn go_on(mut a: App, id: Str) {
         a.said = agents.deaf(x)
         return
     }
-    let Some(p) = a.tabs.with_index().find(|p| p.1.of == of && p.1.loaded) else {
+    let Some(t) = (a.aside_tab + a.tabs).find(|t| t.of == of && t.loaded) else {
+        // it is read in the view it goes on in
         a.going = id
-        return go_to(mut a, of)
+        leave_blank(mut a)
+        a.aside_tab = [new_tab(a, of)]
+        a.asks.push(Listen(agents.Kind.Claude, id))
+        a.aside = true
+        return aside_focus(mut a)
     }
-    let before = p.1.sections.first().map(|s| s.new.lines.join("\n")) ?? ""
+    let before = t.sections.first().map(|s| s.new.lines.join("\n")) ?? ""
     a.chats_ever = a.chats_ever + 1
     a.chats.push(chat.resumed(a.chats_ever, x, before))
-    // in the place of what only showed it
-    a.tabs[p.0].of = Chat(a.chats_ever)
-    a.tabs[p.0].kept = true
-    a.tabs[p.0].read = 1.0e9
-    a.at = p.0
-    show_chat(mut a, a.chats_ever)
+    // what only showed it has done its part
+    if let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) {
+        a.tabs = a.tabs.take(p.0) + a.tabs.skip(p.0 + 1)
+        if a.at > p.0 || a.at >= a.tabs.len() { a.at = (a.at - 1).max(0) }
+    }
+    aside_to(mut a, a.chats_ever)
 }
 
 fn begin_chat(mut a: App, c: chat.Chat) {
@@ -5710,7 +5807,12 @@ fn say_in_chat(mut a: App, c: chat.Chat, text: Str) {
         begin_chat(mut a, c)
     }
     // what was said is seen, wherever one had read
-    a.tabs[a.at].read = 1.0e9
+    for i in 0..<a.tabs.len() {
+        if a.tabs[i].of == Chat(c.id) { a.tabs[i].read = 1.0e9 }
+    }
+    for i in 0..<a.aside_tab.len() {
+        if a.aside_tab[i].of == Chat(c.id) { a.aside_tab[i].read = 1.0e9 }
+    }
     keep_chat(mut a, c)
 }
 
@@ -5720,7 +5822,7 @@ fn chat_heard(mut a: App, n: Int, lines: Str) {
     for l in lines.lines() {
         let (news, back) = c.hear(l)
         if back != "" { a.asks.push(Session(n, Tell_(back))) }
-        let seen = a.tabs.get(a.at).map(|t| t.of) == Some(Chat(n))
+        let seen = chat_here(a).map(|c| c.id) == Some(n)
         let text = match news {
             Nothing => "",
             Ended => if seen { "" } else { "its turn has ended" },
@@ -5739,9 +5841,9 @@ fn chat_over(mut a: App, n: Int, how: Result[(), Str]) {
         c.take_back()
         keep_chat(mut a, c)
         go_to(mut a, Chat(n))
-        let asked = told("Do you trust the files in {base(c.at)}?", [("Yes, start Claude Code there", Trust(n, true)), ("No", Trust(n, false))], "{c.at}\nClaude Code reads them, and what the folder has set for it can start programs")
+        let asked = told("Do you trust the files in {base(c.at)}?", [("Yes, start Claude Code there", Trust(n, true)), ("No", Trust(n, false))], wrapped(a, c.at, aside_room(a) - 56.0).join("\n") + "\n" + wrapped(a, "Claude Code reads them, and what the folder has set for it can start programs", aside_room(a) - 56.0).join("\n"))
         // an Enter too many is no yes
-        a.over = Some({ asked with at: 1 })
+        a.aside_over = Some({ asked with at: 1 })
         return
     }
     c.ended(match how {
@@ -5754,7 +5856,7 @@ fn chat_over(mut a: App, n: Int, how: Result[(), Str]) {
 fn trust(mut a: App, n: Int, yes: Bool) {
     let Some(c) = chat_of(a, n) else { return }
     let mut c = c
-    a.over = None
+    a.aside_over = None
     if yes {
         a.trusted[c.at] = true
         say_in_chat(mut a, c, c.typed())
@@ -5783,10 +5885,335 @@ fn end_chat(mut a: App, n: Int) {
         a.asks.push(Session(n, Finish_))
     }
     a.chats = a.chats.filter(|c| c.id != n)
-    a.closed = a.closed.filter(|x| x != Chat(n))
-    if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Chat(n)) {
-        a.tabs = a.tabs.take(p.0) + a.tabs.skip(p.0 + 1)
-        if a.at > p.0 || a.at >= a.tabs.len() { a.at = (a.at - 1).max(0) }
+    if a.aside_tab.any(|t| t.of == Chat(n)) {
+        a.aside_tab = []
+        a.aside_over = None
+        // the one before it comes back, if there is one
+        match a.chats.last() {
+            Some(c) => aside_to(mut a, c.id),
+            None => {
+                a.aside = false
+                a.aside_keys = false
+            },
+        }
+    }
+}
+
+// ---------- the agent's view ----------
+//
+// It stands beside the code and has all of a tab's page: so for a moment the
+// app is that view alone, with its one tab, its own page and what stands over
+// it, and is what it was again after that. Places in it are from its left edge
+// and from under its head.
+
+fn aside_shown(a: App) -> Bool { a.aside && !a.aside_tab.is_empty() && a.name != "" && !a.inside }
+
+fn head() -> Float { 40.0 }
+
+// How much of the window it has.
+fn aside_room(a: App) -> Float {
+    if !aside_shown(a) { return 0.0 }
+    let most = greater(a.window.0 - 240.0, 240.0)
+    lesser(greater(a.aside_wide, 280.0), most)
+}
+
+// Whether what is typed goes there.
+fn aside_types(a: App) -> Bool { aside_shown(a) && a.aside_keys && !(a.over.map(|o| o.typing || o.title != "") ?? false) }
+
+// The parts of the window that scroll.
+enum Part { Middle, Beside, Below }
+
+// Which one the wheel turns: that under the pointer, or, as long as nobody said
+// where that is, the one with the keys. What asks something keeps it.
+fn turns(a: App) -> Part {
+    if a.over.map(|o| o.typing || o.title != "") ?? false { return Middle }
+    match a.wheel_at {
+        Some((x, _)) if aside_shown(a) && x >= a.window.0 - aside_room(a) => Beside,
+        Some((_, y)) if a.low && a.shell < a.shells.len() && y >= floor(a) => Below,
+        Some(_) => Middle,
+        None => if aside_types(a) { Beside } else if types_in_shell(a) { Below } else { Middle },
+    }
+}
+
+fn aside_focus(mut a: App) {
+    turn_to_shell(mut a, false)
+    a.aside_keys = true
+    if let Some(o) = a.over && o.title == "" { a.over = if o.picks { None } else { Some({ o with typing: false }) } }
+}
+
+// The session that it shows.
+fn chat_here(a: App) -> Option[chat.Chat] {
+    if a.inside { return shown_chat(a) }
+    if !a.aside { return None }
+    if let Some(Chat(n)) = a.aside_tab.first().map(|t| t.of) { chat_of(a, n) } else { None }
+}
+
+// What the app is around that view.
+struct Around {
+    tabs: List[Tab],
+    at: Int,
+    room: (Float, Float),
+    area: (Float, Float),
+    low: Bool,
+    talked: Paged,
+    page: sheet.Sheet,
+    over: Option[Over],
+    keys: Bool,
+    shelves: Map[Str, shelf.Shelf],
+}
+
+fn into_pane(mut a: App) -> Around {
+    let was = Around { tabs: a.tabs, at: a.at, room: a.room, area: a.area, low: a.low, talked: a.talked, page: a.sheet, over: a.over, keys: a.aside_keys, shelves: a.shelves }
+    let wide = aside_room(a)
+    a.aside_keys = aside_types(a)
+    a.tabs = a.aside_tab
+    a.aside_tab = []
+    a.sheet = a.aside_sheet
+    a.aside_sheet = sheet.blank()
+    a.over = a.aside_over
+    a.shelves = map()
+    a.at = 0
+    a.low = false
+    a.talked = Page
+    a.inside = true
+    a.room = (if wide > 0.0 { wide } else { a.aside_wide }, a.window.1 - head())
+    a.area = (a.room.0, a.room.1 - box_tall(a))
+    was
+}
+
+fn within_pane(mut a: App, f: fn(mut App)) {
+    if a.aside_tab.is_empty() { return }
+    let was = into_pane(mut a)
+    f(mut a)
+    a.aside_tab = a.tabs
+    a.aside_sheet = a.sheet
+    a.aside_over = a.over
+    a.inside = false
+    a.tabs = was.tabs
+    a.at = was.at
+    a.room = was.room
+    a.area = was.area
+    a.low = was.low
+    a.talked = was.talked
+    a.sheet = was.page
+    a.over = was.over
+    a.aside_keys = was.keys
+    a.shelves = was.shelves
+    let some = a.then
+    a.then = []
+    for m in some { act_on(mut a, m) }
+}
+
+// The app as that view, to look at.
+fn lifted(a: App) -> App {
+    let mut b = a
+    let _ = into_pane(mut b)
+    b
+}
+
+// What is pressed there by the numbers of the whole window, and back. Only
+// there are answers to an agent, which are over the others already.
+fn outer(id: Int) -> Int { if id >= replies() { id } else { id + 500_000_000 } }
+
+fn inner(id: Int) -> Int { if id >= replies() { id } else if id >= 500_000_000 { id - 500_000_000 } else { -1 } }
+
+fn aside_to(mut a: App, n: Int) {
+    if chat_of(a, n).is_none() { return }
+    if !a.aside_tab.any(|t| t.of == Chat(n)) {
+        leave_blank(mut a)
+        a.aside_tab = [new_tab(a, Chat(n))]
+        a.aside_over = None
+    }
+    a.aside = true
+    aside_focus(mut a)
+    show_chat(mut a, n)
+}
+
+// One in which nothing was said is no loss.
+fn leave_blank(mut a: App) {
+    let Some(t) = a.aside_tab.first() else { return }
+    if let Chat(n) = t.of { a.chats = a.chats.filter(|c| c.id != n || !c.is_blank() || c.typed().trim() != "") }
+}
+
+fn new_chat(mut a: App) {
+    if !a.helped || a.path == "" { return }
+    if let Some(c) = a.chats.find(|c| c.is_blank() && c.at == a.path) { return aside_to(mut a, c.id) }
+    a.chats_ever = a.chats_ever + 1
+    a.chats.push(chat.new(a.chats_ever, a.path))
+    aside_to(mut a, a.chats_ever)
+}
+
+// The sessions to go to: those held here, then the others of Claude Code.
+fn session_picks(a: App, q: Str) -> List[Choice] {
+    let one = |text: Str, note: Str, does: Msg| Choice { text: text, marked: [], note: note, does: Some(does) }
+    let now = chat_here(a).map(|c| c.id)
+    let mut out = a.chats.filter(|c| has(c.called(), q)).map(|c| one(c.called(), if Some(c.id) == now { "shown" } else if c.note() == "" { base(c.at) } else { c.note() }, Reveal(Chat(c.id))))
+    for x in a.agents {
+        if x.kind == agents.Kind.Claude && !holds(a, x) && has(x.title, q) {
+            out.push(one(x.title, "{base(x.at)}, {if x.ago == "now" { "now" } else { "{x.ago} ago" }}", if agents.deaf(x) == "" { Reply(x.kind, x.id) } else { Reveal(Talk(x.kind, x.id)) }))
+        }
+    }
+    if q == "" {
+        if a.lacks.contains(agents.Kind.Claude) { out.push(one("Look for earlier sessions…", "", Introduce(agents.Kind.Claude))) }
+        if let Some(c) = chat_here(a) && !c.is_blank() { out.push(one("End this session", "", EndChat(c.id))) }
+    }
+    if out.is_empty() { [Choice { text: "No such session", marked: [], note: "", does: None }] } else { out }
+}
+
+fn aside_hears(mut a: App, what: ui.Input) -> Bool {
+    if !aside_shown(a) { return false }
+    let edge = a.window.0 - aside_room(a)
+    match what {
+        ui.Down(x, _, _, _) if a.over.map(|o| o.title != "") ?? false => x >= edge,
+        ui.Down(x, _, _, _) if x >= edge - 4.0 && x < edge + 4.0 => {
+            a.drag = Rim
+            true
+        },
+        ui.Down(x, y, times, held) => {
+            if x < edge {
+                a.aside_keys = false
+                // what is there to pick from goes, a question stays
+                if let Some(o) = a.aside_over && o.title == "" { a.aside_over = None }
+                return false
+            }
+            aside_focus(mut a)
+            if y >= head() { within_pane(mut a, |mut p: App| pane_hears(mut p, ui.Down(x - edge, y - head(), times, held))) }
+            true
+        },
+        ui.Moved(x, _) if a.drag == Rim => {
+            a.aside_wide = lesser(greater(a.window.0 - x, 280.0), greater(a.window.0 - 240.0, 240.0))
+            true
+        },
+        ui.Up(..) if a.drag == Rim => {
+            a.drag = Nothing
+            true
+        },
+        ui.Wheel(..) if turns(a) == Beside => {
+            within_pane(mut a, |mut p: App| pane_hears(mut p, what))
+            true
+        },
+        ui.Edited(..) | ui.Pressed(..) if aside_types(a) => {
+            within_pane(mut a, |mut p: App| pane_hears(mut p, what))
+            true
+        },
+        _ => false,
+    }
+}
+
+fn pane_hears(mut a: App, what: ui.Input) {
+    if let Some(o) = a.over {
+        match what {
+            ui.Edited(text, from, to) => {
+                if text != o.text { ask_for(mut a, o.what, text) }
+                if let Some(p) = a.over { a.over = Some({ p with from: from, to: to }) }
+                return
+            },
+            ui.Pressed(k, held) => { return over_key(mut a, o, k, held.shift) },
+            ui.Down(x, y, _, _) => if over_down(mut a, o, x, y) { return },
+            _ => { return },
+        }
+    }
+    if box_hears(mut a, what) { return }
+    match what {
+        ui.Wheel(_, dy) => { a.tabs[0].read = a.tabs[0].read + dy },
+        ui.Down(x, y, _, _) => pane_down(mut a, x, y),
+        ui.Pressed(k, held) if ["Up", "Down", "PageUp", "PageDown", "Home", "End", " "].contains(k) => page_key(mut a, k, held),
+        _ => {},
+    }
+}
+
+// A file that is named there opens beside it, as it is in the agent's folder.
+fn pane_down(mut a: App, x: Float, y: Float) {
+    let t = a.tabs[0]
+    let (_, left, _) = sheet_box(a)
+    match a.sheet.page.hit(x - left, sheet_top(a, t) - above() + y) {
+        Some((layout.Web(url), _)) => {
+            a.asks.push(ToClipboard(url))
+            a.said = "Copied {url}"
+        },
+        Some((layout.Note(name, _), _)) if name != "" => {
+            let at = match t.of {
+                Talk(..) => agent_of(a, t.of).map(|x| x.at) ?? "",
+                _ => shown_chat(a).map(|c| c.at) ?? "",
+            }
+            let whole = if name.starts_with("/") { name } else { "{at}/{name}" }
+            if a.path != "" && whole.starts_with("{a.path}/") {
+                let path = whole.slice(a.path.len() + 1, whole.len())
+                // what changed in it is more to the point than all of it
+                a.then.push(if a.changed.any(|c| c.path == path) { Reveal(Work(path, false)) } else { Visit(path, -1, 0, 0) })
+            } else { a.said = "{name} is not in the folder that is open" }
+        },
+        _ => {},
+    }
+}
+
+fn heads() -> Int { 70 }
+
+// Under the field: how it goes about what it may do, and the button that sends.
+fn foot() -> Float { 32.0 }
+
+fn pane_shapes(a: App) -> List[ui.Shape] {
+    let (w, h) = a.room
+    let mut out = [ui.Box(0.0, -head(), w, h + head(), ui.Paper)]
+    if reads(a) { draw_sheet(a, a.tabs[0], mut out) } else {
+        let t = a.tabs[0]
+        out.push(ui.Words(w / 2.0, h * 0.35, if t.loaded { t.sections.first().map(|s| s.note) ?? "Nothing was said" } else { "Loading…" }, 13.0, ui.Around, ui.Faint))
+    }
+    out.push(ui.Box(0.0, -1.0, w, 1.0, ui.Sheer(ui.Grey, 0.3)))
+    draw_box(a, mut out)
+    if let Some(o) = a.over { draw_over(a, o, mut out) }
+    out.push(ui.Box(0.0, -head(), 1.0, h + head(), ui.Sheer(ui.Grey, 0.4)))
+    out
+}
+
+fn pane_controls(a: App) -> List[ui.Control] {
+    let w = a.room.0
+    let quiet = |id: Int, x: Float, wide: Float, icon: ui.Icon, text: Str| { ui.control(heads() + id, ui.Quiet, x, 8.0 - head(), wide, 24.0, text) with icon: Some(icon) }
+    let name = shortened(a, title(a, a.tabs[0].of), 13.0, w - 150.0)
+    let mut out = [
+        { quiet(0, 8.0, lesser(across(a, name, 13.0) + 40.0, w - 108.0), ui.Icon.Down, name) with both: true },
+        quiet(1, w - 92.0, 26.0, ui.Copies, "Open Changes"),
+        quiet(2, w - 64.0, 26.0, ui.Plus, "New Session"),
+        quiet(3, w - 36.0, 26.0, ui.Cross, "Close"),
+    ] + box_controls(a)
+    if let Some(c) = shown_chat(a) {
+        let y = a.area.1 + box_tall(a) - foot()
+        let way = chat.ways().find(|w| w.0 == c.way).map(|w| w.1) ?? "As Your Settings Say"
+        out.push({ ui.control(heads() + 4, ui.Quiet, 8.0, y, across(a, way, 13.0) + 40.0, 24.0, way) with icon: Some(ui.Icon.Down), both: true })
+        // one that works can be told more, or stopped
+        let stops = c.busy && c.typed() == ""
+        out.push({ ui.control(heads() + 5, if stops { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 24.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" } })
+    }
+    over_controls(a, mut out)
+    out.map(|c| { c with y: c.y + head() })
+}
+
+fn pane_pressed(mut a: App, id: Int) {
+    let had = a.over.map(|o| o.what)
+    if id >= picks() && id < replies() {
+        if let Some(o) = a.over { choose(mut a, o, id % 100) }
+        return
+    }
+    // a question waits for its answer
+    if a.over.map(|o| o.title != "") ?? false && id != heads() + 3 { return }
+    a.over = None
+    if id >= replies() {
+        if let Some(c) = shown_chat(a) { allow(mut a, c.id, id % 100) }
+        return
+    }
+    match id - heads() {
+        0 => if had != Some(Sessions) { ask_for(mut a, Sessions, "") },
+        1 => {
+            let at = if let Some(c) = shown_chat(a) { c.at } else { agent_of(a, a.tabs[0].of).map(|x| x.at) ?? "" }
+            if at != "" { act_on(mut a, ItsChanges(at)) }
+        },
+        2 => act_on(mut a, NewChat),
+        3 => act_on(mut a, NoAgent),
+        4 => if had != Some(Ways) { ask_for(mut a, Ways, "") },
+        5 => if let Some(c) = shown_chat(a) {
+            if c.typed().trim() != "" { let _ = box_key(mut a, c, "Enter", ui.held(false, false, false)) } else { act_on(mut a, StopChat) }
+        },
+        _ => {},
     }
 }
 
@@ -5796,17 +6223,37 @@ fn end_chat(mut a: App, n: Int) {
 fn box_parts(a: App, c: chat.Chat) -> (List[Str], List[Str], List[Str]) {
     let over = c.over.skip((c.over.len() - 5).max(0))
     let Some(w) = c.wishes.first() else { return ([], [], over) }
-    let room = ((a.room.0 - 40.0) / 7.2).to_int().max(20)
-    let all = w.title.chars()
-    let mut lines: List[Str] = []
-    let mut i = 0
-    while i < all.len() && lines.len() < 4 {
-        lines.push(all.skip(i).take(room).join(""))
-        i = i + room
-    }
     // the page has the whole of it
-    if i < all.len() { lines[3] = lines[3].chars().take(room - 1).join("") + "…" }
+    let mut lines = wrapped(a, w.title, a.room.0 - 40.0)
+    if lines.len() > 4 { lines = lines.take(3) + [lines[3] + "…"] }
     (lines, w.answers.map(|x| x.0), over)
+}
+
+// A text in lines that have room, broken at its spaces where it has some.
+fn wrapped(a: App, text: Str, room: Float) -> List[Str] {
+    let mut out: List[Str] = []
+    // as bold letters are, the widest there are here
+    let fits = |s: Str| across(a, s, 13.0) * 1.1 <= room
+    let mut now = ""
+    for w in text.split(" ") {
+        let next = if now == "" { w } else { "{now} {w}" }
+        if fits(next) {
+            now = next
+            continue
+        }
+        if now != "" { out.push(now) }
+        now = ""
+        if fits(w) { now = w } else {
+            for c in w.chars() {
+                if !fits(now + c) {
+                    out.push(now)
+                    now = ""
+                }
+                now = now + c
+            }
+        }
+    }
+    out + [now]
 }
 
 fn box_row() -> Float { 22.0 }
@@ -5819,7 +6266,7 @@ fn answer_wide(a: App, i: Int, text: Str) -> Float { lesser(greater(across(a, "{
 fn box_tall(a: App) -> Float {
     let Some(c) = shown_chat(a) else { return 0.0 }
     let (asked, answers, over) = box_parts(a, c)
-    (asked.len() + over.len()).to_float() * box_row() + answers.len().to_float() * answer_row() + 44.0 + if asked.is_empty() { 0.0 } else { 6.0 }
+    (asked.len() + over.len()).to_float() * box_row() + answers.len().to_float() * answer_row() + 44.0 + foot() + if asked.is_empty() { 0.0 } else { 6.0 }
 }
 
 fn draw_box(a: App, mut out: List[ui.Shape]) {
@@ -5852,8 +6299,8 @@ fn box_controls(a: App) -> List[ui.Control] {
         let (i, text) = p
         ui.control(mine + i, if i == c.pick { ui.Main } else { ui.Push }, 16.0, top + i.to_float() * answer_row() + 2.0, answer_wide(a, i, text), answer_row() - 4.0, "{i + 1}.  {text}")
     })
-    if types_in_shell(a) || a.over.is_some() {
-        out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0, a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
+    if !a.aside_keys || a.over.is_some() {
+        out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
     }
     out
 }
@@ -5863,7 +6310,7 @@ fn talk_hint() -> Str { "Message Claude Code" }
 fn box_field(a: App) -> Option[ui.Edit] {
     let c = shown_chat(a)?
     let takes = ["Enter", "Escape", "Tab", "Up", "Down", "PageUp", "PageDown"] + if c.over.len() > 0 && c.from == 0 && c.to == 0 { ["Backspace"] } else { [] }
-    Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0, a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { talk_hint() } else { "" }, takes: takes })
+    Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { talk_hint() } else { "" }, takes: takes })
 }
 
 // Takes what is for the field and the answers; false for anything else.
@@ -5943,7 +6390,7 @@ fn box_key(mut a: App, c: chat.Chat, k: Str, held: ui.Held) -> Bool {
 fn drop_in(mut a: App, text: Str) {
     let Some((before, some)) = a.dropped.first() else { return }
     a.dropped = a.dropped.skip(1)
-    let Some(c) = shown_chat(a) else { return }
+    let Some(c) = chat_here(a) else { return }
     let bare = |s: Str| s.replace("\r", "").replace("\n", "").replace(" ", "").replace("\t", "").replace("\u{2028}", "")
     if !text.contains("\n") && !text.contains("\r") || bare(text) != bare(some) || !c.text.starts_with(before + some) { return }
     let mut c = c
@@ -5977,6 +6424,7 @@ fn shell_size(a: App) -> (Int, Int) {
 // Gives the text what the terminals leave, and tells those of their size.
 fn fit(mut a: App) {
     if a.fonts.is_none() { a.fonts = Some(fonts.load()) }
+    a.room = (a.window.0 - aside_room(a), a.window.1 - bar())
     a.area = (a.room.0, floor(a) - box_tall(a))
     if !a.low { return }
     let (columns, rows) = shell_size(a)
@@ -5996,6 +6444,7 @@ fn prepare_shells(mut a: App) {
 
 // Gives the terminal the keys, or the text.
 fn turn_to_shell(mut a: App, yes: Bool) {
+    if yes { a.aside_keys = false }
     if a.typing == yes { return }
     a.typing = yes
     a.maybe = ""
@@ -6261,8 +6710,7 @@ fn shell_hears(mut a: App, what: ui.Input) -> Bool {
             a.drag = Nothing
             true
         },
-        // the wheel does not say where it is: it goes with the keys
-        ui.Wheel(_, dy) if types_in_shell(a) => {
+        ui.Wheel(_, dy) if turns(a) == Below => {
             a.wheel = a.wheel + dy / shell.tall(a.size)
             let lines = a.wheel.to_int()
             a.wheel = a.wheel - lines.to_float()
@@ -6338,7 +6786,7 @@ fn lists(a: App, text: Str) -> Bool { places(a).any(|p| "{p.0}".contains("\"{tex
 test "folders that were opened before are there to open again" {
     let mut t = ui.start(first(), view, step)
     assert_eq(lines(t.state).len(), 0)
-    t.tell(Before_(["/Users/me/src/limen-code", "/srv/data"]))
+    t.tell(Before_(["/Users/me/src/limen-code", "/Users/me/.claude", "/srv/data"]))
     assert(lists(t.state, "limen-code"))
     assert(lists(t.state, "~/src"))
     assert(t.choose("data"))
@@ -7679,7 +8127,10 @@ test "a terminal scrolls, grows, and passes the pointer on" {
     assert(!types_in_shell(t.state) && field(t.state).is_some())
 }
 
-fn page_text(a: App) -> Str { a.tabs[a.at].sections.first().map(|s| s.new.lines.join("\n")) ?? "" }
+// What the agent's view shows.
+fn page_text(a: App) -> Str { a.aside_tab.first().flat_map(|t| t.sections.first()).map(|s| s.new.lines.join("\n")) ?? "" }
+
+fn aside_of(a: App) -> Option[Target] { a.aside_tab.first().map(|t| t.of) }
 
 fn enters(mut t: ui.Trial[App, Msg], s: Str) {
     hears(mut t, ui.Edited(s, s.len(), s.len()))
@@ -7716,10 +8167,10 @@ test "a session of Claude Code is held here" {
         Session(1, Tell_(s)) => s.contains(`"text":"Fix it"`),
         _ => false,
     })
-    assert_eq(box_field(t.state).map(|f| f.text), Some(""))
+    assert_eq(field(t.state).map(|f| f.text), Some(""))
     // the folder is asked about, and what was said is not lost
     t.tell(ChatOver(1, Err("This folder is not trusted yet")))
-    assert(t.state.over.map(|o| o.title.starts_with("Do you trust the files in demo?")) ?? false)
+    assert(t.state.aside_over.map(|o| o.title.starts_with("Do you trust the files in demo?")) ?? false)
     assert_eq((t.state.chats[0].busy, t.state.chats[0].typed()), (false, "Fix it"))
     let n = t.state.asks.len()
     t.tell(Trust(1, true))
@@ -7727,7 +8178,7 @@ test "a session of Claude Code is held here" {
         Some(Session(1, Begin(b))) => b.trusted,
         _ => false,
     })
-    assert(t.state.over.is_none())
+    assert(t.state.aside_over.is_none())
     t.tell(Heard(1, `{"type":"system","subtype":"init","session_id":"s1","permissionMode":"default"}` + "\n" + `{"type":"assistant","message":{"content":[{"type":"text","text":"I look"}]}}`))
     assert(page_text(t.state).contains("I look"))
     // it asks: Enter alone allows nothing
@@ -7747,7 +8198,7 @@ test "a session of Claude Code is held here" {
     // a click on the last answer, and one more there that comes too late
     t.tell(Heard(1, wants("r2", "rm") + "\n" + wants("r3", "mv")))
     let n = t.state.asks.len()
-    let last = box_controls(t.state).last().map(|c| c.id) ?? 0
+    let last = controls(t.state).filter(|c| c.id >= replies()).last().map(|c| c.id) ?? 0
     hears(mut t, ui.Clicked(last))
     hears(mut t, ui.Clicked(last))
     assert_eq(sent(t, n).len(), 1)
@@ -7769,7 +8220,7 @@ test "a session of Claude Code is held here" {
     })
     t.tell(Heard(1, `{"type":"result","subtype":"error_during_execution","is_error":true}`))
     enters(mut t, "again")
-    t.tell(Visit("b.yaml", -1, 0, 0))
+    t.tell(NoAgent)
     let n = t.state.asks.len()
     t.tell(Heard(1, `{"type":"result","subtype":"success","is_error":false,"result":"done"}`))
     assert_eq(t.state.asks.skip(n), [Notify("Claude Code waits in demo", "Fix it: its turn has ended")])
@@ -7782,7 +8233,7 @@ test "a session of Claude Code is held here" {
         _ => false,
     }).len(), 1)
     t.tell(Reveal(Talk(agents.Kind.Claude, "s1")))
-    assert_eq(t.state.tabs[t.state.at].of, Chat(1))
+    assert_eq(aside_of(t.state), Some(Chat(1)))
     // its program ends, and the next word begins it again
     t.tell(ChatOver(1, Ok(())))
     let n = t.state.asks.len()
@@ -7793,13 +8244,13 @@ test "a session of Claude Code is held here" {
     })
     // it stays in another folder, and is gone once it is ended
     t.tell(Opened("other", true))
-    assert(t.state.tabs.any(|x| x.of == Chat(1)) && t.state.chats.len() == 1)
+    assert(aside_of(t.state) == Some(Chat(1)) && t.state.chats.len() == 1)
     t.tell(EndChat(1))
     assert(match t.state.asks.last() {
         Some(Session(1, Finish_)) => true,
         _ => false,
     })
-    assert(t.state.chats.is_empty() && !t.state.tabs.any(|x| x.of == Chat(1)))
+    assert(t.state.chats.is_empty() && !aside_shown(t.state))
 }
 
 test "a session of Claude Code goes on here" {
@@ -7810,9 +8261,9 @@ test "a session of Claude Code goes on here" {
     let of = Talk(agents.Kind.Claude, "s1")
     // from the list: what was said is read first
     t.tell(Reply(agents.Kind.Claude, "s1"))
-    assert_eq(t.state.tabs[t.state.at].of, of)
+    assert_eq(aside_of(t.state), Some(of))
     t.tell(Loaded(of, [], [doc.whole("Claude Code.md", "# Fix it\n\nearlier words\n".to_bytes())]))
-    assert_eq(t.state.tabs[t.state.at].of, Chat(1))
+    assert_eq(aside_of(t.state), Some(Chat(1)))
     assert(page_text(t.state).contains("earlier words") && page_text(t.state).contains("a copy of it goes on here"))
     enters(mut t, "go on")
     assert(t.state.asks.any(|x| match x {
@@ -7831,12 +8282,12 @@ test "several lines in a session's field" {
     t.tell(Helped(true))
     t.state.path = "/r/demo"
     t.tell(NewChat)
-    let tall = t.state.area.1
+    let tall = lifted(t.state).area.1
     let press = |mut t: ui.Trial[App, Msg], k: Str, shift: Bool| hears(mut t, ui.Pressed(k, { no_keys() with shift: shift }))
     hears(mut t, ui.Edited("one", 3, 3))
     t.tell(Pasted("something else"))
     press(mut t, "Enter", true)
-    assert(t.state.area.1 < tall)
+    assert(lifted(t.state).area.1 < tall)
     // a paste of two lines, which the field has made one of
     hears(mut t, ui.Edited("two three", 9, 9))
     assert_eq(t.state.asks.last(), Some(Paste))
@@ -7852,7 +8303,111 @@ test "several lines in a session's field" {
         Session(1, Tell_(s)) => s.contains(`one\ntwothree`),
         _ => false,
     }))
-    assert_eq(t.state.area.1, tall)
+    assert_eq(lifted(t.state).area.1, tall)
+}
+
+test "the wheel turns the part under the pointer" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(At("/r/demo"))
+    hears(mut t, ui.Sized(1200.0, 700.0))
+    assert(t.click("Agent"))
+    assert(turns(t.state) == Beside)
+    hears(mut t, ui.WheelAt(300.0, 100.0))
+    assert(turns(t.state) == Middle && aside_types(t.state))
+    t.tell(NewTerminal)
+    assert(turns(t.state) == Middle)
+    hears(mut t, ui.WheelAt(300.0, 690.0))
+    assert(turns(t.state) == Below)
+    hears(mut t, ui.WheelAt(1000.0, 690.0))
+    assert(turns(t.state) == Beside)
+    // what is picked from has it, wherever the pointer is
+    t.tell(ToAgent)
+    t.state.over = Some(question("Sure?", [("Yes", All([]))]))
+    assert(turns(t.state) == Middle)
+}
+
+test "the agent's view stands beside the code" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(At("/r/demo"))
+    hears(mut t, ui.Sized(1200.0, 700.0))
+    t.tell(Visit("src/a.go", -1, 0, 0))
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.live("src/a.go", "src/a.go", "", "one\ntwo\n".to_bytes(), "one\ntwo\n".to_bytes())]))
+    let wide = t.state.room.0
+    assert(t.click("Agent"))
+    // it takes its room from the code, and has the keys
+    assert_eq((t.state.room.0, aside_room(t.state)), (780.0, 420.0))
+    assert(field(t.state).map(|f| f.x > 780.0 && f.y > 600.0) ?? false)
+    assert(!t.menu("Paste") && !t.menu("Select All"))
+    hears(mut t, ui.Edited("Fix it", 6, 6))
+    assert_eq((t.state.chats[0].text, written(t.state)), ("Fix it", "one|two|"))
+    // a press in the code brings them there, and one in the view back
+    hears(mut t, ui.Down(300.0, 100.0, 1, no_keys()))
+    hears(mut t, ui.Up(300.0, 100.0))
+    assert(field(t.state).is_none())
+    hears(mut t, ui.Pressed("Home", no_keys()))
+    hears(mut t, ui.Pressed("x", no_keys()))
+    assert(written(t.state).contains("x") && t.state.chats[0].text == "Fix it")
+    let of = |a: App, text: Str| controls(a).find(|c| c.text == text).map(|c| c.id) ?? 0
+    // the button sends as Enter does
+    hears(mut t, ui.Clicked(of(t.state, "Send")))
+    assert(t.state.chats[0].busy && aside_types(t.state))
+    assert(controls(t.state).any(|c| c.text == "Stop" && !c.off))
+    t.tell(Heard(1, `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"Edit","input":{"file_path":"/r/demo/b.yaml","old_string":"1","new_string":"2"}}]}}`))
+    // the file of a change opens beside it
+    let link = {
+        let p = lifted(t.state)
+        let mut at = (0.0, 0.0)
+        for s in p.sheet.page.slabs {
+            for h in s.slab.hits { at = (sheet_box(p).1 + h.x + 2.0, s.y + h.y + 2.0 + above() - sheet_top(p, p.tabs[0])) }
+        }
+        at
+    }
+    hears(mut t, ui.Down(780.0 + link.0, link.1 + head(), 1, no_keys()))
+    assert_eq(t.state.tabs[t.state.at].of, Work("b.yaml", false))
+    assert(aside_shown(t.state) && !aside_types(t.state))
+    // also where nothing was open yet
+    t.state.drafts = map()
+    t.tell(CloseAll)
+    hears(mut t, ui.Down(700.0 + 80.0 + link.0, link.1 + head(), 1, no_keys()))
+    assert_eq(t.state.tabs.map(|x| x.of), [Work("b.yaml", false)])
+    // how it goes about it, from a list that opens there
+    hears(mut t, ui.Clicked(of(t.state, "As Your Settings Say")))
+    assert(t.state.aside_over.is_some() && t.state.over.is_none())
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((t.state.chats[0].way, t.state.aside_over.is_none()), ("acceptEdits", true))
+    // another beside it, and back by the list of them
+    hears(mut t, ui.Clicked(of(t.state, "New Session")))
+    assert_eq(aside_of(t.state), Some(Chat(2)))
+    hears(mut t, ui.Clicked(outer(heads())))
+    hears(mut t, ui.Edited("fix", 3, 3))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((aside_of(t.state), t.state.chats.len()), (Some(Chat(1)), 1))
+    // its edge is drawn, and it goes
+    hears(mut t, ui.Down(780.0, 300.0, 1, no_keys()))
+    hears(mut t, ui.Moved(700.0, 300.0))
+    hears(mut t, ui.Up(700.0, 300.0))
+    assert_eq(t.state.room.0, 700.0)
+    hears(mut t, ui.Clicked(of(t.state, "Close")))
+    assert_eq((t.state.room.0, t.state.chats.len()), (wide, 1))
+    // the key brings it back as it was
+    assert(t.menu("Agent View") && t.state.room.0 == 700.0 && aside_of(t.state) == Some(Chat(1)))
+    assert(t.menu("Agent View") && !aside_shown(t.state))
+}
+
+test "a line of the sidebar that leads nowhere can be pressed again" {
+    let mut t = opened()
+    t.tell(Show(Side.Agents))
+    let press = |a: App| Go(a.list.with_index().find(|p| "{p.1.0}".contains("\"Codex")).map(|p| p.0) ?? -1)
+    t.tell(press(t.state))
+    let n = t.state.nudges
+    assert(t.state.nudged)
+    t.tell(press(t.state))
+    assert(t.state.nudged && t.state.nudges == n + 1)
+    t.tell(Query(""))
+    assert(!t.state.nudged)
 }
 
 // With two files that changed, and the first one shown: two changes in it, of
