@@ -105,6 +105,7 @@ pub fn stand_in(c: ui.Control, mut out: List[ui.Shape]) {
                 Some(ui.Plus) => sign(Plus, x, y, 4.5, ink, mut out),
                 Some(ui.Icon.Down) => sign(Down, x, y, 4.5, ink, mut out),
                 Some(ui.Icon.Up) => sign(Up, x, y, 4.5, ink, mut out),
+                Some(ui.Letters(s)) => out.push(ui.Words(x, y, s, 11.0, ui.Around, ink)),
                 Some(ui.Cross) => sign(Cross, x, y, 4.0, ink, mut out),
                 _ => out.push(ui.Within(c.x, c.y, c.width, c.height, [ui.Words(x, y, c.text, if c.style == ui.Tab { 12.0 } else { 11.0 }, ui.Around, ink)])),
             }

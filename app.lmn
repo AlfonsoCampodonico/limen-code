@@ -2733,7 +2733,7 @@ fn over_controls(a: App, mut out: List[ui.Control]) {
     } else if !o.picks {
         let second = o.typing && o.swap.map(|s| s.typing) == Some(true)
         if !o.typing || second { out.push({ ui.control(finds(), ui.Unfocused, left + 8.0, top + 8.0, wide - beside_field(), 24.0, o.text) with hint: "Find" }) }
-        out.push({ quiet(finds() + 4, left + wide - 108.0, top + 9.0, 26.0, 22.0, "Aa") with on: a.exact })
+        out.push({ quiet(finds() + 4, left + wide - 108.0, top + 9.0, 26.0, 22.0, "Match Case") with icon: Some(ui.Letters("Aa")), on: a.exact })
         if let Some(s) = o.swap {
             if !second { out.push({ ui.control(finds() + 5, ui.Unfocused, left + 8.0, top + 40.0, wide - beside_field(), 24.0, s.text) with hint: "Replace with" }) }
             let none = o.text == "" || !a.matches.any(|m| is_free(a, m))
