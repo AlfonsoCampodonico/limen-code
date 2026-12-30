@@ -54,6 +54,9 @@ pub struct App {
     doing: Str,
     // its worktrees and submodules
     near: List[git.Near],
+    // the files that are open and where in each the caret was, and which one is
+    // shown, as they were last kept for the next time
+    stood: (List[(Str, Int)], Int),
     // the sidebar's part and the file to be at again in the folder that opens
     entering: Option[(Side, Str)],
     head: git.Head,
@@ -507,6 +510,8 @@ pub enum Ask {
     // folder's path ends in a slash
     Move(Str, Str),
     Remove(Str),
+    // the files that are to be open the next time
+    Stand(List[(Str, Int)], Int),
     // to the index and back
     Stage(List[git.Change]),
     Unstage(List[git.Change]),
@@ -777,6 +782,8 @@ pub enum Msg {
     ToRemove(Str),
     RemoveIt(Str),
     Removed(Str),
+    // which files were open the last time, where in each, and the one shown
+    Stood(List[(Str, Int)], Int),
     // a commit's first letters and its title
     Committed(Str, Str),
     Nameless(Commit),
@@ -818,6 +825,7 @@ pub fn first() -> App {
         branches: [],
         doing: "",
         near: [],
+        stood: ([], -1),
         entering: None,
         head: git.Head { branch: "", commit: "" },
         staged: [],
@@ -5002,6 +5010,43 @@ fn is_talk(of: Target) -> Bool {
     }
 }
 
+// Which files are open, and the line of each that the caret is in.
+fn standing_at(a: App) -> (List[(Str, Int)], Int) {
+    let mut out: List[(Str, Int)] = []
+    let mut at = -1
+    for (i, t) in a.tabs.with_index() {
+        let Plain(path) = t.of else { continue }
+        if i == a.at { at = out.len() }
+        let line = if let Some(w) = t.wanted { w.0 } else { t.selected.flat_map(|s| t.rows.line(t.sections, s.to.0, false)).map(|l| l.at) ?? 0 }
+        out.push((path, line))
+    }
+    (out, at)
+}
+
+// Has them kept when others are open, and now and then where they are.
+fn keep_standing(mut a: App, now_and_then: Bool) {
+    if !a.is_repo || a.entering.is_some() { return }
+    let now = standing_at(a)
+    if now == a.stood || !now_and_then && now.1 == a.stood.1 && now.0.map(|f| f.0) == a.stood.0.map(|f| f.0) { return }
+    a.stood = now
+    // before the rest, which has the last word
+    a.asks = [Stand(now.0, now.1)] + a.asks
+}
+
+// Opens the files that were open the last time, unless there is more to see.
+fn stand_again(mut a: App, files: List[(Str, Int)], at: Int) {
+    if a.entering.is_some() || a.seeking || !a.tabs.all(|t| is_talk(t.of)) { return }
+    let mut shown = ""
+    for (i, (path, line)) in files.take(20).with_index() {
+        if !is_there(a, path) || is_module(a, path).is_some() { continue }
+        go_to(mut a, Plain(path))
+        a.tabs[a.at].kept = true
+        a.tabs[a.at].wanted = Some((line, 0, 0))
+        if i == at || shown == "" { shown = path }
+    }
+    if let Some(p) = a.tabs.with_index().find(|p| p.1.of == Plain(shown)) { a.at = p.0 }
+}
+
 // To what an agent changed, now that its folder is open.
 fn reveal(mut a: App) {
     if !a.reveal { return }
@@ -5125,7 +5170,15 @@ pub fn step(mut a: App, m: Msg) {
     }
     act_on(mut a, m)
     let now = a.tabs.get(a.at).map(|t| t.of)
-    if now != was { unfold_to(mut a) }
+    if now != was {
+        unfold_to(mut a)
+        // one that was read while another was shown goes to its place now
+        if let Some(t) = a.tabs.get(a.at) && t.loaded && t.land.is_none() && let Some(place) = t.wanted {
+            a.tabs[a.at].wanted = None
+            go_wanted(mut a, place)
+        }
+    }
+    keep_standing(mut a, if let Now(_) = m { true } else { false })
     // what only moves the text leaves the sidebar as it is
     let still = match m {
         In(_) => now == was && a.tabs.len() == tabs,
@@ -5153,6 +5206,9 @@ fn put_together(mut a: App) {
     a.dim = map(more.map(|p| (p, true)))
     a.shown = if more.is_empty() { a.files } else { joined(a.files, a.dim.keys().sort()) }
 }
+
+// Whether a folder is one that agents keep their sessions in.
+pub fn is_agents(path: Str) -> Bool { agents.every().any(|k| path.ends_with(agents.home(k).replace("~", ""))) }
 
 // Two lists that are sorted as one, and what is in both only once.
 fn joined(a: List[Str], b: List[Str]) -> List[Str] {
@@ -5392,7 +5448,7 @@ fn act_on(mut a: App, m: Msg) {
             a.asks.push(AskAgain(path))
         },
         // those where agents keep their sessions are no projects
-        Before_(some) => { a.before = some.filter(|p| !agents.every().any(|k| p.ends_with(agents.home(k).replace("~", "")))) },
+        Before_(some) => { a.before = some.filter(|p| !is_agents(p)) },
         ForgetBefore => a.asks.push(ForgetAll),
         // what went wrong before is not about this
         Question(title, all) => {
@@ -5741,6 +5797,7 @@ fn act_on(mut a: App, m: Msg) {
         ToRemove(path) => { a.over = Some(ask_to_remove(a, path)) },
         RemoveIt(path) => a.asks.push(Remove(path)),
         Removed(path) => removed(mut a, path),
+        Stood(files, at) => stand_again(mut a, files, at),
         Created(path) => {
             visit(mut a, path, None)
             if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
@@ -7311,6 +7368,26 @@ test "ignored files are there too, and are looked into when they are unfolded" {
     // but they are in no search
     assert(t.enter("Filter files", "env"))
     assert(!lists(t.state, ".env"))
+}
+
+test "the files that were open are open again" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    t.tell(Stood([("src/a.go", 0), ("gone.go", 3), ("b.yaml", 2)], 2))
+    assert_eq((t.state.tabs.map(|t| t.of), t.state.at), ([Plain("src/a.go"), Plain("b.yaml")], 1))
+    assert_eq(t.state.asks.first(), Some(Stand([("src/a.go", 0), ("b.yaml", 2)], 1)))
+    let text = "a\nb\nc\nd\n".to_bytes()
+    t.tell(Loaded(Plain("b.yaml"), [], [doc.live("b.yaml", "b.yaml", "", text, text)]))
+    assert_eq(standing_at(t.state), ([("src/a.go", 0), ("b.yaml", 2)], 1))
+    // where the caret is is only kept now and then
+    let n = t.state.asks.len()
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    assert_eq(t.state.asks.len(), n)
+    t.tell(Now(60))
+    assert_eq(t.state.asks.first(), Some(Stand([("src/a.go", 0), ("b.yaml", 3)], 1)))
+    // and what the user opened first stays in front
+    t.tell(Stood([("src/deep/c.go", 0)], 0))
+    assert_eq(t.state.tabs.len(), 2)
 }
 
 test "quick open goes to a file and a line, and the palette runs a command" {

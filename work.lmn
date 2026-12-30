@@ -271,6 +271,51 @@ fn jot(d: Desk, r: git.Repo, n: Int, notes: List[pulls.Note]) -> Result[(), Str]
     w.shared.write(notes_at(n), json.stringify(pulls.notes_to(notes))).map_error(bad)
 }
 
+// Where a worktree keeps which files are open, and the repository which of its
+// worktrees was the last one: in git's folders, as those are no commit's.
+fn open_at() -> Str { "limen-code/open.json" }
+fn last_at() -> Str { "limen-code/last" }
+
+// Writes a small file there, if it is another by now. What can't be kept is no
+// trouble: the next start is as one always was.
+fn keep_small(fs: Fs, path: Str, text: Str) {
+    if fs.read(path) == Ok(text) || !fs.is_dir("limen-code") && fs.make_dir("limen-code").is_err() { return }
+    let _ = fs.write(path, text)
+}
+
+fn stand(d: Desk, files: List[(Str, Int)], at: Int) {
+    let Some(Ok(w)) = d.repo.map(|r| r.place(d.held, "")) else { return }
+    let all = files.map(|f| json.Value.Obj([json.field("path", json.Value.Str(f.0)), json.field("line", json.Value.Int(f.1))]))
+    keep_small(w.git, open_at(), json.stringify(json.Value.Obj([json.field("files", json.Value.Arr(all)), json.field("at", json.Value.Int(at))])))
+}
+
+// Tells which files were open here, and keeps that this is the last worktree.
+fn stood(d: Desk, inbox: Chan[app.Msg]) {
+    let Some(Ok(w)) = d.repo.map(|r| r.place(d.held, "")) else { return }
+    keep_small(w.shared, last_at(), d.at)
+    let Ok(s) = w.git.read(open_at()) else { return }
+    let Ok(v) = json.parse(s) else { return }
+    let files = (v.get("files").flat_map(|x| x.as_list()) ?? []).map(|f| (f.get("path").flat_map(|x| x.as_str()) ?? "", f.get("line").flat_map(|x| x.as_int()) ?? 0))
+    if files.len() > 0 { inbox.send(app.Msg.Stood(files, v.get("at").flat_map(|x| x.as_int()) ?? 0)) }
+}
+
+// Opens the folder that was open the last time, and in it the worktree. One
+// that is gone is no trouble: there is the start screen then.
+fn again(desk: Ui, clock: Clock, mut held: ground.Ground, inbox: Chan[app.Msg]) -> Option[Desk] {
+    // the folders of agents are picked too, but not to be looked at
+    let path = (ui.recent_folders(desk) ?? []).find(|p| !app.is_agents(p))?
+    let f = ui.open_recent(desk, path).ok()?
+    held = held.with(f.path, f.fs)
+    let (at, fs) = last_tree(f.fs, f.path, held)
+    open(fs, at, clock, held, inbox)
+}
+
+// The worktree that was open last of the repository in a folder.
+fn last_tree(fs: Fs, at: Str, held: ground.Ground) -> (Str, Fs) {
+    if let Ok(Here(r)) = git.open(fs.read_only(), at, held) && let Ok(last) = r.shared().read(last_at()) && last != at && let Some(to) = held.reach(last) && to.exists(".git") { return (last, to) }
+    (at, fs)
+}
+
 // Looks a little further for who wrote the lines, and says whether there is
 // more to look at.
 pub fn look_back(mut d: Desk, inbox: Chan[app.Msg]) -> Bool {
@@ -470,6 +515,9 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     if let Some((at, fs)) = here {
         held = held.with(at, fs)
         on = open(fs, at, clock, held, inbox)
+    } else {
+        on = again(desk, clock, mut held, inbox)
+        tell_before(desk, inbox)
     }
     let mut ears = ears(homes)
     let mut waiting: List[app.Ask] = []
@@ -911,6 +959,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
     if away != "" { inbox.send(app.Msg.Away(away)) }
     if trouble != "" { inbox.send(app.Msg.Trouble(trouble)) }
     if let Err(e) = answer(mut d, app.Ask.Look, inbox) { inbox.send(app.Msg.Trouble(e)) }
+    stood(d, inbox)
     Some(d)
 }
 
@@ -1034,6 +1083,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             create(d, path)?
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
+            return Ok(())
+        },
+        Stand(files, at) => {
+            stand(d, files, at)
             return Ok(())
         },
         Move(from, to) => {
@@ -1432,6 +1485,27 @@ test "files and folders are renamed and deleted, and nothing else is" (fs: virtu
     assert(fs.exists("sub/.git/HEAD") && fs.exists("tree/.git"))
     assert_eq(answer(mut d, app.Ask.Remove("n/m/"), inbox), Ok(()))
     assert_eq((fs.exists("n/m"), fs.exists("n"), fs.exists("C")), (false, true, true))
+}
+
+test "what was open is kept in git's folder, for each worktree, and which of those was the last" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for dir in ["main", "main/.git", "main/.git/objects", "main/.git/refs", "main/.git/worktrees", "main/.git/worktrees/side", "side"] { assert(fs.make_dir(dir).is_ok()) }
+    for (path, text) in [("main/.git/HEAD", "ref: refs/heads/main\n"), ("main/a.txt", "a"), ("side/.git", "gitdir: /x/main/.git/worktrees/side\n"), ("main/.git/worktrees/side/HEAD", "ref: refs/heads/side\n"), ("main/.git/worktrees/side/commondir", "../..\n"), ("main/.git/worktrees/side/gitdir", "/x/side/.git\n")] { assert(fs.write(path, text).is_ok()) }
+    let held = ground.none().with("/x", fs)
+    let Some(d) = open(fs.under("main"), "/x/main", clock, held, inbox) else { panic("not open") }
+    let mut d = d
+    let stood = |all: List[app.Msg]| all.filter(|m| if let Stood(..) = m { true } else { false })
+    assert_eq(stood(heard(inbox)), [])
+    assert_eq(answer(mut d, app.Ask.Stand([("a.txt", 7)], 0), inbox), Ok(()))
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
+    assert(open(fs.under("side"), "/x/side", clock, held, inbox).is_some())
+    assert_eq(stood(heard(inbox)), [])
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/side")
+    // one that was removed is not gone to
+    assert(fs.remove("side/.git").is_ok())
+    assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
+    assert(open(fs.under("main"), "/x/main", clock, held, inbox).is_some())
+    assert_eq(stood(heard(inbox)), [app.Msg.Stood([("a.txt", 7)], 0)])
 }
 
 test "ignored files are told of, and what is in their folders when that is asked for" (fs: virtual Fs, clock: virtual Clock) {
