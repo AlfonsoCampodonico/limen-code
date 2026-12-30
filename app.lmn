@@ -5812,7 +5812,7 @@ fn put_together(mut a: App) {
 }
 
 // Whether a folder is one that agents keep their sessions in.
-pub fn is_agents(path: Str) -> Bool { agents.every().any(|k| path.ends_with(agents.home(k).replace("~", ""))) }
+pub fn is_agents(path: Str) -> Bool { agents.whose(path).is_some() }
 
 // Two lists that are sorted as one, and what is in both only once.
 fn joined(a: List[Str], b: List[Str]) -> List[Str] {

@@ -97,6 +97,9 @@ pub fn home(k: Kind) -> Str {
     }
 }
 
+// Whose folder that is, by where it is.
+pub fn whose(path: Str) -> Option[Kind] { every().find(|k| path.ends_with(home(k).slice(1, home(k).len()))) }
+
 pub fn has(self: Homes, k: Kind) -> Bool {
     match k {
         Claude => self.projects.is_some(),
@@ -791,4 +794,10 @@ test "OpenCode" (fs: virtual Fs) {
     assert_eq(h.look(now).map(|a| (a.id, a.title, a.at, a.state, a.doing)), [("ses_2", "Working one", "/w/two", Working, "bash: make"), ("ses_1", "Done one", "/w/one", Waiting, "")])
     let Ok(page) = h.talk(h.look(now)[1]) else { panic("no page") }
     assert(page.contains("> Make it\n\n**Change to** [`a.txt`](a.txt)\n\n```diff\n+one\n```\n\n**Change to** [`b.txt`](b.txt)\n\n```diff\n@@ -1 +1 @@\n-x\n+y\n```\n\nThere it is.\n"))
+}
+
+test "an agent's folder is known by where it is" {
+    assert_eq(whose("/Users/me/.claude"), Some(Kind.Claude))
+    assert_eq(whose("/home/me/.local/share/opencode"), Some(OpenCode))
+    assert(whose("/Users/me/src/claude").is_none() && whose("/Users/me/my.claude").is_none() && whose("/Users/me/.claude/projects").is_none())
 }

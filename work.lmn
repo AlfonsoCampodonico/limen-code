@@ -648,6 +648,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
         tell_before(desk, inbox)
     }
     let mut ears = ears(homes)
+    recall(desk, mut ears)
     let mut waiting: List[app.Ask] = []
     let mut pause = 1500ms
     // whether other programs can be started, and what came of git's jobs
@@ -897,6 +898,16 @@ pub fn top(held: ground.Ground, path: Str) -> Str {
         at = ground.above(at)
     }
     path
+}
+
+// Takes the agents' folders that the user picked in an earlier run, so that they
+// are asked for once. One that is gone is asked for again.
+fn recall(desk: Ui, mut e: Ears) {
+    for path in ui.recent_folders(desk) ?? [] {
+        if let Some(k) = agents.whose(path) && !e.homes.has(k) && let Ok(f) = ui.open_recent(desk, path) {
+            let _ = e.homes.hold(k, f.fs)
+        }
+    }
 }
 
 // Which folders were opened before, where it may know them.
