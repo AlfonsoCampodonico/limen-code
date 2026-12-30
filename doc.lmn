@@ -232,6 +232,8 @@ pub enum Row {
     // a line of a conversation: its section, which of the section's it is, on
     // which side, and the text
     Remark(Int, Int, Bool, Part, Str),
+    // more of the line that is so many rows above, which has no room in one
+    More(Int),
 }
 
 // Of a conversation: who says something, what, and what can be done about it.
@@ -250,6 +252,17 @@ pub struct Layout {
     pub blocks: List[Block],
     // how many digits the longest line number has
     pub digits: Int,
+    // the lines that take more than one row, by their section, side and number
+    pub cuts: Map[(Int, Bool, Int), List[Piece]],
+}
+
+// What one row shows of a line: from which byte to which, the column it starts
+// in when the line is all in one, and how far in it stands.
+pub struct Piece {
+    pub from: Int,
+    pub to: Int,
+    pub column: Int,
+    pub hang: Int,
 }
 
 pub struct Block {
@@ -275,13 +288,15 @@ pub struct Look {
     pub turned: Map[Int, Bool],
     // how many letters have room beside each other in one
     pub room: Int,
+    // lines with no room go on in the next row
+    pub wrap: Bool,
 }
 
 // Lines shown around a change.
 fn around() -> Int { 3 }
 
 pub fn layout(sections: List[Section], look: Look) -> Layout {
-    let mut out = Layout { rows: [], heads: [], blocks: [], digits: 3 }
+    let mut out = Layout { rows: [], heads: [], blocks: [], digits: 3, cuts: map() }
     for (i, s) in sections.with_index() {
         out.digits = out.digits.max("{s.old.lines.len().max(s.new.lines.len())}".len())
         // a file alone has its name in the window's title
@@ -292,6 +307,21 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
         if s.torn.map(|t| t.count()) == Some(0) { out.rows.push(Choose(i, -1)) }
         if s.note != "" { out.rows.push(Say(i)) }
         let last = s.runs.len() - 1
+        // the rows after the first of what the last one shows
+        let rest = |old: Int, new: Int, mut out: Layout| {
+            if !look.wrap { return }
+            let mut n = 1
+            for (side, at, lines) in [(true, old, s.old.lines), (false, new, s.new.lines)] {
+                if at < 0 { continue }
+                // a line that stayed is the same on both sides
+                let known = if side || old < 0 || lines[at] != s.old.lines[old] { None } else { out.cuts.get((i, true, old)) }
+                if let Some(some) = if known.is_some() { known } else { cut(lines[at], look.room) } {
+                    out.cuts[(i, side, at)] = some
+                    n = n.max(some.len())
+                }
+            }
+            for k in 1..<n { out.rows.push(More(k)) }
+        }
         // under each line that shows, on its side
         let remarks = |old: Int, new: Int, mut rows: List[Row]| {
             for (t, x) in s.talks.with_index() {
@@ -310,12 +340,14 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
                 let all = look.whole || s.mark == "" || hidden < 2 || look.open.contains((i, k)) || s.talks.any(|x| within(x))
                 for j in 0..<if all { r.n } else { top } {
                     out.rows.push(Same(i, r.a + j, r.b + j))
+                    rest(r.a + j, r.b + j, mut out)
                     if s.talks.len() > 0 { remarks(r.a + j, r.b + j, mut out.rows) }
                 }
                 if !all {
                     out.rows.push(Gap(i, k, hidden))
                     for j in r.n - end..<r.n {
                         out.rows.push(Same(i, r.a + j, r.b + j))
+                        rest(r.a + j, r.b + j, mut out)
                         if s.talks.len() > 0 { remarks(r.a + j, r.b + j, mut out.rows) }
                     }
                 }
@@ -325,23 +357,29 @@ pub fn layout(sections: List[Section], look: Look) -> Layout {
                 let pairs = s.pairs[k]
                 if look.only {
                     for (j, p) in pairs.with_index() {
-                        if p.b >= 0 { out.rows.push(Changed(i, k, j, false, true)) }
+                        if p.b >= 0 {
+                            out.rows.push(Changed(i, k, j, false, true))
+                            rest(-1, p.b, mut out)
+                        }
                     }
                 } else if look.split {
                     for (j, p) in pairs.with_index() {
                         out.rows.push(Changed(i, k, j, true, true))
+                        rest(p.a, p.b, mut out)
                         if s.talks.len() > 0 { remarks(p.a, p.b, mut out.rows) }
                     }
                 } else {
                     for (j, p) in pairs.with_index() {
                         if p.a >= 0 {
                             out.rows.push(Changed(i, k, j, true, false))
+                            rest(p.a, -1, mut out)
                             if s.talks.len() > 0 { remarks(p.a, -2, mut out.rows) }
                         }
                     }
                     for (j, p) in pairs.with_index() {
                         if p.b >= 0 {
                             out.rows.push(Changed(i, k, j, false, true))
+                            rest(-1, p.b, mut out)
                             if s.talks.len() > 0 { remarks(-2, p.b, mut out.rows) }
                         }
                     }
@@ -395,6 +433,72 @@ pub fn fold(s: Str, room: Int) -> List[Str] {
         out.push(if at.trim() == "" { "" } else { at })
     }
     out
+}
+
+// A line in pieces of so many columns, after a blank or a sign where there is
+// one. All but the first stand as far in as the line begins. None for a line
+// that has room.
+pub fn cut(s: Str, room: Int) -> Option[List[Piece]] {
+    let b = s.to_bytes()
+    // a letter takes no more columns than bytes, but for a tab
+    if b.len() <= room && !s.contains("\t") { return None }
+    let room = room.max(16)
+    // an old line's end is no letter
+    let end = if s.ends_with("\r") { b.len() - 1 } else { b.len() }
+    let mut lead = 0
+    let mut out: List[Piece] = []
+    let mut begun = false
+    let mut from = 0
+    let mut first = 0
+    let mut hang = 0
+    // the last place where it can be cut, and its column
+    let mut best = -1
+    let mut best_col = 0
+    let mut i = 0
+    let mut col = 0
+    while i < end {
+        let c = b[i]
+        let (wide, n) = step(b, i, col)
+        let blank = c == 32 || c == 9
+        if !begun {
+            if blank { lead = col + wide } else { begun = true }
+        }
+        // a blank at the end may stand over it: nobody sees it
+        if col + wide - first + hang > room && i > from && !(blank && col - first + hang <= room) {
+            // not much before the end, or else within a word
+            let (to, at) = if best > from && (best_col - first + hang) * 2 > room { (best, best_col) } else { (i, col) }
+            out.push(Piece { from: from, to: to, column: first, hang: hang })
+            from = to
+            first = at
+            hang = lead.min(room / 2)
+            best = -1
+        }
+        i = i + n
+        col = col + wide
+        if blank || c == 44 || c == 47 || c == 59 {
+            best = i
+            best_col = col
+        }
+    }
+    if out.is_empty() { return None }
+    out.push(Piece { from: from, to: b.len(), column: first, hang: hang })
+    Some(out)
+}
+
+// The row where the line of a row begins, and which of its rows that is.
+pub fn base(self: Layout, row: Int) -> (Int, Int) {
+    match self.rows.get(row) {
+        Some(More(k)) => (row - k, k),
+        _ => (row, 0),
+    }
+}
+
+// What a row shows of a line on a side; `text` is that line.
+pub fn piece(self: Layout, l: Line, old: Bool, k: Int, text: Str) -> Option[Piece] {
+    match self.cuts.get((l.section, old, l.at)) {
+        Some(some) => some.get(k),
+        None => if k == 0 { Some(Piece { from: 0, to: text.len(), column: 0, hang: 0 }) } else { None },
+    }
 }
 
 // Which section a row is in.
@@ -452,11 +556,12 @@ pub fn step(b: Bytes, i: Int, col: Int) -> (Int, Int) {
     (wide, n)
 }
 
-// The column byte `at` of a line is in.
-pub fn column(s: Str, at: Int) -> Int {
+// The column byte `at` of a line is in, counted from an earlier byte whose
+// column is known.
+pub fn column(s: Str, at: Int, from: Int = 0, its: Int = 0) -> Int {
     let b = s.to_bytes()
-    let mut i = 0
-    let mut col = 0
+    let mut i = from
+    let mut col = its
     while i < b.len() && i < at {
         let (wide, n) = step(b, i, col)
         i = i + n
@@ -465,11 +570,11 @@ pub fn column(s: Str, at: Int) -> Int {
     col
 }
 
-// The byte of a line that is nearest to a column.
-pub fn byte_at(s: Str, column: Int) -> Int {
+// The byte of a line that is nearest to a column, counted in the same way.
+pub fn byte_at(s: Str, column: Int, from: Int = 0, its: Int = 0) -> Int {
     let b = s.to_bytes()
-    let mut i = 0
-    let mut col = 0
+    let mut i = from
+    let mut col = its
     while i < b.len() {
         let (wide, n) = step(b, i, col)
         if col + wide > column { return i }
@@ -482,7 +587,7 @@ pub fn byte_at(s: Str, column: Int) -> Int {
 // ---------- tests ----------
 
 fn plain(split: Bool) -> Look {
-    Look { split: split, whole: false, only: false, open: map(), shut: map(), turned: map(), room: 40 }
+    Look { split: split, whole: false, only: false, open: map(), shut: map(), turned: map(), room: 40, wrap: false }
 }
 
 fn some_lines(n: Int, but: Int) -> Bytes {
@@ -558,6 +663,33 @@ test "a text in lines" for (s, want) in [
     ("a\n\n  b", ["a", "", "  b"]),
 ] {
     assert_eq(fold(s, 16), want)
+}
+
+test "a long line in pieces" for (s, want) in [
+    ("one two three four", ["one two three ", "four"]),
+    ("  one two three four", ["  one two three ", "four"]),
+    ("aaaaaaaaaaaaaaaaaaaab", ["aaaaaaaaaaaaaaaa", "aaaab"]),
+    ("a bbbbbbbbbbbbbbbbbbbb", ["a bbbbbbbbbbbbbb", "bbbbbb"]),
+    ("日本日本日本日本日本", ["日本日本日本日本", "日本"]),
+    ("\t\tone\r", []),
+    ("\t\tone two three\r", ["\t\tone two ", "three\r"]),
+] {
+    let some = cut(s, 16) ?? []
+    assert_eq(some.map(|p| s.slice(p.from, p.to)), want)
+    // and each piece has room
+    assert(some.all(|p| column(s, p.to) - p.column + p.hang <= 17))
+}
+
+test "rows of lines that are cut" {
+    let long = (0..<30).map(|_| "word ").join("")
+    let s = section("a.txt", "a.txt", "M", "x\nshort\ny\n".to_bytes(), "x\n{long}\ny\n".to_bytes())
+    let l = layout([s], { plain(true) with wrap: true })
+    assert_eq(l.rows, [Head(0), Same(0, 0, 0), Changed(0, 1, 0, true, true), More(1), More(2), More(3), Same(0, 2, 2)])
+    assert_eq(l.blocks[0].to, 6)
+    assert_eq((l.base(5), l.base(6)), ((2, 3), (6, 0)))
+    let line = l.line([s], 2, false) ?? panic("no line")
+    assert_eq(l.piece(line, false, 3, long).map(|p| p.to), Some(150))
+    assert_eq(l.line([s], 3, false).is_none(), true)
 }
 
 test "a side with one change as the other has it" {

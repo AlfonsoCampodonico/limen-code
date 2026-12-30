@@ -102,6 +102,8 @@ pub struct App {
     recent: List[Str],
     split: Bool,
     whole: Bool,
+    // lines with no room go on in the next row
+    wrap: Bool,
     size: Float,
     // whether who wrote each line stands beside it, and the file that is being
     // looked through for that
@@ -636,6 +638,7 @@ pub enum Msg {
     Refresh,
     Split,
     Whole,
+    Wrap,
     // who wrote the lines, and what is known of that
     Names,
     Written(Str, whose.Whose),
@@ -893,6 +896,7 @@ pub fn first() -> App {
         recent: [],
         split: true,
         whole: false,
+        wrap: false,
         size: 12.5,
         names: false,
         looks: "",
@@ -1999,6 +2003,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
+            tick("Wrap Long Lines", "alt+Z", a.wrap, Wrap),
             tick("Who Changed Each Line", "alt+L", a.names, Names),
             line,
             tick("Show as Page", "shift+V", paged(a) == Page, AsPage(true)),
@@ -2273,7 +2278,8 @@ fn sheet_top(a: App, t: Tab) -> Float {
     let f = frame(a, t)
     let last = most(f, t)
     if paged(a) == Page || last <= 0.0 { return within(t.read, end) }
-    let line = greater(t.top / f.tall - 1.0, 0.0)
+    let top = t.top / f.tall
+    let line = greater(if t.look.wrap && let Some(l) = t.rows.line(t.sections, t.rows.base(top.to_int()).0, false) { l.at.to_float() } else { top - 1.0 }, 0.0)
     let y = a.sheet.down_to(line) + if line > 0.0 { above() } else { 0.0 }
     // both come to their ends together
     let near = (last - t.top) / (if last < f.height { last } else { f.height })
@@ -2490,7 +2496,7 @@ fn frame(a: App, t: Tab) -> draw.Frame {
     let plain = is_single(t.of)
     let wide = if paged(a) == Both && is_read(t) { half(a) } else { a.area.0 }
     let f = draw.frame(wide, a.area.1, a.size, is_split(a, t), plain, t.rows.digits, 0)
-    { f with left: (t.left / f.letter).to_int(), names: if a.names && plain && t.whose.is_some() && !(paged(a) == Page && is_read(t)) {
+    { f with left: if t.look.wrap { 0 } else { (t.left / f.letter).to_int() }, names: if a.names && plain && t.whose.is_some() && !(paged(a) == Page && is_read(t)) {
         if wide < a.area.0 { 13 } else { 31 }
     } else { 0 } }
 }
@@ -3954,13 +3960,13 @@ fn bring(mut a: App, room: Bool) {
     let t = a.tabs[a.at]
     let Some(s) = t.selected else { return }
     let f = frame(a, t)
-    let y = s.to.0.to_float() * f.tall
+    let y = seen_at(t, s.to, s.old, !f.split).0.to_float() * f.tall
     let first = if t.sections.len() > 0 { f.tall } else { 0.0 }
     if y < t.top + first || y + f.tall > t.top + f.height {
         let to = if room { y - f.height / 3.0 } else if y < t.top + first { y - first } else { y + f.tall - f.height }
         a.tabs[a.at].top = within(to, most(f, t))
     }
-    if let Some(text) = text_of(t, s.to.0, s.old, !f.split) {
+    if !t.look.wrap && let Some(text) = text_of(t, s.to.0, s.old, !f.split) {
         let col = doc.column(text, s.to.1)
         let columns = f.columns(s.old)
         if col < f.left { a.tabs[a.at].left = (col - 4).max(0).to_float() * f.letter }
@@ -4023,10 +4029,14 @@ fn marked(a: App, f: draw.Frame, t: Tab, mut out: List[ui.Shape]) {
     for old in if f.split { [true, false] } else { [false] } {
         let (x, wide) = f.pane(old)
         let mut boxes: List[ui.Shape] = []
+        // of a line that takes many rows they are found once
+        let mut found: (Int, List[(Int, Int)]) = (-1, [])
         for r in first..<last + 1 {
-            let Some(text) = text_of(t, r, old, !f.split) else { continue }
-            for (from, to) in find.all(text, o.text, a.exact) {
-                let (c, d) = (doc.column(text, from), doc.column(text, to))
+            let Some((row, text, p)) = piece_of(t, r, old, !f.split) else { continue }
+            if found.0 != row { found = (row, find.all(text, o.text, a.exact)) }
+            for (from, to) in found.1 {
+                if to <= p.from || from >= p.to { continue }
+                let (c, d) = (on_row(p, text, from.max(p.from)), on_row(p, text, to.min(p.to)))
                 boxes.push(ui.Box(x + (c - f.left).to_float() * f.letter, r.to_float() * f.tall - t.top + 1.0, (d - c).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ui.Orange, 0.35)))
             }
         }
@@ -4039,24 +4049,27 @@ fn chosen(f: draw.Frame, t: Tab, s: Selected, mut out: List[ui.Shape]) {
     let (x, wide) = f.pane(s.old)
     if from == to {
         // the caret, in a line of its own shade
-        if let Some(text) = text_of(t, to.0, s.old, !f.split) {
-            let y = to.0.to_float() * f.tall - t.top
-            let at = x + (doc.column(text, to.1) - f.left).to_float() * f.letter
+        if text_of(t, to.0, s.old, !f.split).is_some() {
+            let (row, col) = seen_at(t, to, s.old, !f.split)
+            let y = row.to_float() * f.tall - t.top
+            let at = x + (col - f.left).to_float() * f.letter
+            let rows = rows_of(t, to.0)
             out.push(ui.Within(x - f.letter, 0.0, wide + f.letter, f.height, [
-                ui.Box(x - f.letter, y, wide + f.letter, f.tall, ui.Sheer(ui.Grey, 0.08)),
+                ui.Box(x - f.letter, to.0.to_float() * f.tall - t.top, wide + f.letter, rows.to_float() * f.tall, ui.Sheer(ui.Grey, 0.08)),
                 ui.Box(at - 1.0, y + 1.0, 2.0, f.tall - 2.0, ui.Accent),
             ]))
         }
         return
     }
     let first = from.0.max((t.top / f.tall).to_int())
-    let last = to.0.min(((t.top + f.height) / f.tall).to_int())
+    let last = (to.0 + rows_of(t, to.0) - 1).min(((t.top + f.height) / f.tall).to_int())
     let mut boxes: List[ui.Shape] = []
     for r in first..<last + 1 {
-        let Some(text) = text_of(t, r, s.old, !f.split) else { continue }
-        let a = if r == from.0 { doc.column(text, from.1) } else { 0 }
+        let Some((row, text, p)) = piece_of(t, r, s.old, !f.split) else { continue }
+        if row == from.0 && from.1 > p.to || row == to.0 && to.1 < p.from { continue }
+        let a = on_row(p, text, if row == from.0 { from.1.max(p.from) } else { p.from })
         // a line that is chosen to its end shows its break too
-        let b = if r == to.0 { doc.column(text, to.1) } else { doc.column(text, text.len()) + 1 }
+        let b = if row == to.0 { on_row(p, text, to.1.min(p.to)) } else { on_row(p, text, p.to) + if p.to == text.len() { 1 } else { 0 } }
         if b > a {
             boxes.push(ui.Box(x + (a - f.left).to_float() * f.letter, r.to_float() * f.tall - t.top, (b - a).to_float() * f.letter, f.tall, ui.Sheer(ui.Accent, 0.28)))
         }
@@ -4065,6 +4078,49 @@ fn chosen(f: draw.Frame, t: Tab, s: Selected, mut out: List[ui.Shape]) {
 }
 
 // The text of a row on a side. In one column a row has the one or the other.
+// What a row shows of a line: the row where that begins, the line, and which
+// piece of it.
+fn piece_of(t: Tab, row: Int, old: Bool, one: Bool) -> Option[(Int, Str, doc.Piece)] {
+    let (first, k) = t.rows.base(row)
+    let mine = t.rows.line(t.sections, first, old)
+    let (l, side) = if mine.is_some() || !one { (mine?, old) } else { (t.rows.line(t.sections, first, !old)?, !old) }
+    let text = (if side { t.sections[l.section].old } else { t.sections[l.section].new }).lines[l.at]
+    Some((first, text, t.rows.piece(l, side, k, text)?))
+}
+
+// The column on its row of a byte that a piece has.
+fn on_row(p: doc.Piece, text: Str, at: Int) -> Int { doc.column(text, at, p.from, p.column) - p.column + p.hang }
+
+// How many rows the line takes that begins at this one.
+fn rows_of(t: Tab, row: Int) -> Int {
+    let mut n = 1
+    while let Some(More(_)) = t.rows.rows.get(row + n) { n = n + 1 }
+    n
+}
+
+// The row and the column where a place of the text is seen. The text has it by
+// the row where its line begins, and its byte in all of the line.
+fn seen_at(t: Tab, at: (Int, Int), old: Bool, one: Bool) -> (Int, Int) {
+    for r in at.0..<at.0 + rows_of(t, at.0) {
+        let Some((_, text, p)) = piece_of(t, r, old, one) else { break }
+        // what is between two rows is at the start of the second
+        if at.1 < p.to || p.to == text.len() { return (r, on_row(p, text, at.1)) }
+    }
+    at
+}
+
+// The place of the text that is at a column of a row, or nearest to it.
+fn place_at(t: Tab, row: Int, column: Int, old: Bool, one: Bool) -> (Int, Int) {
+    if let Some((first, text, p)) = piece_of(t, row, old, one) {
+        let at = doc.byte_at(text, (column - p.hang).max(0) + p.column, p.from, p.column)
+        // its end is the next one's start, so the last letter is as far as it goes
+        return (first, if at >= p.to && p.to < text.len() { edit.letter_by(text.to_bytes(), p.to, -1) } else { at })
+    }
+    let (first, k) = t.rows.base(row)
+    // the other side goes on, and this one has ended
+    (first, if k > 0 { text_of(t, first, old, one).map(|s| s.len()) ?? 0 } else { 0 })
+}
+
 fn text_of(t: Tab, row: Int, old: Bool, one: Bool) -> Option[Str] {
     let side = |o: Bool| t.rows.line(t.sections, row, o).map(|l| if o { t.sections[l.section].old.lines[l.at] } else { t.sections[l.section].new.lines[l.at] })
     let found = side(old)
@@ -4097,8 +4153,9 @@ fn prepare(mut a: App) {
     }
     if let Some((path, _)) = shelf_of(a) { return prepare_shelf(mut a, path) }
     prepare_sheet(mut a)
-    // what people said is folded to the room there is
-    if a.tabs[a.at].sections.any(|s| s.talks.len() > 0) && a.tabs[a.at].look.room != frame(a, a.tabs[a.at]).columns(false) { again(mut a, a.at) }
+    // what people said is folded to the room there is, and so are long lines
+    let look = a.tabs[a.at].look
+    if look.wrap != a.wrap || (a.wrap || a.tabs[a.at].sections.any(|s| s.talks.len() > 0)) && look.room != frame(a, a.tabs[a.at]).columns(false) { again(mut a, a.at) }
     let t = a.tabs[a.at]
     let f = frame(a, t)
     a.tabs[a.at].top = within(t.top, most(f, t))
@@ -4144,8 +4201,9 @@ fn again(mut a: App, i: Int) { refit(mut a, i, a.tabs[i]) }
 // Makes a tab's rows again, at the place it had as `t`.
 fn refit(mut a: App, i: Int, t: Tab) {
     let f = frame(a, t)
-    let look = { t.look with split: is_split(a, t), whole: a.whole, room: f.columns(false) }
-    let row = (t.top / f.tall).to_int()
+    let look = { t.look with split: is_split(a, t), whole: a.whole, room: f.columns(false), wrap: a.wrap }
+    let top = (t.top / f.tall).to_int()
+    let (row, more) = t.rows.base(top)
     let was = place(t, row)
     a.tabs[i].look = look
     a.tabs[i].rows = doc.layout(a.tabs[i].sections, look)
@@ -4161,7 +4219,9 @@ fn refit(mut a: App, i: Int, t: Tab) {
                 best = r
             }
         }
-        a.tabs[i].top = best.to_float() * f.tall + (t.top - row.to_float() * f.tall)
+        // and as far down in a line of many rows, if it still is one
+        let best = best + more.min(rows_of(now, best) - 1)
+        a.tabs[i].top = best.to_float() * f.tall + (t.top - top.to_float() * f.tall)
     }
 }
 
@@ -4169,7 +4229,7 @@ fn refit(mut a: App, i: Int, t: Tab) {
 // line of the new text or of the old.
 fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
     match t.rows.rows.get(row)? {
-        Blank | Remark(..) => None,
+        Blank | Remark(..) | More(_) => None,
         Head(i) | Say(i) => Some((i, -1)),
         Gap(i, k, _) => Some((i, t.sections[i].runs[k].b + 3)),
         Choose(i, k) => Some((i, if k < 0 { -1 } else { t.sections[i].runs[k].b })),
@@ -4181,7 +4241,7 @@ fn place(t: Tab, row: Int) -> Option[(Int, Int)] {
 // ---------- the steps ----------
 
 fn new_tab(a: App, of: Target) -> Tab {
-    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40 }
+    let look = doc.Look { split: a.split, whole: a.whole, only: is_single(of), open: map(), shut: map(), turned: map(), room: 40, wrap: a.wrap }
     Tab { of: of, kept: false, from: [], loaded: false, sections: [], look: look, rows: doc.layout([], look), top: 0.0, left: 0.0, selected: None, pictures: map(), strip: None, frame: None, wanted: None, read: 0.0, whose: None, since: "", inside: "", land: None }
 }
 
@@ -4740,8 +4800,8 @@ fn is_clear(t: Tab, f: draw.Frame, left: Float, y: Float, tall: Float) -> Bool {
     let first = ((t.top + y) / f.tall).to_int()
     let last = ((t.top + y + tall - 1.0) / f.tall).to_int()
     for row in first..<(last + 1).min(t.rows.rows.len()) {
-        let text = text_of(t, row, false, !f.split) ?? ""
-        if f.pane(false).0 + (doc.column(text, text.len()) - f.left).to_float() * f.letter > left { return false }
+        let Some((_, text, p)) = piece_of(t, row, false, !f.split) else { continue }
+        if text.len() > 0 && f.pane(false).0 + (on_row(p, text, p.to) - f.left).to_float() * f.letter > left { return false }
     }
     true
 }
@@ -4752,10 +4812,7 @@ fn under(a: App, t: Tab, old: Bool, x: Float, y: Float) -> (Int, Int) {
     let row = ((t.top + within(y, f.height)) / f.tall).to_int().max(0).min(t.rows.rows.len() - 1)
     let across = (x - f.pane(old).0) / f.letter + 0.5
     let column = (if across > 0.0 { across.to_int() } else { 0 }) + f.left
-    match text_of(t, row, old, !f.split) {
-        Some(text) => (row, doc.byte_at(text, column)),
-        None => (row, 0),
-    }
+    place_at(t, row, column, old, !f.split)
 }
 
 fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
@@ -4775,6 +4832,7 @@ fn down(mut a: App, x: Float, y: Float, times: Int, shift: Bool) {
         a.tabs[a.at].top = t.rows.heads[i].to_float() * f.tall
         return
     }
+    let (row, _) = t.rows.base(row)
     if x < f.names.to_float() * f.letter {
         // who wrote it leads to what else came with it
         if let Some(l) = t.rows.line(t.sections, row, false) { act_on(mut a, ToCommitOf(l.at)) }
@@ -4907,7 +4965,7 @@ fn chosen_text(a: App) -> Str {
 fn everything(mut a: App) {
     let Some(t) = a.tabs.get(a.at) else { return }
     let old = t.selected.map(|s| s.old) ?? false
-    let last = t.rows.rows.len() - 1
+    let (last, _) = t.rows.base(t.rows.rows.len() - 1)
     if last < 0 { return }
     let end = text_of(t, last, old, !is_split(a, t)).map(|s| s.len()) ?? 0
     a.tabs[a.at].selected = Some(Selected { old: old, from: (0, 0), to: (last, end) })
@@ -4932,10 +4990,17 @@ fn move_caret(mut a: App, k: Str, held: ui.Held) {
     let text = text_of(t, row, old, one) ?? ""
     let b = text.to_bytes()
     let page = ((f.height / f.tall).to_int() - 2).max(1)
-    let column = if a.goal >= 0 { a.goal } else { doc.column(text, at) }
+    // a line can take many rows, and the caret goes from one to the next
+    let (now, its) = seen_at(t, s.to, old, one)
+    let column = if a.goal >= 0 { a.goal } else { its }
+    let rows = |r: Int, by: Int| {
+        let mut i = r
+        while i >= 0 && i <= last && piece_of(t, i, old, one).is_none() { i = i + by }
+        if i >= 0 && i <= last { Some(i) } else { None }
+    }
     // to another row, at the column the caret had
     let across = |r: Option[Int]| match r {
-        Some(x) => (x, doc.byte_at(text_of(t, x, old, one) ?? "", column)),
+        Some(x) => place_at(t, x, column, old, one),
         None => (row, at),
     }
     let mut goal = -1
@@ -4950,11 +5015,11 @@ fn move_caret(mut a: App, k: Str, held: ui.Held) {
                 goal = -1
                 (r, if down { (text_of(t, r, old, one) ?? "").len() } else { 0 })
             } else if k.starts_with("Page") {
-                let near = (row + step * page).max(0).min(last)
-                let r = lines(near, step)
-                across(if r.is_some() { r } else { lines(near, -step) })
+                let near = (now + step * page).max(0).min(last)
+                let r = rows(near, step)
+                across(if r.is_some() { r } else { rows(near, -step) })
             } else {
-                across(lines(row + step, step))
+                across(rows(now + step, step))
             }
         },
         "Home" => (row, 0),
@@ -5891,6 +5956,10 @@ fn act_on(mut a: App, m: Msg) {
             a.split = !a.split
             for i in 0..<a.tabs.len() { again(mut a, i) }
         },
+        Wrap => {
+            a.wrap = !a.wrap
+            for i in 0..<a.tabs.len() { a.tabs[i].left = 0.0 }
+        },
         Whole => {
             a.whole = !a.whole
             for i in 0..<a.tabs.len() { again(mut a, i) }
@@ -6031,7 +6100,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -7700,6 +7769,51 @@ test "the caret moves as in an editor" {
     assert_eq(to(t.state), Some((3, 7)))
     hears(mut t, ui.Pressed("Up", ui.held(false, false, true)))
     assert_eq(to(t.state), Some((1, 0)))
+}
+
+test "long lines go on in the next row, for the caret and the pointer too" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(500.0, 400.0))
+    t.tell(Visit("b.yaml", -1, 0, 0))
+    let long = "  - " + (0..<40).map(|i| "word{i}").join(" ")
+    let text = "a: 1\n{long}\nb: 2\n".to_bytes()
+    t.tell(Loaded(Plain("b.yaml"), [], [doc.live("b.yaml", "b.yaml", "", text, text)]))
+    assert_eq(t.state.tabs[0].rows.rows.len(), 5)
+    assert(t.menu("Wrap Long Lines"))
+    let tab = |a: App| a.tabs[0]
+    let n = rows_of(tab(t.state), 2)
+    assert(n > 3)
+    assert_eq(tab(t.state).rows.rows.len(), 5 + n - 1)
+    let to = |a: App| a.tabs[0].selected.map(|s| s.to) ?? (-1, -1)
+    // down through its rows, at the same column, and out of it
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("End", no_keys()))
+    assert_eq(to(t.state), (2, long.len()))
+    assert_eq(seen_at(tab(t.state), to(t.state), false, true).0, 2 + n - 1)
+    hears(mut t, ui.Pressed("Home", no_keys()))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    let (_, _, p) = piece_of(tab(t.state), 3, false, true) ?? panic("no second row")
+    assert_eq(to(t.state), (2, p.from))
+    for _ in 1..<n { hears(mut t, ui.Pressed("Down", no_keys())) }
+    assert_eq(to(t.state), (2 + n, 0))
+    hears(mut t, ui.Pressed("Up", no_keys()))
+    assert_eq(seen_at(tab(t.state), to(t.state), false, true).0, 2 + n - 1)
+    // the pointer finds the same place, also past the row's end
+    let f = frame(t.state, tab(t.state))
+    let press = |column: Int| ui.Down(f.pane(false).0 + (p.hang + column).to_float() * f.letter, 3.5 * f.tall, 1, no_keys())
+    hears(mut t, press(3))
+    assert_eq(to(t.state), (2, p.from + 3))
+    hears(mut t, press(f.columns(false) - p.hang))
+    assert_eq(to(t.state), (2, p.to - 1))
+    // what is typed there goes into the line, and is copied whole
+    hears(mut t, press(0))
+    hears(mut t, ui.Pressed("x", no_keys()))
+    assert_eq(t.state.tabs[0].sections[0].new.lines[1], long.slice(0, p.from) + "x" + long.slice(p.from, long.len()))
+    assert(t.menu("Undo"))
+    assert(t.menu("Select All"))
+    assert_eq(chosen_text(t.state), "a: 1\n{long}\nb: 2\n")
+    assert(t.menu("Wrap Long Lines"))
+    assert_eq(tab(t.state).rows.rows.len(), 5)
 }
 
 test "tabs come back, and the sidebar goes away" {
