@@ -177,6 +177,59 @@ pub fn but_for(self: Section, old: Bool, run: Int) -> Str {
     self.joined(diff.Text { lines: out, open: open })
 }
 
+// Lines that were chosen among those that changed, by their numbers on each side.
+pub struct Chosen {
+    pub gone: Map[Int, Bool],
+    pub came: Map[Int, Bool],
+}
+
+pub fn none_chosen() -> Chosen { Chosen { gone: map(), came: map() } }
+
+// The text of a side, but for the chosen lines, which are as the other side has
+// them.
+pub fn with_chosen(self: Section, old: Bool, some: Chosen) -> Str {
+    let mut out: List[(Bool, Int)] = []
+    for (k, r) in self.runs.with_index() {
+        out = out + if r.same { (0..<r.n).map(|i| (old, if old { r.a + i } else { r.b + i })) } else { self.mix(old, k, some) }
+    }
+    let end = match out.last() {
+        Some((from_old, i)) => {
+            let t = if from_old { self.old } else { self.new }
+            t.open && i == t.lines.len() - 1
+        },
+        None => false,
+    }
+    self.joined(diff.Text { lines: out.map(|p| self.line_of(p)), open: end })
+}
+
+// The same for one change alone, as lines.
+pub fn mixed(self: Section, old: Bool, run: Int, some: Chosen) -> List[Str] { self.mix(old, run, some).map(|p| self.line_of(p)) }
+
+fn line_of(self: Section, p: (Bool, Int)) -> Str { if p.0 { self.old.lines[p.1] } else { self.new.lines[p.1] } }
+
+// Which lines a change has then, each by its side and its number. A line that
+// takes another's place stands there, and where both are to be the old ones
+// come before the new.
+fn mix(self: Section, old: Bool, run: Int, some: Chosen) -> List[(Bool, Int)] {
+    let mut out: List[(Bool, Int)] = []
+    let mut first: List[(Bool, Int)] = []
+    let mut second: List[(Bool, Int)] = []
+    for p in self.pairs[run] {
+        let went = p.a >= 0 && some.gone.contains(p.a) != old
+        let came = p.b >= 0 && some.came.contains(p.b) == old
+        if went && came || (if old { went } else { came }) {
+            if went { first.push((true, p.a)) }
+            if came { second.push((false, p.b)) }
+            continue
+        }
+        if !went && !came { continue }
+        out = out + first + second + [if went { (true, p.a) } else { (false, p.b) }]
+        first = []
+        second = []
+    }
+    out + first + second
+}
+
 fn joined(self: Section, t: diff.Text) -> Str {
     // one that is written in has what follows its last line break as a line
     if self.free || t.open { t.lines.join("\n") } else { t.lines.map(|l| "{l}\n").join("") }
@@ -604,4 +657,45 @@ test "changes of spaces alone can be left out" {
     // and while it is written in
     let l = live("a", "a", "M", "a\nb".to_bytes(), "a\nc".to_bytes()).hushed(true)
     assert_eq(l.with_lines(["a", " b"]).came, 0)
+}
+
+test "some lines of a change are taken" {
+    let s = section("a", "a", "M", "top\naa 1\naa 2\nend\n".to_bytes(), "top\nbb 3\nbb 4\ncc\nend\n".to_bytes())
+    let pick = |gone: List[Int], came: List[Int]| Chosen { gone: map(gone.map(|i| (i, true))), came: map(came.map(|i| (i, true))) }
+    let to = |gone: List[Int], came: List[Int]| s.with_chosen(true, pick(gone, came)).lines().join(" ")
+    assert_eq(to([], []), "top aa 1 aa 2 end")
+    assert_eq(to([1, 2], [1, 2, 3]), "top bb 3 bb 4 cc end")
+    // one in the place of another, and new ones after those that stay
+    assert_eq(to([1], [1]), "top bb 3 aa 2 end")
+    assert_eq(to([2], [2]), "top aa 1 bb 4 end")
+    assert_eq(to([], [1, 2]), "top aa 1 aa 2 bb 3 bb 4 end")
+    assert_eq(to([2], []), "top aa 1 end")
+    assert_eq(to([], [3]), "top aa 1 aa 2 cc end")
+    // and back from the new text
+    let back = |gone: List[Int], came: List[Int]| s.with_chosen(false, pick(gone, came)).lines().join(" ")
+    assert_eq(back([1, 2], [1, 2, 3]), "top aa 1 aa 2 end")
+    assert_eq(back([1], [1]), "top aa 1 bb 4 cc end")
+    assert_eq(back([1, 2], []), "top aa 1 aa 2 bb 3 bb 4 cc end")
+    assert_eq(back([], [3]), "top bb 3 bb 4 end")
+    // the last line has no break only where it is that line
+    let open = section("a", "a", "M", "a\nb".to_bytes(), "a\nc\nd".to_bytes())
+    assert_eq(open.with_chosen(true, pick([1], [1])), "a\nc\n")
+    assert_eq(open.with_chosen(true, pick([], [2])), "a\nb\nd")
+}
+
+test "any lines of any change" for all (a: List[Bool], b: List[Bool], c: List[Bool]) {
+    let say = |xs: List[Bool]| xs.map(|x| if x { "one\n" } else { "two\n" }).join("").to_bytes()
+    let s = section("a", "a", "M", say(a), say(b))
+    let all = |n: Int| map((0..<n).map(|i| (i, true)))
+    let everything = Chosen { gone: all(a.len()), came: all(b.len()) }
+    assert_eq(s.with_chosen(true, none_chosen()), s.text_of(true))
+    assert_eq(s.with_chosen(true, everything), s.text_of(false))
+    assert_eq(s.with_chosen(false, everything), s.text_of(true))
+    // what is taken leaves the rest: as many lines as there should be
+    let some = Chosen { gone: map(c.with_index().filter(|p| p.1).map(|p| (p.0, true))), came: map(c.with_index().filter(|p| !p.1).map(|p| (p.0, true))) }
+    let changed = s.runs.filter(|r| !r.same)
+    let gone = changed.sum_by(|r| (r.a..<r.a + r.n).count(|i| some.gone.contains(i)))
+    let came = changed.sum_by(|r| (r.b..<r.b + r.m).count(|i| some.came.contains(i)))
+    assert_eq(diff.text(s.with_chosen(true, some)).lines.len(), a.len() - gone + came)
+    assert_eq(diff.text(s.with_chosen(false, some)).lines.len(), b.len() - came + gone)
 }

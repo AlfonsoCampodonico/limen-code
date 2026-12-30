@@ -1952,6 +1952,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
     let free = keys && free_section(a).is_some()
     let prompts = keys && a.low && a.shells.get(a.shell).map(|s| !s.term.is_full()) ?? false
     let torn = conflict_here(a).is_some()
+    let lined = lines_here(a).is_some()
     // another computer can be asked
     let away = a.helped && a.remotes.len() > 0 && a.doing == ""
     let over = if a.busy == "" { "" } else { " {named(a.busy)}" }
@@ -2024,8 +2025,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             c("Reset Zoom", "0", true, Zoom),
         ]),
         ("Git", [
-            c(if in_index(a) { "Unstage Change" } else { "Stage Change" }, "Y", part_here(a).is_some() || (a.tabs.get(a.at).map(|t| t.loaded && t.land.is_none() && (in_index(a) || in_changes(t.of)) && !t.rows.blocks.is_empty()) ?? false), StageIt),
-            c("Discard Change", "", part_here(a).map(|p| !p.1) ?? false, DropPart),
+            c("{if in_index(a) { "Unstage" } else { "Stage" }} {if lined { "Selected Lines" } else { "Change" }}", "Y", lined || part_here(a).is_some() || (a.tabs.get(a.at).map(|t| t.loaded && t.land.is_none() && (in_index(a) || in_changes(t.of)) && !t.rows.blocks.is_empty()) ?? false), StageIt),
+            c(if lined { "Discard Selected Lines" } else { "Discard Change" }, "", if lined { !in_index(a) } else { part_here(a).map(|p| !p.1) ?? false }, DropPart),
             line,
             c("Stage File", "alt+K", a.changed.any(|x| x.path == path), StageThese(a.changed.filter(|x| x.path == path))),
             c("Unstage File", "alt+shift+K", a.staged.any(|x| x.path == path), UnstageThese(a.staged.filter(|x| x.path == path))),
@@ -2715,12 +2716,14 @@ pub fn controls(a: App) -> List[ui.Control] {
     }
     for (i, (x, wide, text, _)) in bar_parts(a).with_index() { out.push(quiet(ends() + i, x, y, wide, bar() - 5.0, text)) }
     if let Some((x, y, tall, staged)) = deeds_box(a) {
-        let float = |id: Int, style: ui.Style, x: Float, text: Str| { ui.control(acts() + id, style, x, y, deed_wide(), tall, text) with glass: true }
+        let words = deed_words(a)
+        let wide = deed_wide(words)
+        let float = |id: Int, style: ui.Style, x: Float, text: Str| { ui.control(acts() + id, style, x, y, wide, tall, text) with glass: true }
         if staged {
-            out.push(float(0, ui.Push, x, "Unstage"))
+            out.push(float(0, ui.Push, x, "Unstage{words}"))
         } else {
-            out.push(float(0, ui.Main, x, "Stage"))
-            out.push(float(1, ui.Push, x - deed_wide() - 8.0, "Discard"))
+            out.push(float(0, ui.Main, x, "Stage{words}"))
+            out.push(float(1, ui.Push, x - wide - 8.0, "Discard{words}"))
         }
     }
     if has_review(a) {
@@ -4498,8 +4501,59 @@ fn part_here(a: App) -> Option[(git.Change, Bool, Int, Int)] {
 // A file that has one change is staged with all there is to it, as its mode.
 fn is_all(c: git.Change, s: doc.Section, run: Int) -> Bool { run < 0 || c.how != Modified || s.was != s.path || !s.quiet && s.runs.count(|r| !r.same) == 1 }
 
+// Lines that were chosen in what changed in a file.
+struct Lines {
+    c: git.Change,
+    staged: Bool,
+    // the tab's section
+    n: Int,
+    some: doc.Chosen,
+    // which rows they are in, and in how many
+    from: Int,
+    to: Int,
+    count: Int,
+    // whether there is nothing else that changed in the file
+    all: Bool,
+}
+
+// The changed lines that are selected, to be staged or taken back alone. Side
+// by side a line goes with the one it took the place of. None where that is
+// just the change that the caret is in.
+fn lines_here(a: App) -> Option[Lines] {
+    let t = a.tabs.get(a.at)?
+    if !t.loaded || t.land.is_some() || only_page(a) { return None }
+    let staged = in_index(a)
+    if !staged && !in_changes(t.of) { return None }
+    let x = t.selected?
+    if x.from == x.to { return None }
+    let (from, to) = if x.from < x.to { (x.from, x.to) } else { (x.to, x.from) }
+    // one that ends before a line's first letter has nothing of that line
+    let end = if to.1 == 0 && to.0 > from.0 { to.0 } else { to.0 + 1 }
+    let mut out = Lines { c: git.one_change("", "", ("", 0), ("", 0)), staged: staged, n: -1, some: doc.none_chosen(), from: -1, to: -1, count: 0, all: false }
+    for row in from.0..<end.min(t.rows.rows.len()) {
+        let Some(Changed(i, k, j, old, new)) = t.rows.rows.get(row) else { continue }
+        // of several files it is not said which is meant
+        if out.n >= 0 && out.n != i { return None }
+        let p = t.sections[i].pairs[k][j]
+        out.n = i
+        if old && p.a >= 0 { out.some.gone[p.a] = true }
+        if new && p.b >= 0 { out.some.came[p.b] = true }
+        if out.from < 0 { out.from = row }
+        out.to = row + 1
+        out.count = out.count + 1
+    }
+    if out.n < 0 { return None }
+    let s = t.sections[out.n]
+    let c = current(a, t.of).find(|c| c.path == s.path)?
+    if c.how != Modified || s.was != s.path { return None }
+    let lines = out.some.gone.len() + out.some.came.len()
+    if let Some(i) = block_here(t) && let Some(Changed(_, k, ..)) = t.rows.rows.get(t.rows.blocks[i].from) && lines == s.runs[k].n + s.runs[k].m && t.rows.blocks[i].from == out.from { return None }
+    Some({ out with c: c, all: !s.quiet && lines == s.came + s.gone })
+}
+
 // Away from the changes it only goes to one: what is staged is what was seen.
 fn stage_it(mut a: App) {
+    if let Some(x) = lines_here(a) { return stage_lines(mut a, x) }
     let Some((c, staged, n, k)) = part_here(a) else { return next_change(mut a, 1) }
     let s = a.tabs[a.at].sections[n]
     if !staged && is_dirty(a, c.path) { return ask_to_save(mut a, [c.path], "Stage", StageIt) }
@@ -4511,26 +4565,64 @@ fn stage_it(mut a: App) {
     a.asks.push(if !is_all(c, s, k) { Part(c, staged, s.text_of(!staged), s.but_for(!staged, k)) } else if staged { Unstage([c]) } else { Stage([c]) })
 }
 
+fn stage_lines(mut a: App, x: Lines) {
+    if !x.staged && is_dirty(a, x.c.path) { return ask_to_save(mut a, [x.c.path], "Stage", StageIt) }
+    let s = a.tabs[a.at].sections[x.n]
+    let last = if x.staged { x.some.gone } else { x.some.came }.keys().max()
+    // from the change they are in, where they are only on the other side
+    let near = s.runs.find(|r| !r.same && (if x.staged { (r.b..<r.b + r.m).any(|i| x.some.came.contains(i)) } else { (r.a..<r.a + r.n).any(|i| x.some.gone.contains(i)) })).map(|r| if x.staged { r.a } else { r.b }) ?? 0
+    a.tabs[a.at].land = Some(Past(x.n, s.path, x.staged, last.map(|i| i + 1) ?? near))
+    a.trouble = ""
+    a.said = ""
+    a.asks.push(if !x.all { Part(x.c, x.staged, s.text_of(!x.staged), s.with_chosen(!x.staged, x.some)) } else if x.staged { Unstage([x.c]) } else { Stage([x.c]) })
+}
+
+// Has the chosen lines as they were, all in one step to undo.
+fn drop_lines(mut a: App, x: Lines) {
+    let s = a.tabs[a.at].sections[x.n]
+    if x.staged || !s.free { return }
+    let hit = (0..<s.runs.len()).filter(|k| {
+        let r = s.runs[k]
+        !r.same && ((r.a..<r.a + r.n).any(|i| x.some.gone.contains(i)) || (r.b..<r.b + r.m).any(|i| x.some.came.contains(i)))
+    })
+    let (first, last) = (hit[0], hit[hit.len() - 1])
+    let mut lines: List[Str] = []
+    for k in first..<last + 1 {
+        let r = s.runs[k]
+        lines = lines + if r.same { s.new.lines.skip(r.b).take(r.n) } else { s.mixed(false, k, x.some) }
+    }
+    let at = s.runs[first].b
+    drop_these(mut a, x.c, x.n, at, s.runs[last].b + s.runs[last].m - at, lines, s.runs[first].a)
+}
+
 // Has a change's lines in the file as they were. That is a step that can be
 // undone, so nothing is asked.
 fn drop_part(mut a: App) {
+    if let Some(x) = lines_here(a) { return drop_lines(mut a, x) }
     let Some((c, false, n, k)) = part_here(a) else { return }
     let s = a.tabs[a.at].sections[n]
     if k < 0 || c.how != Modified || !s.free { return act_on(mut a, DiscardThese([c])) }
     let r = s.runs[k]
+    drop_these(mut a, c, n, r.b, r.m, s.old.lines.skip(r.a).take(r.n), r.a + r.n)
+}
+
+// Writes other lines in the place of some, and goes to the change after `from`
+// on the old side.
+fn drop_these(mut a: App, c: git.Change, n: Int, at: Int, many: Int, lines: List[Str], from: Int) {
+    let s = a.tabs[a.at].sections[n]
     let was = is_dirty(a, c.path)
     let mut d = a.drafts.get(c.path) ?? edit.draft(s.new.lines)
-    d.swap_lines(r.b, r.m, s.old.lines.skip(r.a).take(r.n))
+    d.swap_lines(at, many, lines)
     a.drafts[c.path] = d
     shows_text(mut a, c.path, d.lines)
     // to the next one in this file, as undoing goes by the file the caret is in
     let t = a.tabs[a.at]
     let left = t.rows.blocks.filter(|b| t.rows.section_at(b.from) == n)
     let next = left.find(|b| match t.rows.rows.get(b.from) {
-        Some(Changed(i, j, ..)) => t.sections[i].runs[j].a >= r.a + r.n,
+        Some(Changed(i, j, ..)) => t.sections[i].runs[j].a >= from,
         _ => false,
     })
-    if let Some(b) = if next.is_some() { next } else { left.last() } { go_block(mut a, b) } else { go_line(mut a, n, false, r.b.min(d.lines.len() - 1), 0, 0) }
+    if let Some(b) = if next.is_some() { next } else { left.last() } { go_block(mut a, b) } else { go_line(mut a, n, false, at.min(d.lines.len() - 1), 0, 0) }
     a.said = "Discarded. ⌘Z brings it back"
     // what else is not saved in it stays so
     if !was {
@@ -4559,29 +4651,40 @@ fn bring_back(mut a: App) -> Bool {
     true
 }
 
-fn deed_wide() -> Float { 82.0 }
+// What the buttons are about, "" for the whole change that the caret is in.
+fn deed_words(a: App) -> Str { lines_here(a).map(|x| if x.count == 1 { " Line" } else { " {x.count} Lines" }) ?? "" }
+
+fn deed_wide(words: Str) -> Float { if words == "" { 82.0 } else { 122.0 } }
 
 // Where what is done with the change that the caret is in floats: its last
 // button's place, and whether it is staged.
 fn deeds_box(a: App) -> Option[(Float, Float, Float, Bool)] {
-    let (c, staged, _, k) = part_here(a)?
+    let some = lines_here(a)
+    let (c, staged, k) = match some {
+        Some(x) => (x.c, x.staged, 0),
+        None => part_here(a).map(|p| (p.0, p.1, p.3))?,
+    }
+    let deed_wide = deed_wide(deed_words(a))
     if is_dirty(a, c.path) || a.low && a.typing { return None }
     let t = a.tabs[a.at]
     let f = frame(a, t)
-    let x = f.width - draw.strip() - 14.0 - deed_wide()
+    let x = f.width - draw.strip() - 14.0 - deed_wide
     let last = a.area.1 - 28.0 - 14.0
     if k < 0 || shelf_of(a).is_some() { return Some((x, last, 28.0, staged)) }
-    let b = t.rows.blocks[block_here(t)?]
-    let end = b.to.to_float() * f.tall - t.top
-    if end <= f.tall || b.from.to_float() * f.tall - t.top >= a.area.1 { return None }
+    let (from, to) = match some {
+        Some(x) => (x.from, x.to),
+        None => t.rows.blocks.get(block_here(t)?).map(|b| (b.from, b.to))?,
+    }
+    let end = to.to_float() * f.tall - t.top
+    if end <= f.tall || from.to_float() * f.tall - t.top >= a.area.1 { return None }
     // under it, so that what changed can be read, and where they cover no code,
     // if that is near
-    let left = x - if staged { 0.0 } else { deed_wide() + 8.0 }
+    let left = x - if staged { 0.0 } else { deed_wide + 8.0 }
     let spots = [end + 6.0] + [1, 2, 3, 4].map(|n| end + n.to_float() * f.tall)
     if let Some(y) = spots.find(|y| y <= last && is_clear(t, f, left, y, 28.0)) { return Some((x, y, 28.0, staged)) }
     // where there is little room, in one empty line, or in the one before it
     let low = lesser(f.tall, 28.0)
-    let lines = [0, 1, 2, 3, 4].map(|n| end + n.to_float() * f.tall) + [b.from.to_float() * f.tall - t.top - f.tall]
+    let lines = [0, 1, 2, 3, 4].map(|n| end + n.to_float() * f.tall) + [from.to_float() * f.tall - t.top - f.tall]
     if let Some(y) = lines.find(|y| y >= f.tall && y <= last && is_clear(t, f, left, y, low)) { return Some((x, y, low, staged)) }
     Some((x, lesser(end + 6.0, last), 28.0, staged))
 }
@@ -9032,6 +9135,53 @@ test "one change is staged, then the next, until every one is" {
     assert(!controls(t.state).any(|x| x.glass))
     t.tell(Trouble("no"))
     assert_eq(controls(t.state).filter(|x| x.glass).map(|x| x.text), ["Unstage"])
+}
+
+test "lines that are selected are staged alone" {
+    let mut t = reviewed()
+    let [c, _] = t.state.changed else { panic("two") }
+    let old = "top\naa 1\naa 2\nmid\nx\ny\nz\nend\n"
+    let new = "top\nbb 3\nbb 4\ncc 5\nmid\nx\ny\nz\nEND\n"
+    let begin = |mut t: ui.Trial[App, Msg]| {
+        t.state.tabs[0].land = None
+        t.tell(Loaded(Work("a.go", false), t.state.tabs[0].from, [part_of("a.go", old, new)]))
+    }
+    let row = |a: App, what: Str| (0..<a.tabs[0].rows.rows.len()).find(|r| text_of(a.tabs[0], r, false, false) == Some(what)) ?? -1
+    let marks_ = |mut t: ui.Trial[App, Msg], from: Str, to: Str| { t.state.tabs[0].selected = Some(Selected { old: false, from: (row(t.state, from), 0), to: (row(t.state, to), 2) }) }
+    let buttons = |a: App| controls(a).filter(|x| x.glass).map(|x| x.text)
+    begin(mut t)
+    // side by side one goes with what it took the place of
+    marks_(mut t, "bb 4", "cc 5")
+    assert_eq(buttons(t.state), ["Stage 2 Lines", "Discard 2 Lines"])
+    assert(t.menu("Stage Selected Lines"))
+    assert_eq(t.state.asks.last(), Some(Part(c, false, old, "top\naa 1\nbb 4\ncc 5\nmid\nx\ny\nz\nend\n")))
+    // over two changes, but not all of the first
+    begin(mut t)
+    marks_(mut t, "cc 5", "END")
+    assert(t.menu("Stage Selected Lines"))
+    assert_eq(t.state.asks.last(), Some(Part(c, false, old, "top\naa 1\naa 2\ncc 5\nmid\nx\ny\nz\nEND\n")))
+    // all that changed is the file
+    begin(mut t)
+    marks_(mut t, "top", "END")
+    t.tell(StageIt)
+    assert_eq(t.state.asks.last(), Some(Stage([c])))
+    // all of one change is that change
+    begin(mut t)
+    marks_(mut t, "bb 3", "cc 5")
+    assert_eq(buttons(t.state), ["Stage", "Discard"])
+    // taken back in one step
+    marks_(mut t, "cc 5", "END")
+    assert(t.menu("Discard Selected Lines"))
+    assert_eq(written(t.state), "top|bb 3|bb 4|mid|x|y|z|end|")
+    assert(t.menu("Undo"))
+    assert_eq(written(t.state), new.replace("\n", "|"))
+    // in one column only the line itself
+    assert(t.menu("Side by Side"))
+    begin(mut t)
+    marks_(mut t, "bb 4", "bb 4")
+    assert_eq(buttons(t.state), ["Stage Line", "Discard Line"])
+    t.tell(StageIt)
+    assert_eq(t.state.asks.last(), Some(Part(c, false, old, "top\naa 1\naa 2\nbb 4\nmid\nx\ny\nz\nend\n")))
 }
 
 test "one change is taken back, and undone" {
