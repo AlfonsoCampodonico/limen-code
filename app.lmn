@@ -2584,8 +2584,8 @@ pub fn controls(a: App) -> List[ui.Control] {
         out.push({ c with icon: if i == 0 { Some(ui.Branch) } else { None }, both: i == 0, off: does.is_none() })
     }
     for (i, (x, wide, text, _)) in bar_parts(a).with_index() { out.push(quiet(ends() + i, x, y, wide, bar() - 5.0, text)) }
-    if let Some((x, y, staged)) = deeds_box(a) {
-        let float = |id: Int, style: ui.Style, x: Float, text: Str| { ui.control(acts() + id, style, x, y, deed_wide(), 28.0, text) with glass: true }
+    if let Some((x, y, tall, staged)) = deeds_box(a) {
+        let float = |id: Int, style: ui.Style, x: Float, text: Str| { ui.control(acts() + id, style, x, y, deed_wide(), tall, text) with glass: true }
         if staged {
             out.push(float(0, ui.Push, x, "Unstage"))
         } else {
@@ -2593,7 +2593,7 @@ pub fn controls(a: App) -> List[ui.Control] {
             out.push(float(1, ui.Push, x - deed_wide() - 8.0, "Discard"))
         }
     }
-    if a.tabs.is_empty() && !a.low && a.changed.len() > 0 {
+    if has_review(a) {
         let (w, h) = a.area
         out.push(ui.control(reviews(), ui.Main, w / 2.0 - 75.0, empty_top(h) + 50.0, 150.0, 28.0, "Review Changes"))
     }
@@ -2747,6 +2747,10 @@ fn all_staged(w: Float, h: Float, mut out: List[ui.Shape]) {
 
 fn empty_top(h: Float) -> Float { (h * 0.28).to_int().to_float() }
 
+// Whether the button is there that begins with the first change: a terminal
+// may leave no room for it.
+fn has_review(a: App) -> Bool { a.tabs.is_empty() && a.changed.len() > 0 && !unread(a) && empty_top(a.area.1) + 90.0 <= a.area.1 }
+
 // Without a tab there is how the folder stands, and the keys to begin with.
 fn nothing_open(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
@@ -2762,7 +2766,7 @@ fn nothing_open(a: App) -> List[ui.Shape] {
         let under = if n > 0 { listed(names) } else { "Nothing is different from the last commit" }
         out.push(ui.Lettered(w / 2.0, top, if n == 0 { "No Changes" } else if n == 1 { "1 Changed File" } else { "{n:,} Changed Files" }, 20.0, true, false, ui.Around, ui.Plain))
         out.push(ui.Words(w / 2.0, top + 27.0, shortened(a, under, 13.0, w - 40.0), 13.0, ui.Around, ui.Faint))
-        top = top + if n > 0 { 116.0 } else { 74.0 }
+        top = top + if has_review(a) { 116.0 } else { 74.0 }
     }
     // a terminal leaves less room
     if top + 90.0 > h { return out }
@@ -4404,14 +4408,14 @@ fn deed_wide() -> Float { 82.0 }
 
 // Where what is done with the change that the caret is in floats: its last
 // button's place, and whether it is staged.
-fn deeds_box(a: App) -> Option[(Float, Float, Bool)] {
+fn deeds_box(a: App) -> Option[(Float, Float, Float, Bool)] {
     let (c, staged, _, k) = part_here(a)?
     if is_dirty(a, c.path) || a.low && a.typing { return None }
     let t = a.tabs[a.at]
     let f = frame(a, t)
     let x = f.width - draw.strip() - 14.0 - deed_wide()
     let last = a.area.1 - 28.0 - 14.0
-    if k < 0 || shelf_of(a).is_some() { return Some((x, last, staged)) }
+    if k < 0 || shelf_of(a).is_some() { return Some((x, last, 28.0, staged)) }
     let b = t.rows.blocks[block_here(t)?]
     let end = b.to.to_float() * f.tall - t.top
     if end <= f.tall || b.from.to_float() * f.tall - t.top >= a.area.1 { return None }
@@ -4419,14 +4423,18 @@ fn deeds_box(a: App) -> Option[(Float, Float, Bool)] {
     // if that is near
     let left = x - if staged { 0.0 } else { deed_wide() + 8.0 }
     let spots = [end + 6.0] + [1, 2, 3, 4].map(|n| end + n.to_float() * f.tall)
-    let at = spots.find(|y| y <= last && is_clear(t, f, left, y)) ?? end + 6.0
-    Some((x, lesser(at, last), staged))
+    if let Some(y) = spots.find(|y| y <= last && is_clear(t, f, left, y, 28.0)) { return Some((x, y, 28.0, staged)) }
+    // where there is little room, in one empty line, or in the one before it
+    let low = lesser(f.tall, 28.0)
+    let lines = [0, 1, 2, 3, 4].map(|n| end + n.to_float() * f.tall) + [b.from.to_float() * f.tall - t.top - f.tall]
+    if let Some(y) = lines.find(|y| y >= f.tall && y <= last && is_clear(t, f, left, y, low)) { return Some((x, y, low, staged)) }
+    Some((x, lesser(end + 6.0, last), 28.0, staged))
 }
 
 // Whether the lines behind a button that begins there end before it.
-fn is_clear(t: Tab, f: draw.Frame, left: Float, y: Float) -> Bool {
+fn is_clear(t: Tab, f: draw.Frame, left: Float, y: Float, tall: Float) -> Bool {
     let first = ((t.top + y) / f.tall).to_int()
-    let last = ((t.top + y + 27.0) / f.tall).to_int()
+    let last = ((t.top + y + tall - 1.0) / f.tall).to_int()
     for row in first..<(last + 1).min(t.rows.rows.len()) {
         let text = text_of(t, row, false, !f.split) ?? ""
         if f.pane(false).0 + (doc.column(text, text.len()) - f.left).to_float() * f.letter > left { return false }
@@ -8670,6 +8678,11 @@ test "the buttons of a change cover no code where there is room near it" {
     give(mut t, of("{long}\nb\nc\nd\ne\nf\ng\nh\n"))
     let further = deeds_box(t.state).map(|b| b.1) ?? 0.0
     assert(near > 0.0 && further > near)
+    // in one empty line, as high as that is
+    let around = |first: Str, last: Str| "one\n{first}\n{long}\n\n{long}\n\n{long}\n{last}\n{long}\n".to_bytes()
+    give(mut t, [doc.section("a.go", "a.go", "M", around("two", long), around("2", long + "x"))])
+    let (_, _, tall, _) = deeds_box(t.state) ?? (0.0, 0.0, 28.0, false)
+    assert(tall < 28.0)
 }
 
 test "one change is staged, then the next, until every one is" {
