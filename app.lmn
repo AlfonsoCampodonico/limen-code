@@ -5677,7 +5677,7 @@ fn hear(mut a: App, what: ui.Input) {
             let t = a.tabs[a.at]
             let f = frame(a, t)
             let old = f.split && x < (f.width - draw.strip()) / 2.0
-            let row = ((t.top + y) / f.tall).to_int()
+            let row = t.rows.base(((t.top + y) / f.tall).to_int()).0
             let within = t.selected.map(|s| s.old == old && s.from != s.to && row >= s.from.0.min(s.to.0) && row <= s.from.0.max(s.to.0)) ?? false
             if !within && x < f.width - draw.strip() && text_of(t, row, old, !f.split).is_some() {
                 let to = under(a, t, old, x, y)
@@ -8401,6 +8401,11 @@ test "long lines go on in the next row, for the caret and the pointer too" {
     assert_eq(to(t.state), (2, p.from + 3))
     hears(mut t, press(f.columns(false) - p.hang))
     assert_eq(to(t.state), (2, p.to - 1))
+    // and the other button, for a comment on the line
+    hears(mut t, ui.Pressed("Up", ui.held(false, false, true)))
+    hears(mut t, ui.Aside(f.pane(false).0 + (p.hang + 3).to_float() * f.letter, 3.5 * f.tall))
+    assert_eq(to(t.state), (2, p.from + 3))
+    assert_eq(about_here(t.state).map(|x| (x.lines, x.text)), Some(("line 2", long)))
     // what is typed there goes into the line, and is copied whole
     hears(mut t, press(0))
     hears(mut t, ui.Pressed("x", no_keys()))
