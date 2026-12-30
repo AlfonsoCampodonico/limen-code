@@ -12,6 +12,7 @@ use git
 use gitwork
 use ground
 use json
+use path
 use pdf
 use pulls
 use record
@@ -928,13 +929,70 @@ fn save(d: Desk, path: Str, text: Str, base: Option[Str], version: Int, inbox: C
 // Makes an empty file, and the folders it is in.
 fn create(d: Desk, path: Str) -> Result[(), Str] {
     if d.fs.exists(path) { return Err("{path} is there already") }
+    make_way(d, path)?
+    d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+}
+
+// Makes the folders that a file is to be in.
+fn make_way(d: Desk, path: Str) -> Result[(), Str] {
     let mut end = 0
     while let Some(i) = path.slice(end, path.len()).index_of("/") {
         let under = path.slice(0, end + i)
         if !d.fs.is_dir(under) { d.full.make_dir(under).map_error(|e| e.message())? }
         end = end + i + 1
     }
-    d.full.write(path, "").map_error(|e| "{path} is not made: {e.message()}")
+    Ok(())
+}
+
+// What the folder has at a path, also a link that leads nowhere.
+fn entry(d: Desk, at: Str) -> Option[path.Item] {
+    let i = at.last_index_of("/") ?? -1
+    let name = at.slice(i + 1, at.len())
+    (path.items(d.fs, at.slice(0, i.max(0))) ?? []).find(|x| x.name == name)
+}
+
+fn bare(path: Str) -> Str { if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path } }
+
+// The first repository in a folder, by what it has for ".git": a folder, or a
+// file, which says where that is.
+fn inner(d: Desk, under: Str) -> Option[(Str, Bool)] {
+    for i in path.items(d.fs, under) ?? [] {
+        if i.name == ".git" { return Some((under, i.is_dir)) }
+        if i.is_dir && !i.is_link && let Some(x) = inner(d, "{under}/{i.name}") { return Some(x) }
+    }
+    None
+}
+
+// Has a file or a folder at another path. Nothing that is there is lost.
+fn move(d: Desk, from: Str, to: Str) -> Result[(), Str] {
+    let (from, to) = (bare(from), bare(to))
+    let Some(it) = entry(d, from) else { return Err("{from} is not there any more") }
+    // on a Mac the same name in other letters is the same file
+    if entry(d, to).is_some() || d.fs.exists(to) && from.to_lower() != to.to_lower() { return Err("{to} is there already") }
+    // these say in both places where the other is
+    if it.is_dir && !it.is_link && let Some((at, false)) = inner(d, from) { return Err("{at} is a worktree or a submodule, which git has to move") }
+    make_way(d, to)?
+    d.full.rename(from, to).map_error(|e| "{from} is not renamed: {e.message()}")
+}
+
+// Deletes a file or a folder with all that is in it. A link goes, not what it
+// leads to.
+fn remove(d: Desk, at: Str) -> Result[(), Str] {
+    let at = bare(at)
+    let Some(it) = entry(d, at) else { return Ok(()) }
+    if it.is_dir && !it.is_link {
+        if let Some((under, _)) = inner(d, at) { return Err("{under} is a repository of its own, which is not deleted here") }
+        return clear(d, at)
+    }
+    d.full.remove(at).map_error(|e| "{at} is not deleted: {e.message()}")
+}
+
+fn clear(d: Desk, at: Str) -> Result[(), Str] {
+    for i in path.items(d.fs, at).map_error(|e| "{at} is not deleted: {e.message()}")? {
+        let one = "{at}/{i.name}"
+        if i.is_dir && !i.is_link { clear(d, one)? } else { d.full.remove(one).map_error(|e| "{one} is not deleted: {e.message()}")? }
+    }
+    d.full.remove(at).map_error(|e| "{at} is not deleted: {e.message()}")
 }
 
 // Tells what is in folders of ignored files, where that is not what it was.
@@ -977,6 +1035,18 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
             return Ok(())
+        },
+        Move(from, to) => {
+            move(d, from, to)?
+            inbox.send(app.Msg.Moved(from, to))
+            return answer(mut d, app.Ask.Look, inbox)
+        },
+        Remove(path) => {
+            let done = remove(d, path)
+            if done.is_ok() { inbox.send(app.Msg.Removed(path)) }
+            // some of it may be gone also when not all is
+            let looked = answer(mut d, app.Ask.Look, inbox)
+            return if done.is_err() { done } else { looked }
         },
         Texts(path, names) => {
             inbox.send(app.Msg.Lent(path, names.map(|n| (n, lent(d.fs, path, n)))))
@@ -1342,6 +1412,26 @@ test "a folder without git is followed" (fs: virtual Fs, clock: virtual Clock) {
     let Loaded(Plain("a.txt"), _, [s]) = said[1] else { panic("not read again") }
     assert_eq(s.new.lines.len(), 1)
     assert_eq(said.len(), 2)
+}
+
+test "files and folders are renamed and deleted, and nothing else is" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for dir in ["a", "a/b", "sub", "sub/.git", "tree"] { assert(fs.make_dir(dir).is_ok()) }
+    for (path, text) in [("a/one", "1"), ("a/b/two", "2"), ("c", "3"), ("sub/.git/HEAD", "x"), ("tree/.git", "gitdir: x")] { assert(fs.write(path, text).is_ok()) }
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    assert_eq(answer(mut d, app.Ask.Move("a/", "n/m/"), inbox), Ok(()))
+    assert(heard(inbox).contains(app.Msg.Moved("a/", "n/m/")))
+    assert_eq((fs.read("n/m/b/two"), fs.exists("a")), (Ok("2"), false))
+    assert_eq(answer(mut d, app.Ask.Move("c", "n/m/one"), inbox), Err("n/m/one is there already"))
+    assert_eq(fs.read("n/m/one"), Ok("1"))
+    assert_eq(answer(mut d, app.Ask.Move("c", "C"), inbox), Ok(()))
+    assert_eq(fs.read("C"), Ok("3"))
+    assert(answer(mut d, app.Ask.Move("tree/", "wood/"), inbox).is_err())
+    assert(answer(mut d, app.Ask.Remove("sub/"), inbox).is_err())
+    assert(fs.exists("sub/.git/HEAD") && fs.exists("tree/.git"))
+    assert_eq(answer(mut d, app.Ask.Remove("n/m/"), inbox), Ok(()))
+    assert_eq((fs.exists("n/m"), fs.exists("n"), fs.exists("C")), (false, true, true))
 }
 
 test "ignored files are told of, and what is in their folders when that is asked for" (fs: virtual Fs, clock: virtual Clock) {

@@ -288,6 +288,8 @@ enum What {
     Which(Bool),
     // the name of a new branch, and what it is made from
     Fresh(Str),
+    // where a file goes, or a folder, whose path ends in a slash
+    Renaming(Str),
     // a branch to merge into this one
     Merging,
     // another name for the branch
@@ -501,6 +503,10 @@ pub enum Ask {
     Create(Str),
     // what is in these folders of ignored files, from now on
     Peek(List[Str]),
+    // a file or folder to another path, and away with one for good. A
+    // folder's path ends in a slash
+    Move(Str, Str),
+    Remove(Str),
     // to the index and back
     Stage(List[git.Change]),
     Unstage(List[git.Change]),
@@ -764,6 +770,13 @@ pub enum Msg {
     Saved(Str, Int, Str),
     Clash(Str),
     Created(Str),
+    // a file or folder to go elsewhere, or away: once that is asked, and once
+    // it is done
+    MoveIt(Str, Str),
+    Moved(Str, Str),
+    ToRemove(Str),
+    RemoveIt(Str),
+    Removed(Str),
     // a commit's first letters and its title
     Committed(Str, Str),
     Nameless(Commit),
@@ -1656,11 +1669,15 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
             ui.Line,
         ] + of_file(path),
         To(Work(path, staged)) => index_menu(if staged { a.staged } else { a.changed }.filter(|c| c.path == path), staged) + [ui.Line] + of_file(path),
-        To(Plain(path)) => of_file(path),
+        To(Plain(path)) => of_file(path) + (if is_module(a, path).is_some() { [] } else { [
+            ui.Line,
+            usable(is_there(a, path), ui.Item("Rename…", "", Field(Renaming(path)))),
+            usable(is_there(a, path), ui.Item("Delete…", "", ToRemove(path))),
+        ] }),
         To(PartOf(id, path)) if id.starts_with("#") => [ui.Item("Open Pull Request", "", Reveal(Pull(pull_of(Made(id)))))] + of_file(path),
         Request(n) => pull_menu(a, n),
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
-        Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1)))],
+        Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1))), ui.Line, ui.Item("Rename…", "", Field(Renaming(path))), ui.Item("Delete…", "", ToRemove(path))],
         Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
         Turn("Staged Changes") => index_menu(a.staged, true) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(true)))],
         Turn("Changes") => index_menu(a.changed, false) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(false)))],
@@ -1873,6 +1890,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
                 None => c("Open Changes", "", a.changed.any(|x| x.path == path), Reveal(Work(path, false))),
             },
             c("Copy Relative Path", "alt+shift+C", path != "", Put(path)),
+            c("Rename File…", "", folder && is_there(a, path), Field(Renaming(path))),
+            c("Delete File…", "", folder && is_there(a, path), ToRemove(path)),
             line,
             c("Keep Editor", "K", shown.map(|t| !t.kept) ?? false, Keep),
             c("Reopen Closed Editor", "shift+T", a.closed.len() > 0, Reopen),
@@ -3216,6 +3235,15 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             if !is_branch(line) { return [said("No branch can be called so")] }
             [one("Create {line} and switch to it", GoTo(line, from))]
         },
+        Renaming(path) => {
+            let was = bare(path)
+            let to = if line.ends_with("/") { line + base(was) } else { line }
+            if to == was || line == "" { return [said("Type another name for {base(was)}, or where it goes")] }
+            if !is_path(to) || path.ends_with("/") && to.starts_with(path) { return [said("It can't be called so")] }
+            // the same name in other letters is no other file on a Mac
+            if to.to_lower() != was.to_lower() && (is_there(a, to) || a.shown.any(|f| f.starts_with("{to}/"))) { return [said("{to} is there already")] }
+            [one("{if folder(to) == folder(was) { "Rename" } else { "Move" }} {base(was)} to {to}", MoveIt(path, if path.ends_with("/") { "{to}/" } else { to }))]
+        },
         Called => {
             if line == a.head.branch || line == "" { return [said("Type another name for {a.head.branch}")] }
             if !is_branch(line) { return [said("No branch can be called so")] }
@@ -3265,6 +3293,84 @@ fn branch_picks(a: App, line: Str, gone: Bool) -> List[Choice] {
     let make = if line == "" { [one("New Branch…", "", Some(Field(Fresh("HEAD"))))] } else if is_branch(line) && !names.contains(line) { [one("Create {line}", "from {branch_name(a)}", Some(GoTo(line, "HEAD")))] } else { [] }
     // one that was typed is more likely to be there than to be made
     if line == "" { make + out } else { out + make }
+}
+
+// A path without the slash that a folder's ends in.
+fn bare(path: Str) -> Str { if path.ends_with("/") { path.slice(0, path.len() - 1) } else { path } }
+
+// Whether a file in the folder can be called so.
+fn is_path(path: Str) -> Bool { !path.split("/").any(|p| p == "" || p == "." || p == ".." || p.to_lower() == ".git") }
+
+// Whether a path is this one, or in it when it is a folder's.
+fn is_of(path: Str, one: Str) -> Bool { path == one || one.ends_with("/") && path.starts_with(one) }
+
+// To be asked before a file or a folder goes: whether git can bring it back.
+fn ask_to_remove(a: App, path: Str) -> Over {
+    let some = a.shown.filter(|f| is_of(f, path) && f != path)
+    let these = if path.ends_with("/") { some } else { [path] }
+    let new = map((a.changed + a.staged).map(|c| (c.path, true)))
+    // of a folder that is ignored it is not known what is in it
+    let lost = these.filter(|f| !a.is_repo || new.contains(f) || is_ignored(a, f) || is_dirty(a, f)).len()
+    let what = if path.ends_with("/") { "the folder {base(bare(path))}{if some.is_empty() || is_ignored(a, path) || some.any(|f| f.ends_with("/")) { "" } else { ", with {many(some.len(), "file")}" }}" } else { base(path) }
+    let more = if is_ignored(a, path) || !a.is_repo {
+        "It does not go to the Trash: it is gone for good"
+    } else if lost == 0 {
+        "Git has all of it, so it can be brought back from there"
+    } else if these.len() == 1 {
+        "Git does not have it as it is now: that is gone for good"
+    } else { "Git does not have {lost:,} of them as they are now: those are gone for good" }
+    told("Delete {what}?", [("Cancel", All([])), ("Delete", RemoveIt(path))], more)
+}
+
+// A file or a folder is elsewhere now, and so is all that is known of it here.
+fn moved(mut a: App, from: Str, to: Str) {
+    let now = |p: Str| if is_of(p, from) { to + p.slice(from.len(), p.len()) } else { p }
+    let there = |of: Target| match of {
+        Plain(p) => Plain(now(p)),
+        _ => of,
+    }
+    a.recent = a.recent.map(now)
+    a.closed = a.closed.map(there)
+    for (p, d) in a.drafts.entries() {
+        if now(p) != p {
+            a.drafts.remove(p)
+            a.drafts[now(p)] = d
+        }
+    }
+    for p in a.open.keys() {
+        if now(p) != p {
+            a.open.remove(p)
+            a.open[now(p)] = true
+        }
+    }
+    for (i, t) in a.tabs.with_index() {
+        if let Plain(p) = t.of && now(p) != p {
+            a.tabs[i].of = Plain(now(p))
+            a.tabs[i].sections = t.sections.map(|s| { s with path: now(s.path) })
+            a.asks.push(Read(now(p)))
+        }
+    }
+    // what is not saved is not left out of sight
+    for p in dirty_files(a) {
+        if is_of(p, to) && !a.tabs.any(|t| t.of == Plain(p)) { go_to(mut a, Plain(p)) }
+    }
+    unfold_to(mut a)
+}
+
+// A file or a folder is gone, on the user's word.
+fn removed(mut a: App, path: Str) {
+    let gone = |of: Target| match of {
+        Plain(p) => is_of(p, path),
+        _ => false,
+    }
+    for p in a.drafts.keys() {
+        if is_of(p, path) { a.drafts.remove(p) }
+    }
+    a.recent = a.recent.filter(|p| !is_of(p, path))
+    a.open.remove(path)
+    let mut i = 0
+    while i < a.tabs.len() { if gone(a.tabs[i].of) { close(mut a, i) } else { i = i + 1 } }
+    a.closed = a.closed.filter(|x| !gone(x))
 }
 
 fn ask_for(mut a: App, what: What, text: Str) {
@@ -5296,7 +5402,13 @@ fn act_on(mut a: App, m: Msg) {
         Field(what) => {
             a.trouble = ""
             if let Which(_) | Merging = what { a.asks.push(Branches) }
-            ask_for(mut a, what, if what == Called { a.head.branch } else { "" })
+            ask_for(mut a, what, if what == Called { a.head.branch } else if let Renaming(path) = what { bare(path) } else { "" })
+            // its name is chosen, without what kind of file it is
+            if let Renaming(path) = what && let Some(o) = a.over {
+                let from = o.text.len() - base(o.text).len()
+                let dot = if path.ends_with("/") { 0 } else { base(o.text).last_index_of(".") ?? 0 }
+                a.over = Some({ o with from: from, to: if dot > 0 { from + dot } else { o.text.len() } })
+            }
         },
         // the message is typed over the changes
         Write => {
@@ -5624,6 +5736,11 @@ fn act_on(mut a: App, m: Msg) {
             ]))
         },
         NewFile(path) => a.asks.push(Create(path)),
+        MoveIt(from, to) => a.asks.push(Move(from, to)),
+        Moved(from, to) => moved(mut a, from, to),
+        ToRemove(path) => { a.over = Some(ask_to_remove(a, path)) },
+        RemoveIt(path) => a.asks.push(Remove(path)),
+        Removed(path) => removed(mut a, path),
         Created(path) => {
             visit(mut a, path, None)
             if a.at < a.tabs.len() { a.tabs[a.at].kept = true }
@@ -7403,6 +7520,53 @@ test "a new file" {
     t.tell(Loaded(Plain("docs/new.md"), [], [doc.live("docs/new.md", "docs/new.md", "", bytes([]), bytes([]))]))
     hears(mut t, ui.Pressed("a", no_keys()))
     assert_eq(written(t.state), "a")
+}
+
+test "a file is renamed, with what is written in it, and a folder too" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.choose("src"))
+    assert(t.choose("a.go"))
+    t.tell(Loaded(Plain("src/a.go"), [], [doc.live("src/a.go", "src/a.go", "", bytes([97]), bytes([97]))]))
+    hears(mut t, ui.Pressed("b", no_keys()))
+    t.tell(Field(Renaming("src/a.go")))
+    let Some(o) = t.state.over else { panic("nothing is asked") }
+    assert_eq((o.text, o.from, o.to), ("src/a.go", 4, 5))
+    hears(mut t, ui.Edited("src/deep/c.go", 13, 13))
+    assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["src/deep/c.go is there already"]))
+    hears(mut t, ui.Edited("../a.go", 7, 7))
+    assert_eq(t.state.over.map(|o| o.list[0].does), Some(None))
+    hears(mut t, ui.Edited("lib/", 4, 4))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Move("src/a.go", "lib/a.go")))
+    t.tell(Moved("src/a.go", "lib/a.go"))
+    assert_eq(t.state.tabs[0].of, Plain("lib/a.go"))
+    assert_eq(t.state.asks.last(), Some(Read("lib/a.go")))
+    t.tell(Loaded(Plain("lib/a.go"), [], [doc.live("lib/a.go", "lib/a.go", "", bytes([97]), bytes([97]))]))
+    assert_eq(written(t.state), "ba")
+    assert_eq(dirty(t.state), ["lib/a.go"])
+    t.tell(Moved("lib/", "pkg/x/"))
+    assert_eq(dirty(t.state), ["pkg/x/a.go"])
+    assert_eq(t.state.recent, ["pkg/x/a.go"])
+    // and it goes away with it
+    t.tell(Removed("pkg/"))
+    assert_eq((t.state.tabs.len(), t.state.has_unsaved(), t.state.closed.len()), (0, false, 0))
+}
+
+test "a file is deleted only after a yes that says what is lost" {
+    let mut t = opened()
+    t.tell(Found({ git.nothing() with head: t.state.head, changed: t.state.changed, files: ["b.yaml", "src/a.go", "src/deep/c.go"], ignored: [".env"] }))
+    let says = |path: Str| ask_to_remove(t.state, path)
+    assert_eq(says("src/deep/c.go").list.last().map(|c| c.text), Some("Git has all of it, so it can be brought back from there"))
+    assert_eq(says("b.yaml").list.last().map(|c| c.text), Some("Git does not have it as it is now: that is gone for good"))
+    assert_eq(says(".env").list.last().map(|c| c.text), Some("It does not go to the Trash: it is gone for good"))
+    assert_eq(says("src/").title, "Delete the folder src, with 2 files?")
+    assert_eq(says("src/").list.last().map(|c| c.text), Some("Git does not have 1 of them as they are now: those are gone for good"))
+    t.tell(ToRemove("b.yaml"))
+    assert_eq(t.state.over.map(|o| o.list[o.at].text), Some("Cancel"))
+    assert(!t.state.asks.contains(Remove("b.yaml")))
+    t.tell(RemoveIt("b.yaml"))
+    assert_eq(t.state.asks.last(), Some(Remove("b.yaml")))
 }
 
 test "a Markdown file has its page beside it" {
