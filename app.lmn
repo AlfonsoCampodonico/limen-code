@@ -1137,7 +1137,7 @@ fn commits(a: App, title: Str, some: List[git.Commit], mut out: List[(ui.Place, 
 }
 
 fn history(a: App, mut out: List[(ui.Place, Act)]) {
-    if !a.is_repo { return }
+    if !a.is_repo || a.log.is_empty() { return }
     let q = a.query.to_lower()
     let some = a.log.filter(|c| q == "" || has(c.title, q) || has(c.author, q) || c.id.starts_with(q))
     // first those that are nowhere else yet
@@ -1434,7 +1434,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
     let several = if a.tabs.len() > 1 { a.tabs } else { [] }
     let tabbed = ui.Tabs(several.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
-    let menus = commands(a).map(|m| ui.Menu(m.0, m.1.flat_map(|c| if c.title == "Open Folder…" { [entry(c), usable(a.before.len() > 0, ui.Submenu(ui.Menu("Open Recent", a.before.map(|p| ui.Item(if a.before.count(|x| base(x) == base(p)) > 1 { "{base(p)} — {at_home(over(p))}" } else { base(p) }, "", Again(p))) + [ui.Line, ui.Item("Clear Menu", "", ForgetBefore)])))] } else { [entry(c)] })))
+    let menus = commands(a).map(|m| ui.Menu(m.0, m.1.flat_map(|c| if c.title == "Open Folder…" { [entry(c), if a.before.is_empty() { ui.Off(ui.Item("Open Recent", "", ForgetBefore)) } else { ui.Submenu(ui.Menu("Open Recent", a.before.map(|p| ui.Item(if a.before.count(|x| base(x) == base(p)) > 1 { "{base(p)} — {at_home(over(p))}" } else { base(p) }, "", Again(p))) + [ui.Line, ui.Item("Clear Menu", "", ForgetBefore)])) }] } else { [entry(c)] })))
     // nothing to do yet but to open one
     if a.name == "" && a.tabs.is_empty() { return ui.Menus(menus, ui.Toolbar([], titled)) }
     ui.Menus(menus, ui.Toolbar(what_is_next(a) + [
