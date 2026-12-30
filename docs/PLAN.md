@@ -78,12 +78,13 @@ to the reader of `.git`.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 22. Nushell, or another shell, in the terminals.
-23. Two branches or commits held against each other, and the history of one file.
-24. Staging single lines, and leaving out changes of nothing but spaces.
-25. Images, before and after.
-26. What Helm and Kustomize make of a change, resource by resource.
+23. The last folder and its files at the start, renaming and deleting, ignored files.
+24. Replacing in a file and in all of them, and long lines in several rows.
+25. Two branches or commits held against each other, and the history of one file.
+26. Staging single lines, and leaving out changes of nothing but spaces.
+27. Images, before and after.
+28. What Helm and Kustomize make of a change, resource by resource.
 
 ## Next
 
-1. Rename and delete files in the explorer.
-2. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
+1. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

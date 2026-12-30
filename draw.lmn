@@ -109,15 +109,16 @@ pub fn rows(f: Frame, sections: List[doc.Section], l: doc.Layout, from: Int, nam
     }
     if f.names > 0 {
         for r in from..<to {
-            let Some(line) = l.line(sections, r, false) else { continue }
-            if let Some(n) = name(line.at) { named(f, n, (r - from).to_float() * f.tall, mut out) }
+            let (base, k) = l.base(r)
+            let Some(line) = l.line(sections, base, false) else { continue }
+            if let Some(n) = name(line.at) { named(f, if k > 0 { { n with first: false } } else { n }, (r - from).to_float() * f.tall, mut out) }
         }
     }
     if f.split {
         // the line between the sides, where there are sides
         let half = (f.body() / 2.0).to_int().to_float()
         for r in from..<to {
-            if let Same(..) | Changed(..) = l.rows[r] {
+            if let Same(..) | Changed(..) | More(_) = l.rows[r] {
                 out.push(ui.Box(half, (r - from).to_float() * f.tall, 1.0, f.tall, line()))
             }
         }
@@ -154,8 +155,16 @@ fn named(f: Frame, n: Name, y: Float, mut out: List[ui.Shape]) {
 
 fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, bold: fn(Str) -> Float, mut out: List[ui.Shape]) {
     let middle = y + f.tall / 2.0
+    // a line's number is beside its first row
+    let (r, k) = l.base(r)
+    let number = |f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: List[ui.Shape]| if k == 0 { number(f, x, middle, line, ink, mut out) }
+    let side = |s: doc.Section, line: doc.Line, old: Bool, mut out: List[ui.Shape]| {
+        let text = if old { s.old.lines[line.at] } else { s.new.lines[line.at] }
+        if let Some(p) = l.piece(line, old, k, text) { side(f, s, old, line.at, p, line.changed && !f.plain, middle, mut out) }
+    }
+    let line = |old: Bool| l.line(sections, r, old)
     match l.rows[r] {
-        Blank => {},
+        Blank | More(_) => {},
         Head(i) => head(f, sections[i], y, bold, mut out),
         Say(_, line) => out.push(ui.Words(f.letter * 2.0, middle, line, f.size, ui.Beside, ui.Faint)),
         Gap(_, _, n) => {
@@ -182,19 +191,19 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, b
             let s = sections[i]
             if f.split {
                 number(f, 0.0, middle, a, ui.Faint, mut out)
-                side(f, s, true, a, [], false, middle, mut out)
+                if let Some(x) = line(true) { side(s, x, true, mut out) }
                 number(f, (f.body() / 2.0).to_int().to_float() + 1.0, middle, b, ui.Faint, mut out)
             } else {
                 if !f.plain { number(f, 0.0, middle, a, ui.Faint, mut out) }
                 number(f, f.second(), middle, b, ui.Faint, mut out)
             }
-            side(f, s, false, b, [], false, middle, mut out)
+            if let Some(x) = line(false) { side(s, x, false, mut out) }
         },
-        Changed(i, k, ..) if f.plain => if let Some(line) = l.line(sections, r, false) {
+        Changed(i, run, ..) if f.plain => if let Some(line) = l.line(sections, r, false) {
             number(f, 0.0, middle, line.at, ui.Faint, mut out)
             // blue for a line that was another, green for one that is new
-            out.push(ui.Box(f.gutter(), y, 3.0, f.tall, if sections[i].runs[k].n > 0 { ui.Blue } else { ui.Green }))
-            side(f, sections[i], false, line.at, [], false, middle, mut out)
+            out.push(ui.Box(f.gutter(), y, 3.0, f.tall, if sections[i].runs[run].n > 0 { ui.Blue } else { ui.Green }))
+            side(sections[i], line, false, mut out)
         },
         Changed(i, ..) => {
             for old in [true, false] {
@@ -204,20 +213,23 @@ fn row(f: Frame, sections: List[doc.Section], l: doc.Layout, r: Int, y: Float, b
                 if let Some(line) = l.line(sections, r, old) {
                     out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ground, 0.08)))
                     number(f, if f.split || old { x } else { f.gutter() }, middle, line.at, ground, mut out)
-                    if !f.split {
+                    if !f.split && k == 0 {
                         out.push(ui.Coded(f.gutter() * 2.0 + f.letter, middle, if old { "-" } else { "+" }, f.size, false, false, ui.Around, ground))
                     }
                     let s = sections[i]
                     let text = if old { s.old.lines[line.at] } else { s.new.lines[line.at] }
                     let (at, _) = f.pane(old)
+                    let p = l.piece(line, old, k, text) ?? doc.Piece { from: 0, to: 0, column: 0, hang: 0 }
+                    let left = f.left + p.column - p.hang
                     for (from, to) in line.parts {
-                        let a = (doc.column(text, from) - f.left).max(0)
-                        let b = (doc.column(text, to) - f.left).min(f.columns(old) + 1)
+                        if to <= p.from || from >= p.to { continue }
+                        let a = (doc.column(text, from.max(p.from), p.from, p.column) - left).max(0)
+                        let b = (doc.column(text, to.min(p.to), p.from, p.column) - left).min(f.columns(old) + 1)
                         if b > a {
                             out.push(ui.Box(at + a.to_float() * f.letter, y + 1.0, (b - a).to_float() * f.letter, f.tall - 2.0, ui.Sheer(ground, 0.24)))
                         }
                     }
-                    side(f, s, old, line.at, line.parts, true, middle, mut out)
+                    side(s, line, old, mut out)
                 } else if f.split {
                     out.push(ui.Box(x, y, wide, f.tall, ui.Sheer(ui.Grey, 0.05)))
                 }
@@ -300,13 +312,14 @@ pub fn head(f: Frame, s: doc.Section, y: Float, bold: fn(Str) -> Float, mut out:
 // The line between one thing and another.
 pub fn line() -> ui.Ink { ui.Sheer(ui.Grey, 0.2) }
 
-// One side's text of a line.
-fn side(f: Frame, s: doc.Section, old: Bool, at: Int, parts: List[(Int, Int)], changed: Bool, middle: Float, mut out: List[ui.Shape]) {
+// One side's text of a line, or the piece of it that a row has.
+fn side(f: Frame, s: doc.Section, old: Bool, at: Int, p: doc.Piece, changed: Bool, middle: Float, mut out: List[ui.Shape]) {
     let t = if old { s.old } else { s.new }
     let spans = if old { s.old_ink[at] } else { s.new_ink[at] }
     let (x, wide) = f.pane(old)
-    let mut end = letters(f, t.lines[at], spans, x, middle, f.columns(old), changed, mut out)
-    if changed && t.open && at == t.lines.len() - 1 {
+    let f = { f with left: f.left + p.column - p.hang }
+    let mut end = letters(f, t.lines[at], p, spans, x, middle, f.columns(old), changed, mut out)
+    if changed && t.open && at == t.lines.len() - 1 && p.to == t.lines[at].len() {
         end = (end - f.left).max(0)
         // no further than its side goes
         let note = ui.Words(x + (end + 1).to_float() * f.letter, middle, "no line break at the end", f.size - 2.5, ui.Beside, ui.Faint)
@@ -316,16 +329,16 @@ fn side(f: Frame, s: doc.Section, old: Bool, at: Int, parts: List[(Int, Int)], c
 
 // The part of a line that is in sight, in its colours. Gives how many columns
 // the line has, or as many as were looked at.
-fn letters(f: Frame, line: Str, spans: List[paint.Span], x: Float, middle: Float, columns: Int, signs: Bool, mut out: List[ui.Shape]) -> Int {
+fn letters(f: Frame, line: Str, p: doc.Piece, spans: List[paint.Span], x: Float, middle: Float, columns: Int, signs: Bool, mut out: List[ui.Shape]) -> Int {
     let b = line.to_bytes()
     let last = f.left + columns + 1
-    let mut col = 0
-    let mut i = 0
-    let mut k = 0
-    while i < b.len() && col < last {
+    let mut col = p.column
+    let mut i = p.from
+    let mut k = spans.partition_point(|s| s.to <= p.from)
+    while i < p.to && col < last {
         while k < spans.len() && spans[k].to <= i { k = k + 1 }
         let inside = k < spans.len() && spans[k].from <= i
-        let stop = if inside { spans[k].to } else if k < spans.len() { spans[k].from } else { b.len() }
+        let stop = p.to.min(if inside { spans[k].to } else if k < spans.len() { spans[k].from } else { b.len() })
         let colour = if inside { ink(spans[k].paint) } else { ui.Plain }
         if b[i] == 32 {
             i = i + 1
@@ -395,7 +408,7 @@ test "a line is drawn in pieces, where it is in sight" {
     let f = { frame(400.0, 300.0, 10.0, false, false, 3, 2) with letter: 10.0 }
     let mut out: List[ui.Shape] = []
     let spans = [paint.Span { from: 0, to: 3, paint: Word }]
-    let end = letters(f, "let\tx = é", spans, 0.0, 5.0, 40, false, mut out)
+    let end = letters(f, "let\tx = é", doc.Piece { from: 0, to: 10, column: 0, hang: 0 }, spans, 0.0, 5.0, 40, false, mut out)
     assert_eq(end, 9)
     assert_eq(out, [
         ui.Coded(0.0, 5.0, "t", 10.0, false, false, ui.Beside, ui.Purple),
@@ -408,7 +421,7 @@ test "what is said after a line stays on its side" {
     let f = frame(400.0, 300.0, 10.0, true, false, 3, 0)
     let s = doc.section("a", "a", "M", "a line that is long".to_bytes(), "b\n".to_bytes())
     let mut out: List[ui.Shape] = []
-    side(f, s, true, 0, [], true, 8.0, mut out)
+    side(f, s, true, 0, doc.Piece { from: 0, to: 19, column: 0, hang: 0 }, true, 8.0, mut out)
     let (x, wide) = f.pane(true)
     assert(out.any(|o| match o {
         Within(at, _, room, _, [Words(..)]) => at == x && room == wide,
