@@ -117,8 +117,8 @@ It has no extensions.
 ## What it may do
 
 A Limen program can do only what it is granted, and macOS's sandbox holds it
-to that. This one is granted a window, the folder you pick in the system's
-dialog, and the clipboard. It writes there only the files you save, make or
+to that. This one is granted a window, the folders you pick in the system's
+dialog, then and in later runs, and the clipboard. It writes there only the files you save, make or
 discard, the worktrees you ask for, and in `.git` only what these and staging
 and committing need. It has no network and can start no other program:
 [git.lmn](git.lmn) reads `.git` itself, [record.lmn](record.lmn) and
@@ -179,7 +179,7 @@ session open: such a window does not show the reply.
 On a Mac with Apple's command line tools (`xcode-select --install`):
 
 ```sh
-brew install AlfonsoCampodonico/limen/limen   # 0.9.28 or later; `brew upgrade limen`
+brew install AlfonsoCampodonico/limen/limen   # 0.9.29 or later; `brew upgrade limen`
 sh dev/mac_app.sh        # makes build/Limen Code.app
 open "build/Limen Code.app"
 ```

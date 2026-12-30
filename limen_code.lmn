@@ -45,7 +45,7 @@ fn main(root: Root) -> Result[(), IoError] {
         g.go(|| work.run(root.ui, root.clock, here, homes, runner, asks, inbox))
         g.go(|| work.keep(runner, keys, inbox))
         g.go(|| runner.serve(root.stdin, root.stdout))
-        let mut state = app.first()
+        let mut state = { app.first() with logo: ui.photo(root.ui, embed_bytes("assets/icon.png")).ok() }
         while true {
             let left = ui.run(root.ui, "Limen Code", state, inbox, app.view, |mut a: app.App, m: app.Msg| {
                 app.step(mut a, m)
