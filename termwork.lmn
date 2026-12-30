@@ -116,7 +116,8 @@ fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ??
 // Runs a shell in the folder `at` until it ends, and gives the status it ended
 // with. `hear` brings what is typed, as {"keys": ...}, and the size when it is
 // another one, as {"columns": ..., "rows": ...}; `say` takes what is written.
-pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], say: fn(Str)) -> Result[json.Value, Str] {
+// `shell` is the one it is to be, or "" for the user's own.
+pub fn answer(exec: Exec, c: Foreign, shell: Str, ask: json.Value, hear: Chan[json.Value], say: fn(Str)) -> Result[json.Value, Str] {
     let at = text(ask, "at")
     if !at.starts_with("/") { return Err("`{at}` is no folder") }
     let p = pair(c)?
@@ -135,7 +136,7 @@ pub fn answer(exec: Exec, c: Foreign, ask: json.Value, hear: Chan[json.Value], s
     let read_all: Chan[()] = channel(0)
     let _ = group g interleaved until read_all.recv() {
         g.go(|| {
-            let r = exec.run("./seat", [p.name, at])
+            let r = exec.run("./seat", [p.name, at, shell])
             ended.set(Some(match r {
                 Ok(r) => if r.code != 0 && r.stderr.trim() != "" { Err(r.stderr.trim().replace("error: ", "")) } else { Ok(r.code) },
                 Err(e) => Err("The shell cannot be started: {e.message()}"),

@@ -106,9 +106,13 @@ Apple silicon comes first.
 - **Terminals** (⌘J) under the text: your own login shell in the folder that is
   open, as many as you want (⌥⌘J), each with its name in the strip above. Colours,
   full-screen programs, the pointer and 10,000 lines back are there. The strip's
-  upper edge is drawn to make them higher. The wheel goes to a terminal while it
-  has the keys. A folder that you go to leaves them as they are, and they end
-  with the app.
+  upper edge is drawn to make them higher. The wheel turns what is
+  under the pointer. A folder that you go to leaves them as they are, and they end
+  with the app. *Choose Shell…* picks another shell for new ones, such as Nushell,
+  also where Homebrew, cargo or Nix put it, and that is kept. With a shell that says
+  where it asks for a command (OSC 133), as Nushell does by itself, ⌘↑ and ⌘↓ go
+  from command to command and one that failed has a red mark. In Nushell a press
+  puts its cursor there.
 - **Go to a file**, **command palette**, **find** in a file and **search** in
   all of them.
 - It follows the folder: a file that is made, saved or deleted elsewhere shows within
@@ -140,6 +144,8 @@ nothing else of its own accord, and the window can ask only for what [gitwork.lm
 A terminal is the exception: the shell in it is started when you open one, runs
 as you, and can do all that you can. The window sends it what you type and paste
 and what programs in it ask of any terminal, without asking you first.
+The shell you choose has to be one that the second program finds itself, and is
+kept in `~/Library/Application Support/Limen Code/shell`.
 GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
 is asked only while the list or a pull request shows, and then once a minute, and
 told only what you send: a new pull request, a reply, a review or a merge.
@@ -209,6 +215,7 @@ With `:ro` after the path it can write nothing.
 | ⌘L, ⌥⌘N | the Agent view, and away; a new session in it |
 | ⌘J, ⌥⌘J | the terminals, and back; another one |
 | ⇧PgUp, ⇧PgDn | read back in a terminal |
+| ⌘↑, ⌘↓ | the command before, the next one, in a terminal |
 | ⌘B | the sidebar |
 | ⌘], ⌘[ or F7, ⇧F7 | next and previous change, also in other files |
 | ⌘Y | stage the change you are at, and go to the next; unstage it in what is staged |
@@ -281,6 +288,7 @@ previous change, `]` and `[` to files, and space scrolls.
 | `agents.lmn` | the sessions of agents, and what was said in them |
 | `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
 | `termwork.lmn`, `seat.lmn` | make a terminal, and put the shell in it |
+| `shells.lmn` | which shells there are, and the one that was chosen |
 | `term.lmn` | what the bytes that programs write make of a screen |
 | `shell.lmn` | a terminal as it is shown |
 | `chat.lmn` | a session of Claude Code in the window: what it says, asks and is told |

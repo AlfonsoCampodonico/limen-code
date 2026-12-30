@@ -9,8 +9,8 @@
 // It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
 // program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
 // a notification. `talk claude DIR FOLDER ARGS...` is `in` for one that is
-// talked with (chatwork.lmn). `seat TERMINAL FOLDER` is the user's shell in a terminal
-// (seat.lmn), and `foreign` is for termwork.lmn alone, to make terminals and pipes.
+// talked with (chatwork.lmn). `seat TERMINAL FOLDER SHELL` is the user's shell in a terminal
+// (seat.lmn), of those that shells.lmn finds, and `foreign` is for termwork.lmn alone, to make terminals and pipes.
 // What is typed there can start anything, so what holds the rest to the list
 // does not hold that. SCRATCH is a folder of its own, for texts that a program
 // reads from a file.
@@ -20,6 +20,7 @@ use gitwork
 use hubwork
 use json
 use replies
+use shells
 use termwork
 
 struct Hands {
@@ -32,6 +33,7 @@ struct Hands {
     scratch: (Str, Fs),
     // the file with Claude Code's own settings
     settings: Str,
+    shells: shells.Places,
 }
 
 // What it does. Whatever is not here can't be asked for.
@@ -43,7 +45,8 @@ fn answer(h: Hands, what: Str, ask: json.Value, hear: Chan[json.Value], say: fn(
         },
         "git" => gitwork.answer(h.exec, h.disk, h.scratch, ask, |s| say(json.Value.Str(s))),
         "hub" => hubwork.answer(h.exec, h.scratch, ask, |s| say(json.Value.Str(s))),
-        "terminal" => termwork.answer(h.exec, h.c, ask, hear, |s| say(json.Value.Str(s))),
+        "terminal" => termwork.answer(h.exec, h.c, shells.chosen(h.shells), ask, hear, |s| say(json.Value.Str(s))),
+        "shells" => shells.answer(h.shells, text(ask, "pick")),
         "chat" => chatwork.answer(h.exec, h.c, h.disk, h.scratch, h.settings, ask, hear, |s| say(json.Value.Str(s))),
         "agent" => replies.reply(h.exec, ask),
         _ => Err("it does not know how to {what}"),
@@ -60,7 +63,8 @@ fn main(root: Root) -> Result[(), Str] {
     let scratch = root.args().get(0) ?? ""
     if !scratch.starts_with("/") { return Err("it is started by Limen Code") }
     let own = root.env.get("CLAUDE_CONFIG_DIR") ?? ""
-    let h = Hands { exec: root.exec, c: root.foreign, disk: root.fs.read_only(), scratch: (scratch, root.fs.under(scratch.slice(1, scratch.len()))), settings: "{if own != "" { own } else { root.env.get("HOME") ?? "" }}/.claude.json" }
+    let known = |key: Str| root.env.get(key) ?? ""
+    let h = Hands { exec: root.exec, c: root.foreign, disk: root.fs.read_only(), scratch: (scratch, root.fs.under(scratch.slice(1, scratch.len()))), settings: "{if own != "" { own } else { root.env.get("HOME") ?? "" }}/.claude.json", shells: shells.places(root.fs, known("HOME"), known("SHELL"), known("PATH")) }
     let out = root.stdout
     // what goes on, how to stop it, and what is said to it
     let going: Shared[Map[Int, (Str, Chan[()], Chan[json.Value])]] = shared(map())
