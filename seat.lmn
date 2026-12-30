@@ -9,6 +9,7 @@ foreign "c" {
     fn open_file(path: Str, flags: Int32, ..., mode: Int32) -> Int32 = "open"
     fn login_tty(fd: Int32) -> Int32
     fn chdir(path: Str) -> Int32
+    fn on_signal(which: Int32, does: Handle) -> Handle = "signal"
 }
 
 @os("macos")
@@ -44,6 +45,9 @@ fn main(root: Root) -> Result[(), Str] {
     let fd = open_file(root.foreign, name, 2, 0)
     if fd < 0 { return Err("The terminal {name} cannot be opened") }
     if login_tty(root.foreign, fd) != 0 { return Err("The shell gets no terminal of its own") }
+    // What a script starts beside itself hears no Control-C, nor what it starts,
+    // and so on to here (HUP, INT, QUIT). The shell's programs are to hear them
+    for n in 1..<4 { let _ = on_signal(root.foreign, n.to_int32(), Handle { addr: 0 }) }
     let set = |key: Str| (root.env.get(key) ?? "") != ""
     let login = if set("SHELL") { root.env.get("SHELL") ?? "" } else { usual().0 }
     let other = args.get(2) ?? ""

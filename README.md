@@ -194,8 +194,8 @@ open "build/Limen Code.app"
 
 The app is signed for the Mac that built it, not notarised.
 
-On Linux, with a C compiler, GTK 4's headers (`libgtk-4-dev` on Debian and Ubuntu)
-and a Wayland session:
+On Linux, with a C compiler, the headers of GTK 4.10 or later
+(`libgtk-4-dev` on Debian and Ubuntu) and a Wayland session:
 
 ```sh
 sh dev/linux_app.sh      # makes build/linux/usr

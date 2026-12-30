@@ -54,5 +54,5 @@ goes before that:
 >
 > On Linux, in a Wayland session: with
 > [Limen's apt repository](https://alfonsocampodonico.github.io/limen-apt),
-> `sudo apt install limen-code`, on Ubuntu 22.04 or Debian 12 and later. Elsewhere
-> unpack the tarball from the releases, and run its `install.sh`.
+> `sudo apt install limen-code`, on Ubuntu 24.04 or Debian 13 and later. Elsewhere,
+> with GTK 4.10 or later, unpack the tarball from the releases, and run its `install.sh`.

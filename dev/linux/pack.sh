@@ -61,6 +61,6 @@ Description: fast, simple desktop editor for git repositories
  pull requests from GitHub and the sessions of coding agents. It takes a
  Wayland session.
 END
-# xz, not Ubuntu's zstd: Debian 12's tools and apt_index.py read it
+# xz, not Ubuntu's zstd: apt_index.py reads it with any Python 3
 dpkg-deb -Zxz --build --root-owner-group "$root" "dist/limen-code_${version}_$arch.deb"
 [ -z "$OWNER" ] || chown -R "$OWNER" build dist
