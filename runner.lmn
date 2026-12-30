@@ -4,7 +4,7 @@
 // system's sandbox: what holds it is that it may start only the programs it was
 // granted, and does only what is listed in `answer`.
 //
-//   runner --no-sandbox --grant fs=/ --grant 'exec=./in PROGRAM|...' --grant 'exec=./talk claude' --grant exec=./notify --grant exec=./render --grant exec=git --grant exec=gh --grant exec=./seat --grant foreign=c -- SCRATCH
+//   runner --no-sandbox --grant fs=/ --grant 'exec=./in claude' --grant 'exec=./talk claude|codex|opencode' --grant exec=./notify --grant exec=./render --grant exec=git --grant exec=gh --grant exec=./seat --grant foreign=c -- SCRATCH
 //
 // It is started where its two scripts are: `in PROGRAM FOLDER ARGS...` starts a
 // program in a folder, which Limen has no way to, and `notify TITLE TEXT` shows
@@ -21,7 +21,6 @@ use gitwork
 use hubwork
 use json
 use renderwork
-use replies
 use shells
 use termwork
 
@@ -51,14 +50,13 @@ fn answer(h: Hands, what: Str, ask: json.Value, hear: Chan[json.Value], say: fn(
         "terminal" => termwork.answer(h.exec, h.c, shells.chosen(h.shells), ask, hear, |s| say(json.Value.Str(s))),
         "shells" => shells.answer(h.shells, text(ask, "pick")),
         "chat" => chatwork.answer(h.exec, h.c, h.disk, h.scratch, h.settings, ask, hear, |s| say(json.Value.Str(s))),
-        "agent" => replies.reply(h.exec, ask),
         _ => Err("it does not know how to {what}"),
     }
 }
 
 // Whether it goes on once the window is closed. Git is not to be stopped half
 // way through a commit or a rebase, nor a review as it is sent.
-fn stays(what: Str) -> Bool { what == "agent" || what == "git" || what == "hub" }
+fn stays(what: Str) -> Bool { what == "git" || what == "hub" }
 
 fn text(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
 

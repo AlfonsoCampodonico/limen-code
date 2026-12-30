@@ -194,12 +194,14 @@ pub struct App {
     // and to notify, and whether to do that
     helped: Bool,
     notifies: Bool,
-    // the sessions of Claude Code that are held here, how many there were, the
+    // the sessions of agents that are held here, the agent that the last one is
+    // of, how many there were, the
     // folders that the user trusts, and one to go on with once it was read
     chats: List[chat.Chat],
+    talker: agents.Kind,
     chats_ever: Int,
     trusted: Map[Str, Bool],
-    going: Str,
+    going: Option[Target],
     // what came to a session's field at once and may be of several lines, with
     // what was before it: one for each time that the clipboard was asked
     dropped: List[(Str, Str)],
@@ -341,11 +343,11 @@ enum What {
     // more values for the one that is shown
     Manifests(Str),
     Values,
-    // what to say to an agent
-    Answer(agents.Kind, Str),
     // another session for the agent's view, and how the one there goes about it
     Sessions,
     Ways,
+    // which agent a new one is of
+    Talkers,
     // what allows more than what it asks for now
     Always,
     // a new pull request's text, its title first, and the branch it is for
@@ -406,7 +408,7 @@ pub enum Target {
     Tree,
     // what an agent and its user said, by the session's name
     Talk(agents.Kind, Str),
-    // a session of Claude Code that is held here
+    // a session of an agent that is held here
     Chat(Int),
     // what a pull request says. Its files are those of `Made` and `PartOf`,
     // with its number after a "#" for the commit. A comparison's has the name of
@@ -495,7 +497,7 @@ pub enum ToShell {
     Kinds(Str),
 }
 
-// What is to be done about a session of Claude Code that is held here.
+// What is to be done about a session of an agent that is held here.
 pub enum ToChat {
     Begin(Beginning),
     // a line for it, and that no more come
@@ -504,6 +506,7 @@ pub enum ToChat {
 }
 
 pub struct Beginning {
+    pub kind: agents.Kind,
     pub at: Str,
     // one to go on with, or "", also as another one, or once what runs of it
     // has ended
@@ -604,8 +607,7 @@ pub enum Ask {
     Watch(Bool, List[(agents.Kind, Str)]),
     // one of those now
     Listen(agents.Kind, Str),
-    // something to say to an agent that works in a folder; and a notification
-    Tell(agents.Kind, Str, Str, Str),
+    // a notification
     Notify(Str, Str),
     // the repository that this folder is in
     EnterTop(Str),
@@ -783,14 +785,12 @@ pub enum Msg {
     Agents(List[agents.Agent], List[agents.Kind]),
     // whether other programs can be started
     Helped(Bool),
-    // what is typed for an agent, that it is to be sent, and what came of it.
-    // A session of Claude Code goes on here instead
-    Reply(agents.Kind, Str),
-    Say(agents.Kind, Str, Str),
-    Went(Result[(), Str]),
-    // a new session of Claude Code in this folder, lines that came of one, and
-    // that its program is gone, with why
+    // to go on here with a session of an agent
+    GoOn(agents.Kind, Str),
+    // a new session in this folder, with the agent of the last one or with that,
+    // lines that came of one, and that its program is gone, with why
     NewChat,
+    NewWith(agents.Kind),
     // shows the agent's view, gives it the keys, or puts it away; or just away
     ToAgent,
     NoAgent,
@@ -992,9 +992,10 @@ pub fn first() -> App {
         helped: false,
         notifies: true,
         chats: [],
+        talker: agents.Kind.Claude,
         chats_ever: 0,
         trusted: map(),
-        going: "",
+        going: None,
         dropped: [],
         aside: false,
         aside_wide: 420.0,
@@ -1468,7 +1469,7 @@ fn files(a: App) -> List[(ui.Place, Act)] {
 fn agent_places(a: App) -> List[(ui.Place, Act)] {
     let q = a.query.to_lower()
     let mut out: List[(ui.Place, Act)] = []
-    if a.helped && a.path != "" && q == "" { out.push((ui.Place(ui.Compose, "New Claude Code Session"), Does(NewChat))) }
+    if a.helped && a.path != "" && q == "" { out.push((ui.Place(ui.Compose, "New Session"), Does(NewChat))) }
     let here = a.chats.filter(|c| has(c.called(), q) || has(c.at, q))
     if here.len() > 0 {
         out.push((ui.Section("In This Window"), Stay))
@@ -1637,7 +1638,7 @@ fn title(a: App, t: Target) -> Str {
         Plain(path) => base(path),
         Tree => "Git Graph",
         Talk(kind, _) => agent_of(a, t).map(|x| x.title) ?? agents.called(kind),
-        Chat(n) => chat_of(a, n).map(|c| c.called()) ?? "Claude Code",
+        Chat(n) => chat_of(a, n).map(|c| c.called()) ?? "Session",
         Rendered(dir, values, of) => {
             let at = if of == "" { "" } else if of.starts_with("#") { ", {of}" } else { ", {versus.called(versus.read(of).map(|v| v.other) ?? of)}" }
             let with = values.map(|v| values_name(v)).join(", ")
@@ -1925,7 +1926,7 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
             [
                 ui.Item("Open Conversation", "", Reveal(Talk(kind, id))),
                 usable(at != "", ui.Item("Open Changes", "", ItsChanges(at))),
-                usable(a.helped, ui.Item(if kind == agents.Kind.Claude { "Continue Here" } else { "Reply…" }, "", Reply(kind, id))),
+                usable(a.helped, ui.Item("Continue Here", "", GoOn(kind, id))),
                 ui.Line,
                 usable(at != "", ui.Item("Copy Folder's Path", "", Put(at))),
                 ui.Item("Copy Session ID", "", Put(id)),
@@ -2239,13 +2240,16 @@ fn commands(a: App) -> List[(Str, List[Command])] {
         ("Pull Request", pull_commands(a)),
         ("Agent", [
             Command { title: "Agent View", keys: "L", on: a.helped && folder, ticked: Some(a.aside), does: Some(ToAgent) },
-            c("New Claude Code Session", "alt+N", a.helped && folder, NewChat),
+            c("New Claude Code Session", "alt+N", a.helped && folder, NewWith(agents.Kind.Claude)),
+            c("New Codex Session", "", a.helped && folder, NewWith(agents.Kind.Codex)),
+            c("New OpenCode Session", "", a.helped && folder, NewWith(agents.Kind.OpenCode)),
+            line,
             c("Stop", "", held.map(|c| c.busy) ?? false, StopChat),
             c("End Session", "", held.is_some(), EndChat(held.map(|c| c.id) ?? 0)),
             line,
-        ] + chat.ways().map(|w| Command { title: w.1, keys: "", on: held.is_some(), ticked: Some(held.map(|c| c.way) == Some(w.0)), does: Some(GoAbout(w.0)) }) + [
+        ] + (held ?? chat.new(0, agents.Kind.Claude, "")).ways().map(|w| Command { title: w.1, keys: "", on: held.is_some(), ticked: Some(held.map(|c| c.way) == Some(w.0)), does: Some(GoAbout(w.0)) }) + [
             line,
-            c(if talk.map(|x| x.kind) == Some(agents.Kind.Claude) { "Continue Here" } else { "Reply…" }, "alt+R", a.helped && talk.is_some(), if let Some(x) = talk { Reply(x.kind, x.id) } else { Show(Side.Agents) }),
+            c("Continue Here", "alt+R", a.helped && talk.is_some(), if let Some(x) = talk { GoOn(x.kind, x.id) } else { Show(Side.Agents) }),
             c("Next One That Waits", "alt+W", a.agents.any(|x| x.state == agents.State.Waiting), NextWaiting),
             line,
             Command { title: "Notify When One Waits", keys: "", on: a.helped, ticked: Some(a.helped && a.notifies), does: Some(Notifies) },
@@ -3454,13 +3458,6 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
                 [said("Your name and mail for commits, as Ada Lovelace <ada@example.com>")]
             }
         },
-        Answer(kind, id) => {
-            let Some(x) = agent_of(a, Talk(kind, id)) else { return [said("This session is not there any more")] }
-            let why = agents.deaf(x)
-            if why != "" { return [said(why)] }
-            let how = [said("A window of {agents.called(kind)} that has it open does not show this")]
-            [if line == "" { said("Type what to say to {agents.called(kind)} in {base(x.at)}") } else { one("Send to {agents.called(kind)} in {base(x.at)}", Say(kind, id, line)) }] + how
-        },
         Proposal => [],
         Sessions => session_picks(a, line.to_lower()),
         Always => {
@@ -3468,7 +3465,8 @@ fn answers(a: App, what: What, text: Str) -> List[Choice] {
             let Some(w) = c.wishes.first() else { return [] }
             w.answers.with_index().filter(|p| p.0 > 0 && p.0 < w.answers.len() - 1 && has(p.1.0, line.to_lower())).map(|p| one(p.1.0, Granted(c.id, w.key(), p.0)))
         },
-        Ways => chat.ways().filter(|w| has(w.1, line.to_lower())).map(|w| { one(w.1, GoAbout(w.0)) with note: if chat_here(a).map(|c| c.way) == Some(w.0) { "now" } else { "" } }),
+        Ways => (chat_here(a).map(|c| c.ways()) ?? []).filter(|w| has(w.1, line.to_lower())).map(|w| { one(w.1, GoAbout(w.0)) with note: if chat_here(a).map(|c| c.way) == Some(w.0) { "now" } else { "" } }),
+        Talkers => agents.every().filter(|k| has(agents.called(k), line.to_lower())).map(|k| { one(agents.called(k), NewWith(k)) with note: if chat_here(a).map(|c| c.kind) == Some(k) { "now" } else { "" } }),
         Toward => {
             let all = a.start.map(|s| s.bases) ?? []
             let some = all.filter(|b| has(b, line.to_lower())).take(50)
@@ -4551,7 +4549,7 @@ fn current(a: App, of: Target) -> List[git.Change] {
 
 fn go_to(mut a: App, of: Target) {
     // a session that is held here is shown as it is here
-    if let Talk(Claude, id) = of && let Some(c) = a.chats.find(|c| c.session == id) { return go_to(mut a, Chat(c.id)) }
+    if let Talk(kind, id) = of && let Some(c) = a.chats.find(|c| c.kind == kind && c.session == id) { return go_to(mut a, Chat(c.id)) }
     if let Chat(n) = of { return aside_to(mut a, n) }
     // a submodule's folder is no file: it opens as the repository it is
     if let Plain(path) = of && let Some(n) = is_module(a, path) {
@@ -4728,7 +4726,7 @@ fn act(mut a: App, what: Act) {
     match what {
         Stay => {},
         // one that can go on is there to go on with
-        To(Talk(Claude, id)) if a.helped && (agent_of(a, Talk(agents.Kind.Claude, id)).map(|x| agents.deaf(x) == "") ?? false) => go_on(mut a, id),
+        To(Talk(kind, id)) if a.helped && (agent_of(a, Talk(kind, id)).map(|x| agents.deaf(x) == "") ?? false) => go_on(mut a, kind, id),
         To(of) => go_to(mut a, of),
         Fold(path) => turn(mut a, path),
         Near(n) => if !n.here && !n.gone { act_on(mut a, GoIn(n.path)) },
@@ -5709,9 +5707,9 @@ fn found(mut a: App, s: git.Status) {
 fn loaded(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Section]) {
     if a.aside_tab.any(|t| t.of == of) { within_pane(mut a, |mut p: App| put(mut p, of, from, sections)) }
     put(mut a, of, from, sections)
-    if let Talk(Claude, id) = of && a.going == id && !a.inside {
-        a.going = ""
-        go_on(mut a, id)
+    if let Talk(kind, id) = of && a.going == Some(of) && !a.inside {
+        a.going = None
+        go_on(mut a, kind, id)
     }
 }
 
@@ -6021,23 +6019,16 @@ fn act_on(mut a: App, m: Msg) {
         },
         Helped(yes) => { a.helped = yes },
         Notifies => { a.notifies = !a.notifies },
-        Reply(kind, id) => if kind == agents.Kind.Claude { go_on(mut a, id) } else { act_on(mut a, Field(Answer(kind, id))) },
-        Say(kind, id, text) => if let Some(x) = agent_of(a, Talk(kind, id)) && agents.deaf(x) == "" {
-            a.asks.push(Tell(kind, id, x.at, text))
-            a.said = "Sent to {agents.called(kind)} in {base(x.at)}"
-        },
-        Went(came) => if let Err(why) = came {
-            a.said = ""
-            a.trouble = "Not sent, or broken off: {why}"
-        },
-        NewChat => new_chat(mut a),
+        GoOn(kind, id) => go_on(mut a, kind, id),
+        NewChat => new_chat(mut a, a.talker),
+        NewWith(kind) => new_chat(mut a, kind),
         ToAgent => if !a.aside {
             match a.aside_tab.first() {
                 Some(t) if a.helped => {
                     a.aside = true
                     aside_focus(mut a)
                 },
-                _ => new_chat(mut a),
+                _ => new_chat(mut a, a.talker),
             }
         } else if aside_types(a) { act_on(mut a, NoAgent) } else { aside_focus(mut a) },
         NoAgent => {
@@ -6051,7 +6042,7 @@ fn act_on(mut a: App, m: Msg) {
         StopChat => if let Some(c) = chat_here(a) && c.busy && !c.stopping {
             let mut c = c
             let line = c.stop()
-            a.asks.push(Session(c.id, Tell_(line)))
+            if line != "" { a.asks.push(Session(c.id, Tell_(line))) }
             keep_chat(mut a, c)
         },
         EndChat(n) => end_chat(mut a, n),
@@ -6059,7 +6050,7 @@ fn act_on(mut a: App, m: Msg) {
         GoAbout(way) => if let Some(c) = chat_here(a) {
             let mut c = c
             let line = c.go_about(way)
-            if c.runs { a.asks.push(Session(c.id, Tell_(line))) }
+            if c.runs && line != "" { a.asks.push(Session(c.id, Tell_(line))) }
             keep_chat(mut a, c)
         },
         NextWaiting => {
@@ -6489,7 +6480,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, wrap: a.wrap, exact: a.exact, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, talker: a.talker, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -6766,7 +6757,7 @@ fn resize(mut a: App, to: Float) {
     a.size = size
 }
 
-// ---------- Claude Code ----------
+// ---------- the sessions held here ----------
 
 fn chat_of(a: App, n: Int) -> Option[chat.Chat] { a.chats.find(|c| c.id == n) }
 
@@ -6775,12 +6766,12 @@ fn shown_chat(a: App) -> Option[chat.Chat] {
 }
 
 // Whether a session is one that is held here.
-fn holds(a: App, x: agents.Agent) -> Bool { x.kind == agents.Kind.Claude && a.chats.any(|c| c.session == x.id) }
+fn holds(a: App, x: agents.Agent) -> Bool { a.chats.any(|c| c.kind == x.kind && c.session == x.id) }
 
 fn chat_tools(a: App) -> List[ui.Tool[Msg]] {
     if !a.helped { return [] }
     if let Some(x) = shown_agent(a) {
-        return [ui.Action(ui.Compose, if x.kind == agents.Kind.Claude { "Continue Here" } else { "Reply" }, Reply(x.kind, x.id))]
+        return [ui.Action(ui.Compose, "Continue Here", GoOn(x.kind, x.id))]
     }
     []
 }
@@ -6793,15 +6784,15 @@ fn keep_chat(mut a: App, c: chat.Chat) {
 
 fn show_chat(mut a: App, n: Int) {
     let Some(c) = chat_of(a, n) else { return }
-    if (a.tabs + a.aside_tab).any(|t| t.of == Chat(n)) { loaded(mut a, Chat(n), [], [doc.whole("Claude Code.md", c.page().replace("\0", "").to_bytes())]) }
+    if (a.tabs + a.aside_tab).any(|t| t.of == Chat(n)) { loaded(mut a, Chat(n), [], [doc.whole("{agents.called(c.kind)}.md", c.page().replace("\0", "").to_bytes())]) }
 }
 
 // Goes on here with a session that was held elsewhere. What was said in it is
 // read first.
-fn go_on(mut a: App, id: Str) {
-    let of = Talk(agents.Kind.Claude, id)
+fn go_on(mut a: App, kind: agents.Kind, id: Str) {
+    let of = Talk(kind, id)
     if !a.helped { return }
-    if a.chats.any(|c| c.session == id) { return go_to(mut a, of) }
+    if a.chats.any(|c| c.kind == kind && c.session == id) { return go_to(mut a, of) }
     let Some(x) = agent_of(a, of) else { return }
     if agents.deaf(x) != "" {
         a.said = agents.deaf(x)
@@ -6809,15 +6800,16 @@ fn go_on(mut a: App, id: Str) {
     }
     let Some(t) = (a.aside_tab + a.tabs).find(|t| t.of == of && t.loaded) else {
         // it is read in the view it goes on in
-        a.going = id
+        a.going = Some(of)
         leave_blank(mut a)
         a.aside_tab = [new_tab(a, of)]
-        a.asks.push(Listen(agents.Kind.Claude, id))
+        a.asks.push(Listen(kind, id))
         a.aside = true
         return aside_focus(mut a)
     }
     let before = t.sections.first().map(|s| s.new.lines.join("\n")) ?? ""
     a.chats_ever = a.chats_ever + 1
+    a.talker = kind
     a.chats.push(chat.resumed(a.chats_ever, x, before))
     // what only showed it has done its part
     if let Some(p) = a.tabs.with_index().find(|p| p.1.of == of) {
@@ -6828,7 +6820,7 @@ fn go_on(mut a: App, id: Str) {
 }
 
 fn begin_chat(mut a: App, c: chat.Chat) {
-    a.asks.push(Session(c.id, Begin(Beginning { at: c.at, session: c.session, fork: c.fork, behind: c.behind, way: c.way, trusted: a.trusted.contains(c.at) })))
+    a.asks.push(Session(c.id, Begin(Beginning { kind: c.kind, at: c.at, session: c.session, fork: c.fork, behind: c.behind, way: c.way, trusted: a.trusted.contains(c.at) })))
     a.asks.push(Session(c.id, Tell_(c.last)))
 }
 
@@ -6836,7 +6828,7 @@ fn say_in_chat(mut a: App, c: chat.Chat, text: Str) {
     let mut c = c
     let line = c.say(text)
     c.write("", 0)
-    if c.runs { a.asks.push(Session(c.id, Tell_(line))) } else {
+    if c.runs { if line != "" { a.asks.push(Session(c.id, Tell_(line))) } } else {
         c.runs = true
         begin_chat(mut a, c)
     }
@@ -6869,7 +6861,7 @@ fn chat_heard(mut a: App, n: Int, lines: Str) {
             Ended => if seen { "" } else { "its turn has ended" },
             Asks(what) => what,
         }
-        if text != "" && a.helped && a.notifies { a.asks.push(Notify("Claude Code waits in {base(c.at)}", "{c.called()}: {text}")) }
+        if text != "" && a.helped && a.notifies { a.asks.push(Notify("{agents.called(c.kind)} waits in {base(c.at)}", "{c.called()}: {text}")) }
     }
     keep_chat(mut a, c)
     // what it asks about is at the end, and has to be seen before the answer
@@ -6925,7 +6917,8 @@ fn end_chat(mut a: App, n: Int) {
     let Some(c) = chat_of(a, n) else { return }
     if c.runs {
         let mut c = c
-        if c.busy { a.asks.push(Session(n, Tell_(c.stop()))) }
+        let line = if c.busy { c.stop() } else { "" }
+        if line != "" { a.asks.push(Session(n, Tell_(line))) }
         a.asks.push(Session(n, Finish_))
     }
     a.chats = a.chats.filter(|c| c.id != n)
@@ -7079,26 +7072,31 @@ fn leave_blank(mut a: App) {
     if let Chat(n) = t.of { a.chats = a.chats.filter(|c| c.id != n || !c.is_blank() || c.typed().trim() != "") }
 }
 
-fn new_chat(mut a: App) {
+// One that nothing was said to yet becomes that agent's, with what is typed.
+fn new_chat(mut a: App, kind: agents.Kind) {
     if !a.helped || a.path == "" { return }
-    if let Some(c) = a.chats.find(|c| c.is_blank() && c.at == a.path) { return aside_to(mut a, c.id) }
+    a.talker = kind
+    if let Some(c) = a.chats.find(|c| c.is_blank() && c.at == a.path) {
+        if c.kind != kind { a.chats = a.chats.map(|x| if x.id == c.id { c.turn_to(kind) } else { x }) }
+        return aside_to(mut a, c.id)
+    }
     a.chats_ever = a.chats_ever + 1
-    a.chats.push(chat.new(a.chats_ever, a.path))
+    a.chats.push(chat.new(a.chats_ever, kind, a.path))
     aside_to(mut a, a.chats_ever)
 }
 
-// The sessions to go to: those held here, then the others of Claude Code.
+// The sessions to go to: those held here, then the others.
 fn session_picks(a: App, q: Str) -> List[Choice] {
     let one = |text: Str, note: Str, does: Msg| Choice { text: text, marked: [], note: note, does: Some(does) }
     let now = chat_here(a).map(|c| c.id)
     let mut out = a.chats.filter(|c| has(c.called(), q)).map(|c| one(c.called(), if Some(c.id) == now { "shown" } else if c.note() == "" { base(c.at) } else { c.note() }, Reveal(Chat(c.id))))
     for x in a.agents {
-        if x.kind == agents.Kind.Claude && !holds(a, x) && has(x.title, q) {
-            out.push(one(x.title, "{base(x.at)}, {if x.ago == "now" { "now" } else { "{x.ago} ago" }}", if agents.deaf(x) == "" { Reply(x.kind, x.id) } else { Reveal(Talk(x.kind, x.id)) }))
+        if !holds(a, x) && (has(x.title, q) || has(agents.called(x.kind), q)) {
+            out.push(one(x.title, "{agents.called(x.kind)}, {base(x.at)}, {if x.ago == "now" { "now" } else { "{x.ago} ago" }}", if agents.deaf(x) == "" { GoOn(x.kind, x.id) } else { Reveal(Talk(x.kind, x.id)) }))
         }
     }
     if q == "" {
-        if a.lacks.contains(agents.Kind.Claude) { out.push(one("Look for earlier sessions…", "", Introduce(agents.Kind.Claude))) }
+        for k in a.lacks { out.push(one("Look for sessions of {agents.called(k)}…", "", Introduce(k))) }
         if let Some(c) = chat_here(a) && !c.is_blank() { out.push(one("End this session", "", EndChat(c.id))) }
     }
     if out.is_empty() { [Choice { text: "No such session", marked: [], note: "", does: None }] } else { out }
@@ -7222,8 +7220,15 @@ fn pane_controls(a: App) -> List[ui.Control] {
     ] + box_controls(a)
     if let Some(c) = shown_chat(a) {
         let y = a.area.1 + box_tall(a) - foot()
-        let way = chat.ways().find(|w| w.0 == c.way).map(|w| w.1) ?? "As Your Settings Say"
-        out.push({ ui.control(heads() + 4, ui.Push, 12.0, y, across(a, way, 13.0) + 44.0, 28.0, way) with icon: Some(ui.Icon.Down), both: true, glass: true })
+        let way = c.ways().find(|w| w.0 == c.way).map(|w| w.1) ?? "As Your Settings Say"
+        let mut x = 12.0
+        for (id, text) in (if c.is_blank() { [(7, agents.called(c.kind))] } else { [] }) + [(4, way)] {
+            let wide = across(a, text, 13.0) + 44.0
+            // the second one only where it has room
+            if x > 12.0 && x + wide > w - 84.0 { continue }
+            out.push({ ui.control(heads() + id, ui.Push, x, y, wide, 28.0, text) with icon: Some(ui.Icon.Down), both: true, glass: true })
+            x = x + wide + 8.0
+        }
         // one that works can be told more, or stopped
         let stops = c.busy && c.typed() == ""
         out.push({ ui.control(heads() + 5, if stops || c.typed().trim() == "" { ui.Push } else { ui.Main }, w - 76.0, y, 64.0, 28.0, if stops { "Stop" } else { "Send" }) with off: if stops { c.stopping } else { c.typed().trim() == "" }, glass: true })
@@ -7251,9 +7256,10 @@ fn pane_pressed(mut a: App, id: Int) {
             let at = if let Some(c) = shown_chat(a) { c.at } else { agent_of(a, a.tabs[0].of).map(|x| x.at) ?? "" }
             if at != "" { act_on(mut a, ItsChanges(at)) }
         },
-        2 => act_on(mut a, NewChat),
+        2 => act_on(mut a, NewWith(shown_chat(a).map(|c| c.kind) ?? a.talker)),
         3 => act_on(mut a, NoAgent),
         4 => if had != Some(Ways) { ask_for(mut a, Ways, "") },
+        7 => if had != Some(Talkers) { ask_for(mut a, Talkers, "") },
         6 => if had != Some(Always) { ask_for(mut a, Always, "") },
         5 => if let Some(c) = shown_chat(a) {
             if c.typed().trim() != "" { let _ = box_key(mut a, c, "Enter", ui.held(false, false, false)) } else { act_on(mut a, StopChat) }
@@ -7390,17 +7396,15 @@ fn box_controls(a: App) -> List[ui.Control] {
     let top = a.area.1 + 8.0 + asked.len().to_float() * box_row()
     let mut out = (c.wishes.first().map(|w| answer_buttons(a, c, w, top)) ?? []).map(|c| { c with glass: true })
     if !a.aside_keys || a.over.is_some() {
-        out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: talk_hint() })
+        out.push({ ui.control(talks(), ui.Unfocused, 12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text) with hint: "Message {agents.called(c.kind)}" })
     }
     out
 }
 
-fn talk_hint() -> Str { "Message Claude Code" }
-
 fn box_field(a: App) -> Option[ui.Edit] {
     let c = shown_chat(a)?
     let takes = ["Enter", "Escape", "Tab", "Up", "Down", "PageUp", "PageDown"] + if c.over.len() > 0 && c.from == 0 && c.to == 0 { ["Backspace"] } else { [] }
-    Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { talk_hint() } else { "" }, takes: takes })
+    Some({ ui.edit(12.0, a.area.1 + box_tall(a) - 36.0 - foot(), a.room.0 - 24.0, 28.0, c.text, c.from, c.to) with bezel: true, hint: if c.typed() == "" { "Message {agents.called(c.kind)}" } else { "" }, takes: takes })
 }
 
 // Takes what is for the field and the answers; false for anything else.
@@ -7460,7 +7464,7 @@ fn box_key(mut a: App, c: chat.Chat, k: Str, held: ui.Held) -> Bool {
         } else { say_in_chat(mut a, c, typed.trim()) },
         "Escape" => act_on(mut a, StopChat),
         "Tab" if held.shift => {
-            let all = chat.ways()
+            let all = c.ways()
             let at = all.with_index().find(|p| p.1.0 == c.way).map(|p| p.0) ?? -1
             act_on(mut a, GoAbout(all[(at + 1) % all.len()].0))
         },
@@ -9088,7 +9092,7 @@ test "the agents, what one said, and what it changed" {
     t.tell(press(t.state, "Codex"))
     assert_eq(t.state.asks.last(), Some(Meet(agents.Kind.Codex)))
     let one = |id: Str, title: Str, state: agents.State, doing: Str| agents.made_up(id, title, "/r/demo", state, doing)
-    let some = [one("a", "Fix the port", Working, "Bash: make"), one("b", "Bump it", Waiting, ""), one("c", "Old", Over, "")]
+    let some = [one("a", "Fix the port", Working, "Bash: make"), one("b", "Bump it", Waiting, ""), one("c", "Old", agents.State.Over, "")]
     t.tell(Msg.Agents(some, [agents.Kind.Codex, agents.Kind.OpenCode]))
     assert(lists(t.state, "demo, 1 waiting") && lists(t.state, "Earlier Today (1)"))
     assert(lists(t.state, "Claude Code, Bash: make") && lists(t.state, "Claude Code, waits, 3 min") && lists(t.state, "Claude Code, demo, 3 min"))
@@ -9139,7 +9143,7 @@ test "agents by worktree, and those that wait first" {
     let mut t = began()
     let one = |id: Str, at: Str, state: agents.State| agents.made_up(id, "T{id}", at, state, "")
     t.tell(Show(Side.Agents))
-    t.tell(Msg.Agents([one("a", "/w/x/app", Working), one("b", "/w/y/app", Waiting), { one("c", "/w/y/app/sub", Working) with top: "/w/y/app", branch: "topic" }, one("d", "/w/z", Over)], []))
+    t.tell(Msg.Agents([one("a", "/w/x/app", Working), one("b", "/w/y/app", Waiting), { one("c", "/w/y/app/sub", Working) with top: "/w/y/app", branch: "topic" }, one("d", "/w/z", agents.State.Over)], []))
     let titles = t.state.list.map(|p| "{p.0}").map(|s| s.split("\"").get(1) ?? "")
     assert_eq(titles, ["y/app, topic, 1 waiting", "Tb", "Tc", "x/app", "Ta", "Earlier Today (1)", "Td"])
     assert(lists(t.state, "Claude Code, sub, thinking"))
@@ -9155,7 +9159,7 @@ test "a word to an agent, and a notification when one waits" {
     let of = Talk(agents.Kind.Claude, "abcdef-1")
     t.tell(Reveal(of))
     // not where nothing can be started
-    assert(!t.click("Reply") && !t.menu("Reply…"))
+    assert(!t.click("Continue Here") && !t.menu("Continue Here"))
     t.tell(Helped(true))
     t.tell(Msg.Agents([one(Waiting)], []))
     assert_eq(t.state.asks.last(), Some(Notify("Claude Code waits in demo", "Fix it: its turn has ended")))
@@ -9164,24 +9168,6 @@ test "a word to an agent, and a notification when one waits" {
     assert_eq(t.state.asks.last(), Some(Notify("Claude Code waits in demo", "Fix it: asks: permission")))
     t.tell(Msg.Agents([{ one(Waiting) with asks: true, doing: "asks: permission" }], []))
     assert_eq(t.state.asks.len(), asked + 1)
-    // Codex hears nothing while it works
-    let type_in = |mut t: ui.Trial[App, Msg], s: Str| hears(mut t, ui.Edited(s, s.len(), s.len()))
-    let other = |state: agents.State| { agents.made_up("cd-1", "Try it", "/r/demo", state, "") with kind: agents.Kind.Codex }
-    t.tell(Msg.Agents([one(Waiting), other(Working)], []))
-    t.tell(Reveal(Talk(agents.Kind.Codex, "cd-1")))
-    let asked = t.state.asks.len()
-    assert(t.click("Reply"))
-    type_in(mut t, "go on")
-    hears(mut t, ui.Pressed("Enter", no_keys()))
-    assert_eq(t.state.asks.len(), asked)
-    t.tell(Msg.Agents([one(Waiting), other(Waiting)], []))
-    t.tell(Reply(agents.Kind.Codex, "cd-1"))
-    type_in(mut t, "go on")
-    hears(mut t, ui.Pressed("Enter", no_keys()))
-    assert_eq(t.state.asks.last(), Some(Tell(agents.Kind.Codex, "cd-1", "/r/demo", "go on")))
-    assert(t.state.over.is_none())
-    t.tell(Went(Err("codex is not installed")))
-    assert(status(t.state).contains("codex is not installed"))
     // no more of them, once that is off, also in another folder
     assert(t.menu("Notify When One Waits"))
     t.tell(Opened("other", true))
@@ -9763,7 +9749,7 @@ test "a session of Claude Code goes on here" {
     t.tell(Msg.Agents([one], []))
     let of = Talk(agents.Kind.Claude, "s1")
     // from the list: what was said is read first
-    t.tell(Reply(agents.Kind.Claude, "s1"))
+    t.tell(GoOn(agents.Kind.Claude, "s1"))
     assert_eq(aside_of(t.state), Some(of))
     t.tell(Loaded(of, [], [doc.whole("Claude Code.md", "# Fix it\n\nearlier words\n".to_bytes())]))
     assert_eq(aside_of(t.state), Some(Chat(1)))
@@ -9775,9 +9761,52 @@ test "a session of Claude Code goes on here" {
     }))
     // not one that works
     t.tell(Msg.Agents([{ one with id: "s2", state: Working }], []))
-    t.tell(Reply(agents.Kind.Claude, "s2"))
+    t.tell(GoOn(agents.Kind.Claude, "s2"))
     assert_eq(t.state.chats.len(), 1)
     assert(t.state.said != "")
+}
+
+test "Codex goes on here as well, and a new session is of the agent that is picked" {
+    let mut t = opened()
+    t.tell(Helped(true))
+    t.tell(At("/r/demo"))
+    hears(mut t, ui.Sized(1200.0, 700.0))
+    let other = |state: agents.State| { agents.made_up("cd-1", "Try it", "/r/demo", state, "") with kind: agents.Kind.Codex }
+    let of = Talk(agents.Kind.Codex, "cd-1")
+    t.tell(Msg.Agents([other(Working)], []))
+    t.tell(GoOn(agents.Kind.Codex, "cd-1"))
+    assert(t.state.chats.is_empty() && t.state.said != "")
+    t.tell(Msg.Agents([other(Waiting)], []))
+    t.tell(GoOn(agents.Kind.Codex, "cd-1"))
+    t.tell(Loaded(of, [], [doc.whole("Codex.md", "# Try it\n\nearlier words\n".to_bytes())]))
+    assert_eq(aside_of(t.state), Some(Chat(1)))
+    enters(mut t, "go on")
+    assert(t.state.asks.any(|x| match x {
+        Session(1, Begin(b)) => b.kind == agents.Kind.Codex && b.session == "cd-1",
+        _ => false,
+    }))
+    assert(match t.state.asks.last() {
+        Some(Session(1, Tell_(s))) => s.contains("initialize"),
+        _ => false,
+    })
+    // nothing is sent before it can be told
+    let sent = |a: App| a.asks.filter(|x| if let Session(..) = x { true } else { false }).len()
+    let n = sent(t.state)
+    enters(mut t, "and more")
+    assert_eq(sent(t.state), n)
+    t.tell(Heard(1, `{"id":1,"result":{}}`))
+    assert_eq(sent(t.state), n + 1)
+    // a new one is of the same agent, and becomes another's with what is typed
+    let of = |a: App, text: Str| controls(a).find(|c| c.text == text).map(|c| c.id) ?? 0
+    t.tell(NewChat)
+    assert_eq(t.state.chats.map(|c| c.kind), [agents.Kind.Codex, agents.Kind.Codex])
+    hears(mut t, ui.Edited("Fix", 3, 3))
+    hears(mut t, ui.Clicked(of(t.state, "Codex")))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq((t.state.chats.len(), t.state.chats[1].kind, t.state.chats[1].text), (2, agents.Kind.OpenCode, "Fix"))
+    assert(page_text(t.state).contains("OpenCode in"))
 }
 
 test "several lines in a session's field" {

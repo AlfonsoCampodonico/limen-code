@@ -302,6 +302,9 @@ fn leads(path: Str) -> Str {
 
 pub fn code(s: Str) -> Str { "`{s.replace("`", "'")}`" }
 
+// What changed in a file from one text to another.
+pub fn changed(path: Str, old: Str, new: Str) -> Turn { Changed(path, compared(old, new)) }
+
 // What changed from one text to another, with a sign before each line.
 fn compared(old: Str, new: Str) -> Str {
     let (a, b) = (diff.text(old), diff.text(new))

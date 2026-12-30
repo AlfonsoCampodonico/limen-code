@@ -1,0 +1,520 @@
+// How Codex and OpenCode are talked with from another program: JSON-RPC, a line
+// each way. `codex app-server` has threads and turns, `opencode acp` has the
+// Agent Client Protocol. Makes of what they say what chat.lmn shows. No I/O.
+use agents
+use json
+
+pub struct Peer {
+    kind: agents.Kind,
+    at: Str,
+    // the session, and whether it is open there
+    session: Str,
+    met: Bool,
+    ready: Bool,
+    // how many requests were sent, and what for, as long as no answer came
+    count: Int,
+    asked: List[(Int, Str)],
+    // what was said before the session was open
+    queue: List[Str],
+    // Codex's turn, and whether that is to stop as soon as it has a name
+    turn: Str,
+    stops: Bool,
+    // what the model does, by its names: which tool, the files of a change, and
+    // whether it is shown
+    tools: Map[Str, Str],
+    files: Map[Str, List[json.Value]],
+    shown: List[Str],
+    // OpenCode's requests that wait for an answer
+    waits: List[Str],
+    // the message that comes now
+    part: Str,
+    why: Str,
+    // how it goes about it, and whether that was picked here
+    pub way: Str,
+    picked: Bool,
+    pub ways: List[(Str, Str)],
+    // the way is set as earlier versions of the protocol have it
+    old: Bool,
+}
+
+// What it asks before it goes on. An answer has what is sent for it; the first
+// allows it and the last does not.
+pub struct Asked {
+    pub id: Str,
+    pub title: Str,
+    pub answers: List[(Str, json.Value)],
+}
+
+pub enum Heard {
+    // to be sent back at once
+    Send(Str),
+    Named(Str),
+    // a part of a text, and the whole of one
+    Text(Str),
+    Whole(Str),
+    // the text that came is one, and another begins
+    Break,
+    Turns(List[agents.Turn]),
+    Failed(Str),
+    Asks(Asked),
+    // that was answered, or is not asked any more
+    Gone(Str),
+    Works,
+    // the turn is over: whether it was stopped, and why it broke off
+    Over(Bool, Str),
+}
+
+pub fn new(kind: agents.Kind, at: Str, session: Str) -> Peer {
+    Peer { kind: kind, at: at, session: session, met: false, ready: false, count: 0, asked: [], queue: [], turn: "", stops: false, tools: map(), files: map(), shown: [], waits: [], part: "", why: "", way: "", picked: false, ways: usual(kind), old: false }
+}
+
+// Before it says itself which there are.
+fn usual(kind: agents.Kind) -> List[(Str, Str)] {
+    if kind == agents.Kind.Codex { [("read-only", "Ask Before Edits"), ("workspace-write", "Edit Without Asking")] } else { [("build", "Build"), ("plan", "Plan")] }
+}
+
+// Its program is started anew: only what was picked stays.
+pub fn again(self: Peer, session: Str) -> Peer {
+    { new(self.kind, self.at, session) with way: self.way, picked: self.picked, ways: self.ways }
+}
+
+fn word(v: json.Value, key: Str) -> Str { v.get(key).flat_map(|x| x.as_str()) ?? "" }
+
+fn items(v: json.Value, key: Str) -> List[json.Value] { v.get(key).flat_map(|x| x.as_list()) ?? [] }
+
+fn part(v: json.Value, key: Str) -> json.Value { v.get(key) ?? json.Null }
+
+fn obj(fields: List[(Str, json.Value)]) -> json.Value { json.Value.Obj(fields.map(|f| json.field(f.0, f.1))) }
+
+fn str(s: Str) -> json.Value { json.Value.Str(s) }
+
+fn is_codex(self: Peer) -> Bool { self.kind == agents.Kind.Codex }
+
+// ---------- to it ----------
+
+fn ask(mut self: Peer, method: Str, about: Str, params: json.Value) -> Str {
+    self.count = self.count + 1
+    self.asked.push((self.count, about))
+    json.stringify(obj([("jsonrpc", str("2.0")), ("id", json.Value.Int(self.count)), ("method", str(method)), ("params", params)]))
+}
+
+fn tell(method: Str, params: json.Value) -> Str { json.stringify(obj([("jsonrpc", str("2.0")), ("method", str(method)), ("params", params)])) }
+
+// What answers a request, by its name as it came.
+pub fn reply(mut self: Peer, id: Str, with: json.Value) -> Str {
+    self.waits = self.waits.filter(|w| w != id)
+    json.stringify(obj([("jsonrpc", str("2.0")), ("id", json.parse(id) ?? json.Null), ("result", with)]))
+}
+
+// What is to be sent for that, "" where it has to wait for the session.
+pub fn say(mut self: Peer, text: Str) -> Str {
+    self.stops = false
+    if self.ready { return self.speak(text) }
+    self.queue.push(text)
+    if !self.met {
+        if self.asked.any(|x| x.1 == "meet") { return "" }
+        let me = [("name", str("limen_code")), ("title", str("Limen Code")), ("version", str("1"))]
+        return self.ask("initialize", "meet", obj(if self.is_codex() { [("clientInfo", obj(me))] } else { [("protocolVersion", json.Value.Int(1)), ("clientCapabilities", obj([])), ("clientInfo", obj(me))] }))
+    }
+    if self.asked.any(|x| x.1 == "open") { "" } else { self.open() }
+}
+
+// Codex opens a folder that it does not trust only to read, and asks nothing
+// of that kind. To be told of a way to go about it here would have it trust the
+// folder from then on, so that goes with what is said.
+fn open(mut self: Peer) -> Str {
+    let at = ("cwd", str(self.at))
+    if self.is_codex() {
+        return if self.session == "" { self.ask("thread/start", "open", obj([at])) } else { self.ask("thread/resume", "open", obj([("threadId", str(self.session)), at, ("excludeTurns", json.Value.Bool(true))])) }
+    }
+    let with = [at, ("mcpServers", json.Value.Arr([]))]
+    if self.session == "" { self.ask("session/new", "open", obj(with)) } else { self.ask("session/load", "open", obj(with + [("sessionId", str(self.session))])) }
+}
+
+fn speak(mut self: Peer, text: Str) -> Str {
+    let said = obj([("type", str("text")), ("text", str(text))])
+    if !self.is_codex() { return self.ask("session/prompt", "say", obj([("sessionId", str(self.session)), ("prompt", json.Value.Arr([said]))])) }
+    let so = if !self.picked { [] } else {
+        let no = json.Value.Bool(false)
+        let bounds = if self.way == "read-only" { obj([("type", str("readOnly")), ("networkAccess", no)]) } else {
+            obj([("type", str("workspaceWrite")), ("writableRoots", json.Value.Arr([])), ("networkAccess", no), ("excludeTmpdirEnvVar", no), ("excludeSlashTmp", no)])
+        }
+        [("approvalPolicy", str("on-request")), ("sandboxPolicy", bounds)]
+    }
+    self.ask("turn/start", "say", obj([("threadId", str(self.session)), ("input", json.Value.Arr([said]))] + so))
+}
+
+// Whether something is said that has no answer yet.
+pub fn works(self: Peer) -> Bool { !self.queue.is_empty() || self.turn != "" || self.asked.any(|x| x.1 == "say") }
+
+pub fn stop(mut self: Peer) -> Str {
+    self.queue = []
+    if !self.ready { return "" }
+    if self.is_codex() {
+        if self.turn == "" {
+            self.stops = true
+            return ""
+        }
+        return self.interrupt()
+    }
+    let mut out: List[Str] = []
+    for id in self.waits { out.push(self.reply(id, obj([("outcome", obj([("outcome", str("cancelled"))]))]))) }
+    (out + [tell("session/cancel", obj([("sessionId", str(self.session))]))]).join("\n")
+}
+
+fn interrupt(mut self: Peer) -> Str {
+    self.stops = false
+    self.ask("turn/interrupt", "stop", obj([("threadId", str(self.session)), ("turnId", str(self.turn))]))
+}
+
+// "" where that goes with what is said next.
+pub fn go_about(mut self: Peer, way: Str) -> Str {
+    self.way = way
+    self.picked = true
+    if self.is_codex() || !self.ready { "" } else { self.set_way() }
+}
+
+fn set_way(mut self: Peer) -> Str {
+    let id = ("sessionId", str(self.session))
+    if self.old { self.ask("session/set_mode", "way", obj([id, ("modeId", str(self.way))])) } else {
+        self.ask("session/set_config_option", "way", obj([id, ("configId", str("mode")), ("value", str(self.way))]))
+    }
+}
+
+// ---------- from it ----------
+
+pub fn hear(mut self: Peer, v: json.Value) -> List[Heard] {
+    let (id, method) = (v.get("id"), word(v, "method"))
+    if let Some(id) = id && method == "" { return self.answered(id.as_int() ?? 0, v) }
+    let p = part(v, "params")
+    if let Some(id) = id {
+        let id = json.stringify(id)
+        let out = if self.is_codex() { self.codex_asks(id, method, p) } else { self.open_asks(id, method, p) }
+        if out.is_empty() {
+            return [Send(json.stringify(obj([("jsonrpc", str("2.0")), ("id", json.parse(id) ?? json.Null), ("error", obj([("code", json.Value.Int(-32601)), ("message", str("Limen Code does not know how to do that"))]))])))]
+        }
+        return out
+    }
+    if self.is_codex() { self.codex_tells(method, p) } else if method == "session/update" && self.ready && word(p, "sessionId") == self.session { self.open_tells(part(p, "update")) } else { [] }
+}
+
+fn answered(mut self: Peer, n: Int, v: json.Value) -> List[Heard] {
+    let Some(about) = self.asked.find(|x| x.0 == n).map(|x| x.1) else { return [] }
+    self.asked = self.asked.filter(|x| x.0 != n)
+    let r = part(v, "result")
+    if let Some(e) = v.get("error") {
+        // a turn that has ended by itself can't be stopped, and so on
+        if about == "stop" || about == "way" { return [] }
+        self.queue = []
+        let more = match e.get("data") {
+            Some(Str(s)) => s,
+            Some(d) => if word(d, "message") != "" { word(d, "message") } else { word(d, "details") },
+            None => "",
+        }
+        return [Break, Over(false, if more == "" { word(e, "message") } else { "{word(e, "message")}: {more}" })]
+    }
+    match about {
+        "meet" => {
+            self.met = true
+            (if self.is_codex() { [Heard.Send(tell("initialized", obj([])))] } else { [] }) + if self.queue.is_empty() { [] } else { [Send(self.open())] }
+        },
+        "open" => {
+            let own = if self.is_codex() { word(part(r, "thread"), "id") } else { word(r, "sessionId") }
+            if own != "" { self.session = own }
+            self.ready = true
+            let mut out = [Named(self.session)]
+            if self.is_codex() { if !self.picked { self.way = bounds(r) } } else {
+                let mine = self.way
+                self.ways_of(r)
+                if self.picked && mine != self.way {
+                    self.way = mine
+                    out.push(Send(self.set_way()))
+                }
+            }
+            if !self.queue.is_empty() {
+                let all = self.queue.join("\n\n")
+                self.queue = []
+                out.push(Send(self.speak(all)))
+            }
+            out
+        },
+        "say" => if self.is_codex() {
+            self.turn = word(part(r, "turn"), "id")
+            if self.stops { [Send(self.interrupt())] } else { [] }
+        } else if self.asked.any(|x| x.1 == "say") { [] } else {
+            self.part = ""
+            self.waits = []
+            [Break, match word(r, "stopReason") {
+                "cancelled" => Over(true, ""),
+                "refusal" => Over(false, "the model refused"),
+                "max_tokens" => Over(false, "the answer is longer than the model may give"),
+                "max_turn_requests" => Over(false, "it took more steps than it may"),
+                _ => Over(false, ""),
+            }]
+        },
+        "way" => {
+            self.ways_of(r)
+            []
+        },
+        _ => [],
+    }
+}
+
+// ---------- Codex ----------
+
+// What it may do by itself, where that is one of the ways that are had here.
+fn bounds(r: json.Value) -> Str {
+    if part(r, "approvalPolicy").as_str() != Some("on-request") { return "" }
+    match word(part(r, "sandbox"), "type") {
+        "readOnly" => "read-only",
+        "workspaceWrite" => "workspace-write",
+        _ => "",
+    }
+}
+
+fn codex_tells(mut self: Peer, method: Str, p: json.Value) -> List[Heard] {
+    let it = part(p, "item")
+    // whose it is does not matter for what is asked about later
+    if method == "item/started" && word(it, "type") == "fileChange" { self.files[word(it, "id")] = items(it, "changes") }
+    if method == "serverRequest/resolved" { return [Gone(json.stringify(part(p, "requestId")))] }
+    // what the agents that it has started say is theirs
+    if word(p, "threadId") != self.session { return [] }
+    match method {
+        "turn/started" => {
+            self.turn = word(part(p, "turn"), "id")
+            self.why = ""
+            [Works]
+        },
+        "item/agentMessage/delta" => {
+            let next = word(p, "itemId") != self.part
+            self.part = word(p, "itemId")
+            (if next { [Heard.Break] } else { [] }) + [Text(word(p, "delta"))]
+        },
+        "item/started" => self.codex_does(it),
+        "item/completed" => {
+            let failed = word(it, "status") == "failed"
+            match word(it, "type") {
+                "agentMessage" => {
+                    self.part = ""
+                    [Whole(word(it, "text"))]
+                },
+                "plan" => [Whole(word(it, "text"))],
+                "webSearch" => [Turns([agents.Turn.Did("Search the web", word(it, "query"))])],
+                "commandExecution" if failed => {
+                    let said = word(it, "aggregatedOutput").trim().lines().last() ?? ""
+                    let code = part(it, "exitCode").as_int()
+                    [Failed(if said != "" { said } else if let Some(n) = code { "it ended with {n}" } else { "it did not run" })]
+                },
+                "fileChange" if failed => [Failed("the files are not as it takes them to be")],
+                "mcpToolCall" if failed => [Failed(word(part(it, "error"), "message"))],
+                "contextCompaction" => [Turns([agents.Turn.Noted("What was said before this was summed up")])],
+                _ => [],
+            }
+        },
+        "error" => {
+            self.why = word(part(p, "error"), "message")
+            []
+        },
+        "turn/completed" => {
+            let t = part(p, "turn")
+            self.turn = ""
+            self.stops = false
+            self.part = ""
+            let why = word(part(t, "error"), "message")
+            [Break, match word(t, "status") {
+                "interrupted" => Over(true, ""),
+                "failed" => Over(false, if why != "" { why } else if self.why != "" { self.why } else { "it does not say why" }),
+                _ => Over(false, ""),
+            }]
+        },
+        _ => [],
+    }
+}
+
+fn codex_does(mut self: Peer, it: json.Value) -> List[Heard] {
+    let some = match word(it, "type") {
+        "commandExecution" => [agents.Turn.Did("Run", agents.line(plain(word(it, "command"))))],
+        "fileChange" => changes(items(it, "changes")),
+        "mcpToolCall" => [Did("{word(it, "server")}: {word(it, "tool")}", agents.given(part(it, "arguments")))],
+        _ => [],
+    }
+    if some.is_empty() { return [] }
+    self.shown.push(word(it, "id"))
+    [Break, Turns(some)]
+}
+
+// A command without the shell that it is given to, where it stands in quotes as
+// it is.
+fn plain(s: Str) -> Str {
+    for shell in ["bash", "zsh", "sh"] {
+        for at in ["/bin/", "/usr/bin/", ""] {
+            let start = "{at}{shell} -lc '"
+            if s.starts_with(start) && s.ends_with("'") && s.len() > start.len() {
+                let inner = s.slice(start.len(), s.len() - 1)
+                if !inner.contains("'") { return inner }
+            }
+        }
+    }
+    s
+}
+
+fn changes(all: List[json.Value]) -> List[agents.Turn] {
+    all.map(|c| {
+        let text = word(c, "diff")
+        let sign = match word(part(c, "kind"), "type") {
+            "add" => "+",
+            "delete" => "-",
+            _ => "",
+        }
+        let to = word(part(c, "kind"), "move_path")
+        let path = if to == "" { word(c, "path") } else { to }
+        agents.Turn.Changed(path, if sign == "" { text } else { text.lines().map(|l| sign + l).join("\n") })
+    })
+}
+
+fn near(self: Peer, path: Str) -> Str { if self.at != "" && path.starts_with("{self.at}/") { path.slice(self.at.len() + 1, path.len()) } else { path } }
+
+fn codex_asks(mut self: Peer, id: Str, method: Str, p: json.Value) -> List[Heard] {
+    let decide = |x: json.Value| obj([("decision", x)])
+    let no = ("Deny", decide(str("decline")))
+    let item = word(p, "itemId")
+    let mut out: List[agents.Turn] = []
+    let reason = word(p, "reason").trim()
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let command = plain(word(p, "command"))
+            let host = word(part(p, "networkApprovalContext"), "host")
+            let there = word(p, "cwd")
+            let title = if host != "" { "Let it reach {host}?" } else if command != "" { "Run {command.trim().replace("\n", " ⏎ ")}{if there != "" && there != self.at { " in {self.near(there)}" } else { "" }}?" } else if reason != "" { reason } else { "Go on with what it runs?" }
+            if command != "" {
+                if !self.shown.contains(item) { out.push(Did("Run", agents.line(command))) }
+                if agents.line(command) != command.trim() { out.push(agents.Turn.Said(fenced(command))) }
+            }
+            if reason != "" && title != reason { out.push(agents.Turn.Said(reason)) }
+            let may = p.get("availableDecisions").flat_map(|x| x.as_list())
+            let session = str("acceptForSession")
+            let mut more: List[(Str, json.Value)] = if may.map(|m| m.any(|x| x.as_str() == Some("acceptForSession"))) ?? true { [("Allow It in This Session", decide(session))] } else { [] }
+            for x in may ?? [] {
+                let begins = items(part(x, "acceptWithExecpolicyAmendment"), "execpolicy_amendment").map(|w| w.as_str() ?? "")
+                if !begins.is_empty() { more.push(("Allow Commands That Begin With “{begins.join(" ")}” From Now On", decide(x))) }
+                let net = part(part(x, "applyNetworkPolicyAmendment"), "network_policy_amendment")
+                if word(net, "action") == "allow" { more.push(("Allow {word(net, "host")} From Now On", decide(x))) }
+            }
+            [Break, Turns(out), Asks(Asked { id: id, title: title, answers: [("Allow", decide(str("accept")))] + more + [no] })]
+        },
+        "item/fileChange/requestApproval" => {
+            let all = self.files.get(item) ?? []
+            if !self.shown.contains(item) { out = changes(all) }
+            if reason != "" { out.push(agents.Turn.Said(reason)) }
+            let root = word(p, "grantRoot")
+            let names = all.map(|c| self.near(word(c, "path")))
+            let what = if names.is_empty() { "files" } else if names.len() < 4 { names.join(", ") } else { "{names.take(2).join(", ")} and {names.len() - 2} more files" }
+            let title = if root != "" { "Let it write in {root} in this session?" } else { "{if all.len() == 1 && word(part(all[0], "kind"), "type") == "delete" { "Delete" } else { "Change" }} {what}?" }
+            [Break, Turns(out), Asks(Asked { id: id, title: title, answers: [("Allow", decide(str("accept"))), ("Allow Changes to {if names.len() == 1 { "It" } else { "Them" }} in This Session", decide(str("acceptForSession"))), no] })]
+        },
+        "item/permissions/requestApproval" => {
+            let all = part(p, "permissions")
+            let give = |x: json.Value, scope: Str| obj([("permissions", x), ("scope", str(scope))])
+            [Break, Turns([agents.Turn.Said("{reason}\n\n{fenced(json.stringify(all))}")]), Asks(Asked { id: id, title: "Let it do more than it may?", answers: [("Allow", give(all, "turn")), ("Allow It in This Session", give(all, "session")), ("Deny", give(obj([]), "turn"))] })]
+        },
+        "mcpServer/elicitation/request" => {
+            let act = |x: Str, with: json.Value| obj([("action", str(x)), ("content", with), ("_meta", json.Null)])
+            let title = "{word(p, "serverName")}: {word(p, "message")}"
+            if word(p, "mode") != "form" || !items(part(p, "requestedSchema"), "required").is_empty() {
+                return [Send(self.reply(id, act("decline", json.Null))), Turns([agents.Turn.Noted("{title} (that can't be answered here)")])]
+            }
+            [Break, Asks(Asked { id: id, title: title, answers: [("Allow", act("accept", obj([]))), ("Deny", act("decline", json.Null))] })]
+        },
+        _ => [],
+    }
+}
+
+pub fn fenced(s: Str) -> Str {
+    let mut fence = "```"
+    while s.contains(fence) { fence = fence + "`" }
+    "{fence}\n{s}\n{fence}"
+}
+
+// ---------- OpenCode, and the Agent Client Protocol ----------
+
+fn ways_of(mut self: Peer, r: json.Value) {
+    let capital = |s: Str| if s == "" { s } else { s.slice(0, 1).to_upper() + s.slice(1, s.len()) }
+    let take = |now: Str, all: List[(Str, Str)], mut self: Peer| {
+        if now != "" { self.way = now }
+        if !all.is_empty() { self.ways = all }
+    }
+    if let Some(m) = items(r, "configOptions").find(|c| word(c, "id") == "mode") {
+        take(word(m, "currentValue"), items(m, "options").map(|o| (word(o, "value"), capital(word(o, "name")))), mut self)
+    } else if let Some(m) = r.get("modes") && word(m, "currentModeId") != "" {
+        self.old = true
+        take(word(m, "currentModeId"), items(m, "availableModes").map(|o| (word(o, "id"), capital(word(o, "name")))), mut self)
+    }
+}
+
+fn open_tells(mut self: Peer, u: json.Value) -> List[Heard] {
+    match word(u, "sessionUpdate") {
+        "agent_message_chunk" => {
+            let next = word(u, "messageId") != self.part
+            self.part = word(u, "messageId")
+            (if next { [Heard.Break] } else { [] }) + [Text(word(part(u, "content"), "text"))]
+        },
+        "tool_call" | "tool_call_update" => {
+            let id = word(u, "toolCallId")
+            // later its title says what it does
+            if !self.tools.contains(id) { self.tools[id] = word(u, "title") }
+            let status = word(u, "status")
+            let mut out: List[Heard] = []
+            if status != "pending" { out = out + self.open_does(id, part(u, "rawInput")) }
+            if status == "failed" {
+                let said = items(u, "content").map(|c| word(part(c, "content"), "text")).join(" ").trim()
+                out.push(Failed(if said != "" { said } else { word(part(u, "rawOutput"), "error") }))
+            }
+            out
+        },
+        "current_mode_update" => {
+            self.way = word(u, "currentModeId")
+            []
+        },
+        "config_option_update" => {
+            self.ways_of(u)
+            []
+        },
+        _ => [],
+    }
+}
+
+fn open_does(mut self: Peer, id: Str, input: json.Value) -> List[Heard] {
+    if self.shown.contains(id) || json.stringify(input) == "\{}" || input == json.Null { return [] }
+    let mut some: List[agents.Turn] = []
+    agents.tool(self.tools.get(id) ?? "", input, mut some)
+    if some.is_empty() { return [] }
+    self.shown.push(id)
+    [Break, Turns(some)]
+}
+
+fn open_asks(mut self: Peer, id: Str, method: Str, p: json.Value) -> List[Heard] {
+    if method != "session/request_permission" { return [] }
+    let call = part(p, "toolCall")
+    let (kind, input) = (word(call, "kind"), part(call, "rawInput"))
+    let changed = items(call, "content").filter(|c| word(c, "type") == "diff")
+    let title = word(call, "title")
+    let command = word(input, "command")
+    let mut out: List[agents.Turn] = []
+    if !self.shown.contains(word(call, "toolCallId")) {
+        for c in changed { out.push(agents.changed(word(c, "path"), word(c, "oldText"), word(c, "newText"))) }
+    }
+    if changed.is_empty() {
+        if command != "" { if agents.line(command) != command.trim() { out.push(agents.Turn.Said(fenced(command))) } } else if json.stringify(input) != "\{}" && input != json.Null { out.push(agents.Turn.Said(fenced(json.stringify(input)))) }
+    }
+    let what = if !changed.is_empty() { "Change {changed.map(|c| self.near(word(c, "path"))).join(", ")}" } else if command != "" { "Run {command.trim().replace("\n", " ⏎ ")}" } else if kind == "read" { "Read {self.near(title)}" } else if kind == "fetch" { "Fetch {title}" } else { "Allow {title}" }
+    let mut answers: List[(Str, json.Value)] = []
+    for (sort, text) in [("allow_once", "Allow"), ("allow_always", "Allow Such Calls in This Session"), ("reject_once", "Deny")] {
+        if let Some(o) = items(p, "options").find(|o| word(o, "kind") == sort) {
+            answers.push((text, obj([("outcome", obj([("outcome", str("selected")), ("optionId", str(word(o, "optionId")))]))])))
+        }
+    }
+    // the first one has to allow it and the last one not
+    if answers.first().map(|x| x.0) != Some("Allow") || answers.last().map(|x| x.0) != Some("Deny") { return [] }
+    self.waits.push(id)
+    [Break, Turns(out), Asks(Asked { id: id, title: "{what}?", answers: answers })]
+}

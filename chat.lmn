@@ -1,13 +1,16 @@
-// A session of Claude Code that is held in this window: what goes to it and
-// what comes of it, a line of JSON at a time, as `claude -p` has it with
-// stream-json both ways. It is the user's own Claude Code, with their settings.
+// A session of an agent that is held in this window: what goes to it and what
+// comes of it, a line of JSON at a time. Claude Code's is here, as `claude -p`
+// has it with stream-json both ways, and peer.lmn has that of Codex and
+// OpenCode. Each is the user's own, with their settings.
 // Nothing is allowed here but what the user presses. chatwork.lmn starts it, in
 // the program beside the window. No I/O.
 use agents
 use json
+use peer
 
 // How it goes about what it may do. "" is as the user's settings have it.
-pub fn ways() -> List[(Str, Str)] {
+pub fn ways(self: Chat) -> List[(Str, Str)] {
+    if self.kind != agents.Kind.Claude { return self.peer.ways }
     [("default", "Ask Before Edits"), ("acceptEdits", "Edit Without Asking"), ("plan", "Plan First")]
 }
 
@@ -35,13 +38,17 @@ pub enum Answer {
     Always(json.Value),
     No,
     Words(Str),
+    // what is sent for it, as the others have it
+    Given(json.Value),
 }
 
 pub struct Chat {
     // it is known by this to the worker
     pub id: Int,
+    pub kind: agents.Kind,
+    peer: peer.Peer,
     pub at: Str,
-    // its name at Claude Code, "" before it has one
+    // its name at the agent, "" before it has one
     pub session: Str,
     // to go on as another one, so that who else has it open keeps it
     pub fork: Bool,
@@ -85,15 +92,20 @@ pub enum News {
     Asks(Str),
 }
 
-pub fn new(id: Int, at: Str) -> Chat {
-    Chat { id: id, at: at, session: "", fork: false, behind: false, title: "", way: "", model: "", runs: false, busy: false, stopping: false, before: "", turns: [], live: "", wishes: [], count: 0, last: "", seen: [], spoke: false, over: [], text: "", from: 0, to: 0, pick: -1 }
+pub fn new(id: Int, kind: agents.Kind, at: Str) -> Chat {
+    Chat { id: id, kind: kind, peer: peer.new(kind, at, ""), at: at, session: "", fork: false, behind: false, title: "", way: "", model: "", runs: false, busy: false, stopping: false, before: "", turns: [], live: "", wishes: [], count: 0, last: "", seen: [], spoke: false, over: [], text: "", from: 0, to: 0, pick: -1 }
 }
 
 // One that goes on with a session, of which `before` is known.
 pub fn resumed(id: Int, x: agents.Agent, before: Str) -> Chat {
-    let c = new(id, x.at)
+    let c = new(id, x.kind, x.at)
     let turns = if x.open == agents.Open.Shown { [agents.Turn.Noted("It is open elsewhere, and stays as it is there: a copy of it goes on here")] } else { [] }
     { c with turns: turns, session: x.id, title: x.title, fork: x.open == agents.Open.Shown, behind: x.open == agents.Open.Behind, before: untitled(before.trim()) }
+}
+
+// Another agent for one that nothing was said to yet.
+pub fn turn_to(self: Chat, kind: agents.Kind) -> Chat {
+    { new(self.id, kind, self.at) with over: self.over, text: self.text, from: self.from, to: self.to }
 }
 
 fn untitled(s: Str) -> Str {
@@ -119,6 +131,11 @@ pub fn say(mut self: Chat, text: Str) -> Str {
     if self.title == "" { self.title = agents.line(text) }
     self.busy = true
     self.spoke = false
+    if self.kind != agents.Kind.Claude {
+        if !self.runs { self.peer = self.peer.again(self.session) }
+        self.last = self.peer.say(text)
+        return self.last
+    }
     self.last = json.stringify(obj([("type", str("user")), ("message", obj([("role", str("user")), ("content", json.Value.Arr([obj([("type", str("text")), ("text", str(text))])]))]))]))
     self.last
 }
@@ -141,11 +158,20 @@ fn control(mut self: Chat, fields: List[(Str, json.Value)]) -> Str {
 
 pub fn stop(mut self: Chat) -> Str {
     self.stopping = true
+    if self.kind != agents.Kind.Claude {
+        self.wishes = []
+        self.pick = -1
+        let line = self.peer.stop()
+        // it was not told of anything yet
+        if !self.peer.works() { self.over(true, "") }
+        return line
+    }
     self.control([("subtype", str("interrupt"))])
 }
 
 pub fn go_about(mut self: Chat, way: Str) -> Str {
     self.way = way
+    if self.kind != agents.Kind.Claude { return self.peer.go_about(way) }
     self.control([("subtype", str("set_permission_mode")), ("mode", str(way))])
 }
 
@@ -157,6 +183,7 @@ fn answered(id: Str, with: json.Value) -> Str {
 pub fn answer(mut self: Chat, a: Answer) -> Str {
     let Some(w) = self.wishes.first() else { return "" }
     self.pick = -1
+    if self.kind != agents.Kind.Claude { return self.replied(w, a) }
     if w.tool == "AskUserQuestion" && let Words(s) = a {
         let given = w.given + [(w.title, s)]
         self.turns.push(agents.Turn.Asked(s))
@@ -183,7 +210,21 @@ pub fn answer(mut self: Chat, a: Answer) -> Str {
             self.turns.push(agents.Turn.Asked(s))
             obj([("behavior", str("deny")), ("message", str("The user did not allow this, and said: {s}"))])
         },
+        Given(v) => v,
     })
+}
+
+// To say something instead is a no, and a word to go on with.
+fn replied(mut self: Chat, w: Wish, a: Answer) -> Str {
+    self.wishes = self.wishes.skip(1)
+    let no = w.answers.last().map(|x| x.1)
+    let line = match a {
+        Given(v) => self.peer.reply(w.id, v),
+        _ => if let Some(Given(v)) = no { self.peer.reply(w.id, v) } else { "" },
+    }
+    if Some(a) == no { self.turns.push(agents.Turn.Noted("Not allowed")) }
+    if let Words(s) = a { return [line, self.say(s)].filter(|l| l != "").join("\n") }
+    line
 }
 
 fn with(v: json.Value, key: Str, x: json.Value) -> json.Value {
@@ -198,6 +239,10 @@ fn with(v: json.Value, key: Str, x: json.Value) -> json.Value {
 // Takes a line, and gives what is to be told, and to be sent back at once.
 pub fn hear(mut self: Chat, line: Str) -> (News, Str) {
     let Ok(v) = json.parse(line) else { return (Nothing, "") }
+    if self.kind != agents.Kind.Claude {
+        let all = self.peer.hear(v)
+        return self.hears(all)
+    }
     // what the agents it has started say is theirs
     if word(v, "parent_tool_use_id") != "" { return (Nothing, "") }
     if word(v, "session_id") != "" && word(v, "type") == "system" {
@@ -278,6 +323,51 @@ pub fn hear(mut self: Chat, line: Str) -> (News, Str) {
     (Nothing, "")
 }
 
+fn hears(mut self: Chat, all: List[peer.Heard]) -> (News, Str) {
+    let mut news = News.Nothing
+    let mut back: List[Str] = []
+    for h in all {
+        match h {
+            Send(s) => back.push(s),
+            Named(s) => { self.session = s },
+            Text(s) => { self.live = self.live + s },
+            Whole(s) => {
+                self.live = ""
+                if s.trim() != "" { self.turns.push(agents.Turn.Said(s)) }
+            },
+            Break => self.settle(),
+            Turns(some) => { self.turns = self.turns + some },
+            Failed(why) => if !self.stopping && !(self.turns.last().map(|t| told(t)) ?? false) { self.turns.push(agents.Turn.Noted("That failed: {agents.line(why)}")) },
+            Asks(x) => {
+                let w = Wish { id: x.id, tool: "", input: json.Null, title: x.title, answers: x.answers.map(|a| (a.0, Answer.Given(a.1))), given: [] }
+                if self.wishes.is_empty() { self.pick = 0 }
+                self.wishes.push(w)
+                news = Asks(w.title)
+            },
+            Gone(id) => if self.wishes.any(|w| w.id == id) {
+                self.wishes = self.wishes.filter(|w| w.id != id)
+                self.pick = -1
+            },
+            Works => { self.busy = true },
+            Over(stopped, why) => {
+                self.over(stopped, why)
+                if !stopped { news = Ended }
+            },
+        }
+    }
+    self.way = self.peer.way
+    (news, back.join("\n"))
+}
+
+fn over(mut self: Chat, stopped: Bool, why: Str) {
+    self.settle()
+    self.busy = false
+    self.stopping = false
+    self.wishes = []
+    self.pick = -1
+    if stopped { self.turns.push(agents.Turn.Noted("Stopped")) } else if why != "" { self.turns.push(agents.Turn.Noted("It broke off: {agents.line(why)}")) }
+}
+
 // Whether that already says why nothing came of it.
 fn told(t: agents.Turn) -> Bool {
     match t {
@@ -317,9 +407,7 @@ fn spell(mut self: Chat, id: Str, name: Str, v: json.Value) {
         _ => json.stringify(v),
     }
     if whole == "" { return }
-    let mut fence = "```"
-    while whole.contains(fence) { fence = fence + "`" }
-    self.turns.push(agents.Turn.Said("{fence}\n{whole}\n{fence}"))
+    self.turns.push(agents.Turn.Said(peer.fenced(whole)))
 }
 
 fn options(q: json.Value) -> List[(Str, Answer)] {
@@ -406,7 +494,7 @@ pub fn ended(mut self: Chat, why: Str) {
     self.stopping = false
     self.wishes = []
     self.pick = -1
-    if why != "" { self.turns.push(agents.Turn.Noted(why)) } else if worked { self.turns.push(agents.Turn.Noted("Claude Code ended before it was done")) }
+    if why != "" { self.turns.push(agents.Turn.Noted(why)) } else if worked { self.turns.push(agents.Turn.Noted("{agents.called(self.kind)} ended before it was done")) }
 }
 
 // ---------- shown ----------
@@ -423,13 +511,21 @@ pub fn is_blank(self: Chat) -> Bool { self.turns.is_empty() && self.session == "
 
 pub fn page(self: Chat) -> Str {
     // its title stands over the page
-    let mut out = if self.before != "" { [self.before] } else { ["*Claude Code in* {agents.code(self.at.split("/").last() ?? self.at)}"] }
+    let mut out = if self.before != "" { [self.before] } else { ["*{agents.called(self.kind)} in* {agents.code(self.at.split("/").last() ?? self.at)}"] }
     out = out + agents.spoken(self.turns, self.at)
     if self.live.trim() != "" { out = out + ["", self.live.trim()] }
     if self.busy && self.wishes.is_empty() {
         out = out + ["", if self.stopping { "*Stops…*" } else { "*Works…*" }]
     }
-    if self.is_blank() { out = out + ["", "Type below what Claude Code is to do in this folder. It has the settings, permissions and account that it has in your terminal."] }
+    if self.is_blank() { 
+        let name = agents.called(self.kind)
+        let more = match self.kind {
+            Claude => "",
+            Codex => " In a folder that Codex was never told to trust, it asks before it changes anything.",
+            OpenCode => " OpenCode changes files and runs commands without asking, unless those settings say otherwise.",
+        }
+        out = out + ["", "Type below what {name} is to do in this folder. It has the settings, permissions and account that it has in your terminal.{more}"]
+    }
     out.join("\n") + "\n"
 }
 
@@ -458,7 +554,7 @@ fn heard(mut c: Chat, lines: List[Str]) -> News {
 }
 
 test "a turn, as it comes" {
-    let mut c = new(1, "/w/app")
+    let mut c = new(1, agents.Kind.Claude, "/w/app")
     assert(c.page().contains("Type below"))
     assert_eq(c.say("Fix \"it\"\nplease"), `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Fix \"it\"\nplease"}]}}`)
     assert_eq((c.called(), c.busy), ("Fix \"it\"", true))
@@ -479,7 +575,7 @@ test "a turn, as it comes" {
 }
 
 test "what it asks is answered as it was asked" {
-    let mut c = new(1, "/w/app")
+    let mut c = new(1, agents.Kind.Claude, "/w/app")
     let _ = c.say("go")
     let asks = `{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"rm a\nrm b"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"rm a"}],"behavior":"allow","destination":"localSettings"},{"type":"new","destination":"session"}]}}`
     assert_eq(heard(mut c, [asks]), Asks("Run rm a ⏎ rm b?"))
@@ -503,7 +599,7 @@ test "what it asks is answered as it was asked" {
 }
 
 test "its questions, one after the other" {
-    let mut c = new(1, "/w")
+    let mut c = new(1, agents.Kind.Claude, "/w")
     let _ = c.say("go")
     let _ = c.hear(`{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Port?","options":[{"label":"80","description":"plain"}]},{"question":"Host?","options":[]}]}}}`)
     assert_eq((c.wishes[0].title, c.wishes[0].answers[0].0), ("Port?", "80 (plain)"))
@@ -513,7 +609,7 @@ test "its questions, one after the other" {
 }
 
 test "what was said while it worked is a turn of its own" {
-    let mut c = new(1, "/w")
+    let mut c = new(1, agents.Kind.Claude, "/w")
     let _ = c.say("one")
     let _ = c.say("two")
     let _ = c.hear(`{"type":"result","subtype":"success"}`)
@@ -523,7 +619,7 @@ test "what was said while it worked is a turn of its own" {
 }
 
 test "it is stopped, breaks off, or ends" {
-    let mut c = new(1, "/w")
+    let mut c = new(1, agents.Kind.Claude, "/w")
     let _ = c.say("go")
     let _ = c.hear(`{"type":"stream_event","event":{"type":"content_block_delta","delta":{"text":"half"}}}`)
     assert(c.stop().contains(`"subtype":"interrupt"`))
@@ -538,13 +634,13 @@ test "it is stopped, breaks off, or ends" {
 }
 
 test "lines in its field" {
-    let mut c = new(1, "/w")
+    let mut c = new(1, agents.Kind.Claude, "/w")
     c.write("a: 1\r\nb: 2", 9)
     assert_eq((c.over, c.text, c.to, c.typed()), (["a: 1"], "b: 2", 3, "a: 1\nb: 2"))
 }
 
 test "what an agent that it started asks is seen whole" {
-    let mut c = new(1, "/w")
+    let mut c = new(1, agents.Kind.Claude, "/w")
     let _ = c.say("go")
     let _ = c.hear(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls","description":"List"}}]}}`)
     let _ = c.hear(`{"type":"control_request","request_id":"a","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"t1","input":{"command":"ls","description":"List"}}}`)
@@ -554,4 +650,113 @@ test "what an agent that it started asks is seen whole" {
     assert(c.wishes[1].title.ends_with(", everywhere in it?"))
     let _ = c.hear(`{"type":"control_request","request_id":"c","request":{"subtype":"can_use_tool","tool_name":"mcp__x__put","tool_use_id":"t3","input":{"path":"a","content":"hidden"}}}`)
     assert(c.page().contains("hidden"))
+}
+
+// Hears each line, and gives what was sent back.
+fn sent(mut c: Chat, lines: List[Str]) -> Str {
+    let mut out: List[Str] = []
+    for l in lines {
+        let back = c.hear(l).1
+        if back != "" { out.push(back) }
+    }
+    out.join("\n")
+}
+
+test "a turn of Codex" {
+    let mut c = new(1, agents.Kind.Codex, "/w")
+    assert(c.say("fix it").contains(`"method":"initialize"`))
+    c.runs = true
+    // more that is said before it is there goes along
+    assert_eq(c.say("and that"), "")
+    let back = sent(mut c, [`{"id":1,"result":{}}`])
+    assert(back.contains(`"method":"initialized"`) && back.contains(`"method":"thread/start","params":{"cwd":"/w"}`))
+    let back = sent(mut c, [`{"id":2,"result":{"thread":{"id":"t1"},"approvalPolicy":"on-request","sandbox":{"type":"readOnly"}}}`])
+    assert(back.contains(`"method":"turn/start"`) && back.contains(`"text":"fix it\n\nand that"`) && !back.contains("sandboxPolicy"))
+    assert_eq((c.session, c.way), ("t1", "read-only"))
+    let _ = heard(mut c, [
+        `{"id":3,"result":{"turn":{"id":"u1"}}}`,
+        `{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}`,
+        `{"method":"item/agentMessage/delta","params":{"threadId":"t1","itemId":"m","delta":"On "}}`,
+        `{"method":"item/agentMessage/delta","params":{"threadId":"t2","itemId":"x","delta":"another's"}}`,
+    ])
+    assert(c.page().contains("\nOn\n\n*Works…*"))
+    let asks = `{"method":"item/fileChange/requestApproval","id":0,"params":{"threadId":"t1","itemId":"f"}}`
+    assert_eq(heard(mut c, [
+        `{"method":"item/completed","params":{"threadId":"t1","item":{"type":"agentMessage","id":"m","text":"On it."}}}`,
+        `{"method":"item/started","params":{"threadId":"t1","item":{"type":"fileChange","id":"f","changes":[{"path":"/w/a.go","kind":{"type":"update"},"diff":"@@ -1 +1 @@\n-1\n+2\n"},{"path":"/w/b.go","kind":{"type":"add"},"diff":"one\ntwo\n"}]}}}`,
+        asks,
+    ]), Asks("Change a.go, b.go?"))
+    assert(c.page().contains("On it.\n\n**Change to** [`a.go`](a.go)") && c.page().contains("+one\n+two"))
+    let mut d = c
+    assert_eq(d.answer(d.wishes[0].answers[0].1), `{"jsonrpc":"2.0","id":0,"result":{"decision":"accept"}}`)
+    // no, and what to do instead, in the turn that goes on
+    let mut d = c
+    let back = d.answer(Words("use c.go"))
+    assert(back.contains(`"decision":"decline"`) && back.contains(`"text":"use c.go"`) && back.lines().len() == 2)
+    // answered elsewhere
+    let _ = c.hear(`{"method":"serverRequest/resolved","params":{"threadId":"t1","requestId":0}}`)
+    assert(c.wishes.is_empty())
+    assert_eq(heard(mut c, [`{"method":"item/commandExecution/requestApproval","id":1,"params":{"threadId":"t1","itemId":"c","reason":"It has to","command":"/bin/bash -lc 'rm a\nrm b'","cwd":"/w/sub","availableDecisions":["accept",{"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["rm","a"]}},"cancel"]}}`]), Asks("Run rm a ⏎ rm b in sub?"))
+    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Allow Commands That Begin With “rm a” From Now On", "Deny"])
+    assert(c.page().contains("```\nrm a\nrm b\n```"))
+    assert(c.answer(c.wishes[0].answers[2].1).contains("decline") && c.page().contains("*Not allowed*"))
+    // the way that is picked goes with what is said next
+    assert_eq(c.go_about("workspace-write"), "")
+    assert(c.stop().contains(`"method":"turn/interrupt","params":{"threadId":"t1","turnId":"u1"}`))
+    assert_eq(heard(mut c, [`{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"interrupted"}}}`]), News.Nothing)
+    assert(!c.busy && c.page().ends_with("*Stopped*\n"))
+    assert(c.say("on").contains(`"sandboxPolicy":{"type":"workspaceWrite"`))
+    assert_eq(heard(mut c, [`{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u2","status":"failed","error":{"message":"no such model"}}}}`]), Ended)
+    assert(c.page().ends_with("*It broke off: no such model*\n"))
+    assert(sent(mut c, [`{"method":"item/tool/call","id":"a","params":{}}`]).contains(`"id":"a","error"`))
+}
+
+test "a turn of OpenCode" {
+    let mut c = resumed(1, { agents.made_up("s", "Fix it", "/w", Waiting, "") with kind: agents.Kind.OpenCode }, "# Fix it\n\nearlier")
+    assert(c.say("go on").contains(`"protocolVersion":1`))
+    c.runs = true
+    assert(sent(mut c, [`{"jsonrpc":"2.0","id":1,"result":{}}`]).contains(`"method":"session/load"`))
+    // what was said before comes again, and is known
+    let _ = c.hear(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","messageId":"m0","content":{"type":"text","text":"again"}}}}`)
+    let back = sent(mut c, [`{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"id":"mode","currentValue":"build","options":[{"value":"build","name":"build"},{"value":"mine","name":"mine"}]}]}}`])
+    assert(back.contains(`"method":"session/prompt","params":{"sessionId":"s"`) && !c.page().contains("again"))
+    assert_eq((c.way, c.ways()), ("build", [("build", "Build"), ("mine", "Mine")]))
+    let tell = |u: Str| `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":` + u + "}}"
+    let call = `{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"c","title":"/w/a.go","kind":"edit","rawInput":{},"content":[{"type":"diff","path":"/w/a.go","oldText":"1","newText":"2"}]},"options":[{"optionId":"once","kind":"allow_once"},{"optionId":"always","kind":"allow_always"},{"optionId":"no","kind":"reject_once"}]}}`
+    assert_eq(heard(mut c, [
+        tell(`{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"On "}}`),
+        tell(`{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"it."}}`),
+        tell(`{"sessionUpdate":"tool_call","toolCallId":"c","title":"edit","kind":"edit","status":"pending","rawInput":{}}`),
+        tell(`{"sessionUpdate":"tool_call_update","toolCallId":"c","title":"edit","status":"in_progress","rawInput":{"filePath":"/w/a.go","oldString":"1","newString":"2"}}`),
+        call,
+    ]), Asks("Change a.go?"))
+    assert(c.page().contains("On it.\n\n**Change to** [`a.go`](a.go)\n\n```diff\n-1\n+2\n```"))
+    assert_eq(c.wishes[0].answers.map(|a| a.0), ["Allow", "Allow Such Calls in This Session", "Deny"])
+    let mut d = c
+    assert_eq(d.answer(d.wishes[0].answers[1].1), `{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"always"}}}`)
+    assert(c.go_about("mine").contains(`"configId":"mode","value":"mine"`))
+    // stopped while it asks: that has its answer too
+    let back = c.stop()
+    assert(back.contains(`"id":0,"result":{"outcome":{"outcome":"cancelled"}}`) && back.contains(`"method":"session/cancel"`) && c.wishes.is_empty())
+    assert_eq(heard(mut c, [`{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}`]), News.Nothing)
+    assert(!c.busy && c.page().ends_with("*Stopped*\n"))
+    // two that are said one after the other are over together
+    let _ = c.say("one")
+    let _ = c.say("two")
+    let _ = c.hear(`{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}`)
+    assert(c.busy)
+    assert_eq(heard(mut c, [`{"jsonrpc":"2.0","id":6,"error":{"code":-32000,"message":"Authentication required"}}`]), Ended)
+    assert(!c.busy && c.page().ends_with("*It broke off: Authentication required*\n"))
+}
+
+test "one that can't be opened is tried again" {
+    let mut c = new(1, agents.Kind.Codex, "/w")
+    let _ = c.say("one")
+    c.runs = true
+    let _ = c.hear(`{"id":1,"result":{}}`)
+    assert_eq(heard(mut c, [`{"id":2,"error":{"code":1,"message":"no"}}`]), Ended)
+    assert(c.say("two").contains("thread/start"))
+    // stopped before it could be told
+    assert_eq((c.stop(), c.busy), ("", false))
+    assert_eq(sent(mut c, [`{"id":3,"result":{"thread":{"id":"t"}}}`]), "")
 }

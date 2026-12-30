@@ -1,6 +1,6 @@
-// Claude Code beside the window, for as long as somebody talks with it: started
-// in a folder, with a pipe each way. The lines go through as they are, and
-// chat.lmn makes sense of them.
+// An agent beside the window, for as long as somebody talks with it: Claude Code,
+// Codex or OpenCode, started in a folder, with a pipe each way. The lines go
+// through as they are, and chat.lmn makes sense of them.
 use json
 use termwork
 
@@ -10,17 +10,26 @@ fn yes(v: json.Value, key: Str) -> Bool { v.get(key).flat_map(|x| x.as_bool()) ?
 
 // What is said where the user has to say first whether the folder is to be
 // trusted: in this way Claude Code does not ask that itself, and what a folder
-// has set for it can start programs.
+// has set for it can start programs. Codex goes by its own list of trusted
+// folders in this way too, and OpenCode has none.
 pub fn untrusted() -> Str { "This folder is not trusted yet" }
 
-// {"at", "session", "fork", "behind", "way", "trusted"}, and then {"line"} for
+// {"kind", "at", "session", "fork", "behind", "way", "trusted"}, and then {"line"} for
 // each line. Says lines, as many as there are at once. Ok once it has ended.
 pub fn answer(exec: Exec, c: Foreign, disk: Fs, scratch: (Str, Fs), settings: Str, ask: json.Value, hear: Chan[json.Value], say: fn(Str)) -> Result[json.Value, Str] {
     let (at, session, way) = (text(ask, "at"), text(ask, "session"), text(ask, "way"))
     if !at.starts_with("/") { return Err("`{at}` is no folder") }
-    if !yes(ask, "trusted") && !trusts(disk.read(settings.slice(1, settings.len())) ?? "", at) { return Err(untrusted()) }
+    let kind = text(ask, "kind")
+    let (called, program) = match kind {
+        "Claude Code" | "" => ("Claude Code", "claude"),
+        "Codex" => (kind, "codex"),
+        "OpenCode" => (kind, "opencode"),
+        _ => { return Err("it is not known how to talk with that") },
+    }
+    let claude = program == "claude"
+    if claude && !yes(ask, "trusted") && !trusts(disk.read(settings.slice(1, settings.len())) ?? "", at) { return Err(untrusted()) }
     if !is_name(session) || !is_name(way) { return Err("it is not known where that goes") }
-    if yes(ask, "behind") && session != "" {
+    if claude && yes(ask, "behind") && session != "" {
         // it can have ended by itself, and then there is nothing to stop
         let _ = exec.run("./in", ["claude", at, "stop", session.slice(0, 8)])
     }
@@ -40,18 +49,19 @@ pub fn answer(exec: Exec, c: Foreign, disk: Fs, scratch: (Str, Fs), settings: St
     defer hang_up()
     let out = termwork.pipe(c, "{dir}/out")?
     defer termwork.let_go(c, out)
-    let args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"]
-    let more = (if way == "" { [] } else { ["--permission-mode", way] }) + (if session == "" { [] } else { ["--resume", session] }) + if yes(ask, "fork") { ["--fork-session"] } else { [] }
+    // the others are told of the rest once they run
+    let args = if !claude { [if program == "codex" { "app-server" } else { "acp" }] } else { ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"] }
+    let more = if !claude { [] } else { (if way == "" { [] } else { ["--permission-mode", way] }) + (if session == "" { [] } else { ["--resume", session] }) + if yes(ask, "fork") { ["--fork-session"] } else { [] } }
     let ended: Shared[Option[Result[(), Str]]] = shared(None)
     let read_all: Chan[()] = channel(0)
     let mut part = bytes_of(0, 0)
     let rest = shared(part)
     let _ = group g interleaved until read_all.recv() {
         g.go(|| {
-            let r = exec.run("./talk", ["claude", dir, at] + args + more)
+            let r = exec.run("./talk", [program, dir, at] + args + more)
             ended.set(Some(match r {
-                Ok(r) => why(r),
-                Err(e) => Err("Claude Code cannot be started: {e.message()}"),
+                Ok(r) => why(called, r),
+                Err(e) => Err("{called} cannot be started: {e.message()}"),
             }))
         })
         g.go(|| {
@@ -80,12 +90,12 @@ pub fn answer(exec: Exec, c: Foreign, disk: Fs, scratch: (Str, Fs), settings: St
     }
 }
 
-fn why(r: ProcessOutput) -> Result[(), Str] {
-    if r.code == 127 { return Err("Claude Code is not installed, or not where your shell finds it") }
+fn why(called: Str, r: ProcessOutput) -> Result[(), Str] {
+    if r.code == 127 { return Err("{called} is not installed, or not where your shell finds it") }
     if r.code == 126 { return Err("The folder is not there any more") }
     let said = r.stderr.trim().lines().filter(|l| l.trim() != "").last() ?? ""
     // it also ends with 1 after a turn that was stopped
-    if r.code == 0 || said == "" { Ok(()) } else { Err("Claude Code: {said.trim()}") }
+    if r.code == 0 || said == "" { Ok(()) } else { Err("{called}: {said.trim()}") }
 }
 
 // Such as Claude Code makes them, and never an option.
@@ -111,6 +121,6 @@ test "folders that are trusted" {
     assert(trusts(s, "/w/app") && trusts(s, "/w/app/sub/deep"))
     assert(!trusts(s, "/w/new") && !trusts(s, "/w") && !trusts(s, "/w/apple") && !trusts("", "/w/app"))
     assert(is_name("") && is_name("0874077d-7d7b") && is_name("acceptEdits") && !is_name("--x") && !is_name("a b"))
-    assert_eq(why(ProcessOutput { code: 1, stdout: "", stderr: "one\nNo conversation found\n\n" }), Err("Claude Code: No conversation found"))
-    assert_eq(why(ProcessOutput { code: 1, stdout: "", stderr: "" }), Ok(()))
+    assert_eq(why("Claude Code", ProcessOutput { code: 1, stdout: "", stderr: "one\nNo conversation found\n\n" }), Err("Claude Code: No conversation found"))
+    assert_eq(why("Claude Code", ProcessOutput { code: 1, stdout: "", stderr: "" }), Ok(()))
 }

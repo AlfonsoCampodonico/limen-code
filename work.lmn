@@ -783,12 +783,6 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
             Watch(..) | Listen(..) => {
                 let _ = hear(mut ears, ask, clock.now_ms().value(), inbox)
             },
-            Tell(kind, id, at, text) => {
-                let s = |key: Str, of: Str| (key, json.Value.Str(of))
-                let _ = (with.send)("agent", [s("kind", agents.called(kind)), s("session", id), s("at", at), s("text", text)], |_| (), |r| {
-                    inbox.send(app.Msg.Went(r.map(|_| ())))
-                })
-            },
             Notify(title, text) => {
                 // one that is not shown is no trouble
                 let _ = (with.send)("notify", [("title", json.Value.Str(title)), ("text", json.Value.Str(text))], |_| (), |_| ())
@@ -840,7 +834,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
     }
 }
 
-// Has the runner keep the terminals and the sessions of Claude Code, in a task
+// Has the runner keep the terminals and the sessions of agents, in a task
 // of its own: a key is not to wait for a repository that is read.
 pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut known: Map[Int, Int] = map()
@@ -851,7 +845,7 @@ pub fn keep(with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
                 Begin(b) => {
                     let s = |key: Str, of: Str| (key, json.Value.Str(of))
                     let y = |key: Str, of: Bool| (key, json.Value.Bool(of))
-                    chats[id] = (with.send)("chat", [s("at", b.at), s("session", b.session), s("way", b.way), y("fork", b.fork), y("behind", b.behind), y("trusted", b.trusted)], |x| inbox.send(app.Msg.Heard(id, x.as_str() ?? "")), |r| {
+                    chats[id] = (with.send)("chat", [s("kind", agents.called(b.kind)), s("at", b.at), s("session", b.session), s("way", b.way), y("fork", b.fork), y("behind", b.behind), y("trusted", b.trusted)], |x| inbox.send(app.Msg.Heard(id, x.as_str() ?? "")), |r| {
                         inbox.send(app.Msg.ChatOver(id, r.map(|_| ())))
                     })
                 },
