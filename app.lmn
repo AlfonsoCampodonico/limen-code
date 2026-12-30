@@ -89,6 +89,10 @@ pub struct App {
     sought: Str,
     results: List[find.Found],
     searching: Bool,
+    // what is to stand in its place, once that is asked for, and in how many
+    // files that can be taken back
+    other: Str,
+    swapped: Int,
     // goes up each time the search field is to have the keys
     seeks: Int,
     tabs: List[Tab],
@@ -507,7 +511,13 @@ pub enum Ask {
     // texts, as a file of LaTeX calls them
     Texts(Str, List[Str]),
     // a text to find in all files
-    Search(Str),
+    // and whether large letters are others than small ones
+    Search(Str, Bool),
+    // puts another text in its place, on the disk: what, whether exactly that,
+    // the other, in which files, and in which line of the one, or in all: -1
+    Swap_(Str, Bool, Str, List[Str], Int),
+    // as they were before that
+    SwapBack,
     // who wrote a file's lines: what it is called in the commit, and its text
     WhoWrote(Str, Str, Str, Str),
     ToClipboard(Str),
@@ -605,6 +615,14 @@ pub enum Msg {
     ReplaceOne,
     ReplaceAll,
     Exact,
+    // in files: what is typed for it, all of them once that is asked, or some
+    // of them and a line, and what came of it
+    Other(Str),
+    ReplaceInFiles,
+    ReplaceIn(List[Str], Int),
+    Swapped(List[Str], Int, Str),
+    UnReplace,
+    SwappedBack(List[Str], List[Str]),
     SearchAll,
     ToggleSide,
     Pick,
@@ -866,6 +884,8 @@ pub fn first() -> App {
         sought: "",
         results: [],
         searching: false,
+        other: "",
+        swapped: 0,
         seeks: 0,
         tabs: [],
         at: 0,
@@ -1263,9 +1283,13 @@ fn results(a: App) -> List[(ui.Place, Act)] {
     for f in a.results {
         let key = "search:{f.path}"
         let open = !a.shut.contains(key)
-        out.push((ui.WithMenu(ui.Fold(open, ui.Counted(ui.Document, base(f.path), "{f.lines.len()}"))), Turn(key)))
+        let line = ui.Fold(open, ui.Counted(ui.Document, base(f.path), "{f.lines.len()}"))
+        out.push((if a.other == "" { ui.WithMenu(line) } else { ui.Doing([(ui.Pencil, "Replace in {base(f.path)}")], line) }, Turn(key)))
         if !open { continue }
-        for l in f.lines { out.push((ui.Under(1, ui.Counted(ui.Letters("·"), l.text, "{l.line + 1}")), Line(f.path, l))) }
+        for l in f.lines {
+            let line = ui.Under(1, ui.Counted(ui.Letters("·"), l.text, "{l.line + 1}"))
+            out.push((if a.other == "" { line } else { ui.Doing([(ui.Pencil, "Replace in line {l.line + 1}")], line) }, Line(f.path, l)))
+        }
     }
     out
 }
@@ -1582,6 +1606,12 @@ fn to_branch(a: App) -> Msg { if a.is_repo && a.head.commit != "" { Field(Which(
 
 // Over the changes, the message for a commit, and what is done with it.
 fn to_write(a: App, page: ui.Node[Msg]) -> ui.Node[Msg] {
+    if a.side == Side.Search {
+        let all = commands(a).find(|p| p.0 == "Edit").map(|p| p.1) ?? []
+        let more = all.filter(|c| ["Match Case", "Undo Replace in Files"].contains(c.title)).map(|c| entry({ c with keys: "" }))
+        let does = "Replace All…"
+        return ui.Writing(a.other, "Replace with", a.jots, |s| Other(s), [if can_swap(a) { ui.Action(ui.Pencil, does, ReplaceInFiles) } else { ui.NoAction(ui.Pencil, does) }, ui.More(ui.Dots, "More Actions", more)], page)
+    }
     if a.side != Source || !a.is_repo || a.away != "" { return page }
     let hint = if a.busy == "rebase" { "The rebase has its messages" } else if branch_name(a) == "" { "Message (⌘⏎ to commit)" } else { "Message (⌘⏎ to commit on {branch_name(a)})" }
     let ways = [
@@ -1705,7 +1735,11 @@ fn place_menu(a: App, i: Int) -> List[ui.Entry[Msg]] {
         Request(n) => pull_menu(a, n),
         To(PartOf(id, path)) => [ui.Item("Open Commit", "", Reveal(Made(id)))] + of_file(path),
         Fold(path) => [ui.Item("New File…", "", Quick("+{path}")), ui.Item("Copy Relative Path", "", Put(path.slice(0, path.len() - 1))), ui.Line, ui.Item("Rename…", "", Field(Renaming(path))), ui.Item("Delete…", "", ToRemove(path))],
-        Turn(key) if key.starts_with("search:") => of_file(key.slice(7, key.len())),
+        Turn(key) if key.starts_with("search:") => {
+            let path = key.slice(7, key.len())
+            (if a.other == "" { [] } else { [ui.Item("Replace in {base(path)}", "", ReplaceIn([path], -1)), ui.Line] }) + of_file(path)
+        },
+        Line(path, l) if a.other != "" => [ui.Item("Replace in line {l.line + 1}", "", ReplaceIn([path], l.line)), ui.Line] + of_file(path),
         Turn("Staged Changes") => index_menu(a.staged, true) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(true)))],
         Turn("Changes") => index_menu(a.changed, false) + [ui.Line, ui.Item("Open All Changes", "", Reveal(AllWork(false)))],
         Commit(c) => commit_menu(a, c.id),
@@ -1943,6 +1977,8 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             tick("Match Case", "alt+C", a.exact, Exact),
             line,
             c("Find in Files", "shift+F", folder, SearchAll),
+            c("Replace in Files…", "", can_swap(a), ReplaceInFiles),
+            c("Undo Replace in Files", "", a.swapped > 0, UnReplace),
             line,
             c("Toggle Line Comment", "/", free && paint.sign(path) != "", Comment),
             c("Delete Line", "shift+K", free, DropLines),
@@ -3737,6 +3773,31 @@ fn find_here(mut a: App) {
     if text != "" { near_match(mut a, t.selected.map(|s| s.from.0.min(s.to.0)) ?? top_row(a, t), some == "") }
 }
 
+// Whether there is something in files to replace.
+fn can_swap(a: App) -> Bool { a.side == Side.Search && !a.hidden && a.sought != "" && !a.searching && a.results.len() > 0 }
+
+fn ask_to_swap(a: App) -> Over {
+    let paths = a.results.map(|f| f.path)
+    let lines = a.results.sum_by(|f| f.lines.len())
+    // one with very many tells only of the first of them
+    let more = lines >= most_lines() || a.results.any(|f| f.lines.len() >= find.plenty())
+    let title = if a.other == "" { "Delete “{a.sought}” from {many(paths.len(), "file")}?" } else { "Replace “{a.sought}” with “{a.other}” in {many(paths.len(), "file")}?" }
+    let how = "{if more { "More than " } else { "" }}{many(lines, "line")} {if lines == 1 { "has" } else { "have" }} it. Edit > Undo Replace in Files takes it back"
+    if lines >= most_lines() { return told("“{a.sought}” is in too many places to replace it at once", [("Close", All([]))], "Look for something longer: not every file with it is listed") }
+    told(title, [("Cancel", All([])), (if a.other == "" { "Delete All" } else { "Replace All" }, ReplaceIn(paths, -1))], how)
+}
+
+// So many lines of all files are found, and no more.
+pub fn most_lines() -> Int { 5000 }
+
+// Files were written by this app itself, sooner than a look tells.
+fn read_again(mut a: App, paths: List[Str]) {
+    for t in a.tabs {
+        if let Plain(p) = t.of && paths.contains(p) { a.asks.push(Read(p)) }
+    }
+    if a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
+}
+
 // Whether something in what is shown can be written over.
 fn can_replace(a: App) -> Bool { a.tabs.get(a.at).map(|t| t.sections.any(|s| s.free)) == Some(true) && shelf_of(a).is_none() }
 
@@ -5184,7 +5245,7 @@ fn found(mut a: App, s: git.Status) {
     a.message = s.message
     a.up = s.up
     a.remotes = s.remotes
-    if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
+    if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
     if moved { a.asks.push(Log(a.log.len().max(page()))) }
     for t in a.tabs {
         match t.of {
@@ -5447,7 +5508,7 @@ fn act_on(mut a: App, m: Msg) {
             if a.side == Side.Search && s.trim().len() > 1 {
                 a.sought = s
                 a.searching = true
-                a.asks.push(Ask.Search(s))
+                a.asks.push(Ask.Search(s, a.exact))
             }
         },
         SearchAll => {
@@ -5462,9 +5523,29 @@ fn act_on(mut a: App, m: Msg) {
         Replace => replace_here(mut a),
         ReplaceOne => replace_one(mut a),
         ReplaceAll => replace_all(mut a),
+        Other(s) => { a.other = s.replace("\n", "") },
+        ReplaceInFiles => if can_swap(a) { a.over = Some(ask_to_swap(a)) },
+        ReplaceIn(paths, line) => {
+            // what is on the disk is what is written over
+            let some = dirty_files(a).filter(|p| paths.contains(p))
+            if some.len() > 0 { return ask_to_save(mut a, some, "Replace", m) }
+            a.asks.push(Swap_(a.sought, a.exact, a.other, paths, line))
+        },
+        Swapped(paths, times, why) => {
+            if paths.len() > 0 { a.swapped = paths.len() }
+            a.said = if why != "" { why } else if times == 0 { "Nothing was replaced: it is not there any more" } else { "Replaced {if times == 1 { "1 match" } else { "{times:,} matches" }} in {many(paths.len(), "file")}. Edit > Undo Replace in Files takes it back" }
+            read_again(mut a, paths)
+        },
+        UnReplace => a.asks.push(SwapBack),
+        SwappedBack(paths, left) => {
+            a.swapped = 0
+            a.said = "{many(paths.len(), "file")} {if paths.len() == 1 { "is" } else { "are" }} as before{if left.is_empty() { "" } else { ", but not {left.map(|p| base(p)).join(", ")}, changed since" }}"
+            read_again(mut a, paths)
+        },
         Exact => {
             a.exact = !a.exact
             match_again(mut a)
+            if a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
         },
         ToLine(n) => if let Some((_, s)) = shelf_of(a) { to_leaf(mut a, s, s.row_of(n)) } else if a.at < a.tabs.len() { go_wanted(mut a, (n, 0, 0)) },
         Visit(path, line, from, to) => visit(mut a, path, if line >= 0 { Some((line, from, to)) } else { None }),
@@ -5960,7 +6041,7 @@ fn act_on(mut a: App, m: Msg) {
         FoundFiles(files) => {
             a.files = files
             put_together(mut a)
-            if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought)) }
+            if a.side == Side.Search && a.sought != "" { a.asks.push(Ask.Search(a.sought, a.exact)) }
             resume(mut a)
             reveal(mut a)
         },
@@ -7566,13 +7647,39 @@ test "a search of all files leads to its lines" {
     let mut t = began()
     assert(t.menu("Find in Files"))
     assert(t.enter("Search", "line 7"))
-    assert_eq(t.state.asks.last(), Some(Ask.Search("line 7")))
+    assert_eq(t.state.asks.last(), Some(Ask.Search("line 7", false)))
     let hit = find.in_file("src/a.go", text(10, -1), "line 7") ?? panic("not found")
     t.tell(Results("line 7", [hit]))
     assert("{places(t.state)[0].0}".contains("1 line in 1 file"))
     assert(t.choose("line 7"))
     t.tell(Loaded(Plain("src/a.go"), [], [doc.whole("src/a.go", text(10, -1))]))
     assert_eq(chosen_text(t.state), "line 7")
+}
+
+test "what a search found is replaced in files, after a yes, and taken back" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    assert(t.menu("Find in Files"))
+    assert(t.enter("Search", "line 7"))
+    let hit = |path: Str| find.in_file(path, text(10, -1), "line 7") ?? panic("not found")
+    t.tell(Results("line 7", [hit("b.yaml"), hit("src/a.go")]))
+    t.tell(Other("row"))
+    t.tell(ReplaceInFiles)
+    assert_eq(t.state.over.map(|o| o.title), Some("Replace “line 7” with “row” in 2 files?"))
+    assert_eq(t.state.over.map(|o| o.list[o.at].text), Some("Cancel"))
+    hears(mut t, ui.Pressed("Down", no_keys()))
+    hears(mut t, ui.Pressed("Enter", no_keys()))
+    assert_eq(t.state.asks.last(), Some(Swap_("line 7", false, "row", ["b.yaml", "src/a.go"], -1)))
+    t.tell(Swapped(["b.yaml", "src/a.go"], 2, ""))
+    assert_eq(t.state.asks.last(), Some(Ask.Search("line 7", false)))
+    assert(t.menu("Undo Replace in Files"))
+    assert_eq(t.state.asks.last(), Some(SwapBack))
+    // one line of one file, by its button
+    t.tell(Results("line 7", [hit("b.yaml")]))
+    let at = places(t.state).with_index().find(|p| if let Line(..) = p.1.1 { true } else { false }).map(|p| p.0) ?? -1
+    let Item(_, _, does) = place_menu(t.state, at)[0] else { panic("no such line") }
+    t.tell(does)
+    assert_eq(t.state.asks.last(), Some(Swap_("line 7", false, "row", ["b.yaml"], 7)))
 }
 
 test "the caret moves as in an editor" {

@@ -55,21 +55,41 @@ pub struct Hit {
 }
 
 // Lines of one file that are worth listing.
-fn plenty() -> Int { 200 }
+pub fn plenty() -> Int { 200 }
 
-pub fn in_file(path: Str, data: Bytes, low: Str) -> Option[Found] {
+pub fn in_file(path: Str, data: Bytes, what: Str, exact: Bool = false) -> Option[Found] {
     // nobody looks for text in a large file or one that is no text
-    if low == "" || data.len() > 2 * 1024 * 1024 { return None }
+    if what == "" || data.len() > 2 * 1024 * 1024 { return None }
     let text = data.to_str()
-    if !text.to_lower().contains(low) || data.slice(0, 8000).to_str().contains("\0") { return None }
+    let low = if exact { what } else { what.to_lower() }
+    if !(if exact { text } else { text.to_lower() }).contains(low) || data.slice(0, 8000).to_str().contains("\0") { return None }
     let mut lines: List[Hit] = []
     for (n, line) in diff.text(text).lines.with_index() {
-        if let Some(i) = line.to_lower().index_of(low) {
+        if let Some(i) = (if exact { line } else { line.to_lower() }).index_of(low) {
             lines.push(Hit { line: n, text: around(line, i, low.len()), from: i, to: i + low.len() })
             if lines.len() == plenty() { break }
         }
     }
     if lines.is_empty() { None } else { Some(Found { path: path, lines: lines }) }
+}
+
+// A file's text with another in the place of what is found, in one line or with
+// -1 in all of them, and in how many places. The rest stays as it is.
+pub fn replaced(text: Str, what: Str, exact: Bool, other: Str, at: Int) -> (Str, Int) {
+    let mut n = 0
+    let mut lines = text.split("\n")
+    for i in 0..<lines.len() {
+        if at >= 0 && i != at { continue }
+        let places = all(lines[i], what, exact)
+        n = n + places.len()
+        if places.len() > 0 { lines[i] = swapped(lines[i], places, other) }
+    }
+    (lines.join("\n"), n)
+}
+
+test "a text is replaced in a file" {
+    assert_eq(replaced("a\r\nba\nA\n", "a", false, "xy", -1), ("xy\r\nbxy\nxy\n", 3))
+    assert_eq(replaced("a\r\nba\nA\n", "a", true, "", 1), ("a\r\nb\nA\n", 1))
 }
 
 // What a sidebar has room for, with the place near its start.

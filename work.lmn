@@ -37,6 +37,8 @@ pub struct Desk {
     // the folders of ignored files that are unfolded, and what was last seen
     // in them
     peeks: List[(Str, List[Str])],
+    // files as they were before something was replaced in them, and with that
+    swaps: List[(Str, Str, Str)],
     // the branches as the tree of commits was last made of them, and how many
     // commits of it were asked for
     refs: List[git.Ref],
@@ -901,7 +903,7 @@ fn lent(fs: Fs, path: Str, name: Str) -> Option[Str] {
 }
 
 fn is_search(a: app.Ask) -> Bool {
-    if let Search(_) = a { true } else { false }
+    if let Search(..) = a { true } else { false }
 }
 
 fn opens(a: app.Ask) -> Bool {
@@ -912,11 +914,10 @@ fn opens(a: app.Ask) -> Bool {
 }
 
 // So many lines are found at most: nobody reads more of them.
-fn enough_lines() -> Int { 5000 }
+fn enough_lines() -> Int { app.most_lines() }
 
 // Every file that has the text, some at a time.
-fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
-    let low = text.to_lower()
+fn search(fs: Fs, files: List[Str], text: Str, exact: Bool) -> List[find.Found] {
     let lines = atomic(0)
     group g {
         for some in files.chunks((files.len() / 16).max(16)) {
@@ -925,7 +926,7 @@ fn search(fs: Fs, files: List[Str], text: Str) -> List[find.Found] {
                 for path in some {
                     if lines.get() > enough_lines() { break }
                     let Ok(data) = fs.read(path) else { continue }
-                    if let Some(f) = find.in_file(path, data.to_bytes(), low) {
+                    if let Some(f) = find.in_file(path, data.to_bytes(), text, exact) {
                         let _ = lines.add(f.lines.len())
                         out.push(f)
                     }
@@ -953,7 +954,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], peeks: [], swaps: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -1044,6 +1045,42 @@ fn clear(d: Desk, at: Str) -> Result[(), Str] {
     d.full.remove(at).map_error(|e| "{at} is not deleted: {e.message()}")
 }
 
+// Replaces a text in files, as they are now. Gives those that were written, in
+// how many places, and what went wrong.
+fn swap(mut d: Desk, what: Str, exact: Bool, other: Str, paths: List[Str], line: Int) -> (List[Str], Int, Str) {
+    let mut done: List[(Str, Str, Str)] = []
+    let mut times = 0
+    let mut why = ""
+    for path in paths {
+        let Ok(was) = d.fs.read(path) else { continue }
+        let (now, n) = find.replaced(was, what, exact, other, line)
+        if n == 0 { continue }
+        if let Err(e) = d.full.write(path, now) {
+            why = "{path} is not written: {e.message()}"
+            // the rest would fare no better
+            break
+        }
+        times = times + n
+        done.push((path, was, now))
+        if d.seen.contains(path) { d.seen[path] = stamp(d.fs, path) }
+    }
+    if done.len() > 0 { d.swaps = done }
+    (done.map(|x| x.0), times, why)
+}
+
+// Writes those files as they were before. One that is another by now stays so,
+// and is in the second list.
+fn swap_back(mut d: Desk) -> (List[Str], List[Str]) {
+    let mut done: List[Str] = []
+    let mut left: List[Str] = []
+    for (path, was, now) in d.swaps {
+        if d.fs.read(path) == Ok(now) && d.full.write(path, was).is_ok() { done.push(path) } else { left.push(path) }
+        if d.seen.contains(path) { d.seen[path] = stamp(d.fs, path) }
+    }
+    d.swaps = []
+    (done, left)
+}
+
 // Tells what is in folders of ignored files, where that is not what it was.
 fn peek(mut d: Desk, folders: List[Str], inbox: Chan[app.Msg]) {
     let mut now: List[(Str, List[Str])] = []
@@ -1084,6 +1121,16 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             answer(mut d, app.Ask.Look, inbox)?
             inbox.send(app.Msg.Created(path))
             return Ok(())
+        },
+        Swap_(what, exact, other, paths, line) => {
+            let (done, times, why) = swap(mut d, what, exact, other, paths, line)
+            inbox.send(app.Msg.Swapped(done, times, why))
+            return answer(mut d, app.Ask.Look, inbox)
+        },
+        SwapBack => {
+            let (done, left) = swap_back(mut d)
+            inbox.send(app.Msg.SwappedBack(done, left))
+            return answer(mut d, app.Ask.Look, inbox)
         },
         Stand(files, at) => {
             stand(d, files, at)
@@ -1147,9 +1194,9 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         },
         _ => {},
     }
-    if let Search(text) = ask {
+    if let Search(text, exact) = ask {
         let files = if d.repo.is_some() { d.told.map(|s| s.files) ?? [] } else { d.files }
-        inbox.send(app.Msg.Results(text, search(d.fs, files, text)))
+        inbox.send(app.Msg.Results(text, search(d.fs, files, text, exact)))
         return Ok(())
     }
     let Some(r) = d.repo else {
@@ -1506,6 +1553,22 @@ test "what was open is kept in git's folder, for each worktree, and which of tho
     assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
     assert(open(fs.under("main"), "/x/main", clock, held, inbox).is_some())
     assert_eq(stood(heard(inbox)), [app.Msg.Stood([("a.txt", 7)], 0)])
+}
+
+test "a text is replaced in files, and back" (fs: virtual Fs, clock: virtual Clock) {
+    let inbox: Chan[app.Msg] = channel(100)
+    for (path, text) in [("a", "one two\nOne\n"), ("b", "none"), ("c", "x")] { assert(fs.write(path, text).is_ok()) }
+    let Some(d) = open(fs, "/x/demo", clock, ground.none(), inbox) else { panic("not open") }
+    let mut d = d
+    let _ = heard(inbox)
+    assert_eq(answer(mut d, app.Ask.Swap_("one", false, "1", ["a", "b", "c", "gone"], -1), inbox), Ok(()))
+    assert_eq(heard(inbox)[0], app.Msg.Swapped(["a", "b"], 3, ""))
+    assert_eq((fs.read("a"), fs.read("b"), fs.read("c")), (Ok("1 two\n1\n"), Ok("n1"), Ok("x")))
+    // what was changed since is not lost
+    assert(fs.write("b", "n1 more").is_ok())
+    assert_eq(answer(mut d, app.Ask.SwapBack, inbox), Ok(()))
+    assert_eq(heard(inbox)[0], app.Msg.SwappedBack(["a"], ["b"]))
+    assert_eq((fs.read("a"), fs.read("b")), (Ok("one two\nOne\n"), Ok("n1 more")))
 }
 
 test "ignored files are told of, and what is in their folders when that is asked for" (fs: virtual Fs, clock: virtual Clock) {
