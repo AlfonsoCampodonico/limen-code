@@ -77,7 +77,8 @@ fn main(root: Root) -> Result[(), Str] {
                         if git.is_binary(a) || git.is_binary(b) {
                             out.print("{letter(f.how)}\t{f.was}\t{f.path}\tbinary")
                         } else {
-                            let (came, gone) = diff.count(diff.runs(diff.text(a.to_str()), diff.text(b.to_str())))
+                            let (x, y) = (diff.text(a.to_str()), diff.text(b.to_str()))
+                            let (came, gone) = diff.count(if args.contains("--quiet") { diff.quiet_runs(x, y) } else { diff.runs(x, y) })
                             out.print("{letter(f.how)}\t{f.was}\t{f.path}\t{came}\t{gone}")
                         }
                     }

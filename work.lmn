@@ -58,6 +58,8 @@ pub struct Desk {
     versed: Option[(Str, Str)],
     // the file whose history is shown
     traced: Option[Traced],
+    // changes of nothing but spaces are left out
+    quiet: Bool,
 }
 
 struct Traced {
@@ -967,7 +969,7 @@ pub fn open(fs: Fs, at: Str, clock: Clock, held: ground.Ground, inbox: Chan[app.
             None
         },
     }
-    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None }
+    let mut d = Desk { fs: read, full: fs, clock: clock, at: at, held: held, repo: repo, told: None, files: [], refs: [], tree: 0, helped: false, jobs: [], hub: Hub { list: false, one: 0, asked: map(), brought: map() }, whose: None, book: None, seen: map(), pair: None, versus: "", versed: None, traced: None, quiet: false }
     inbox.send(app.Msg.Opened(at.slice((at.last_index_of("/") ?? -1) + 1, at.len()), repo.is_some()))
     inbox.send(app.Msg.At(at))
     if away != "" { inbox.send(app.Msg.Away(away)) }
@@ -1046,6 +1048,10 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             d.tend()
             // one that was written again, as LaTeX does, git may not tell of
             if let Some(b) = d.book && stamp(d.fs, b.path) != b.stamp && stamp(d.fs, b.path) != "" { shelve(mut d, b.path, inbox) }
+        },
+        Quiet(yes) => {
+            d.quiet = yes
+            return Ok(())
         },
         Trace(path, most) => {
             if path == "" { d.traced = None }
@@ -1152,7 +1158,7 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
         if said != "" { inbox.send(app.Msg.Trouble(said)) }
         return Ok(())
     }
-    let done = from(mut r, mut d.told, ask, inbox)
+    let done = from(mut r, mut d.told, d.quiet, ask, inbox)
     if let Graph(n) = ask {
         d.tree = n
         d.refs = r.refs()
@@ -1254,7 +1260,7 @@ fn tree(mut r: git.Repo, d: Desk, inbox: Chan[app.Msg]) {
     inbox.send(app.Msg.Graphed(some, d.refs, ended))
 }
 
-fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
+fn from(mut r: git.Repo, mut told: Option[git.Status], quiet: Bool, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str] {
     match ask {
         Look => {
             let s = r.status()?
@@ -1272,7 +1278,7 @@ fn from(mut r: git.Repo, mut told: Option[git.Status], ask: app.Ask, inbox: Chan
         },
         ListFiles(c) => inbox.send(app.Msg.Touched(c.id, r.changes(c)?)),
         Load(Torn(path), changes) => inbox.send(app.Msg.Loaded(app.Target.Torn(path), changes, torn_file(mut r, path))),
-        Load(of, changes) => inbox.send(app.Msg.Loaded(of, changes, sections(mut r, changes))),
+        Load(of, changes) => inbox.send(app.Msg.Loaded(of, changes, compare_all(mut r, changes, quiet))),
         Read(path) => {
             // what it was before, for the marks beside the lines that changed
             let was = match told.flat_map(|s| s.changed.find(|c| c.path == path && c.how != Untracked)) {
@@ -1319,7 +1325,9 @@ fn read(fs: Fs, path: Str, was: Option[Bytes]) -> doc.Section {
 // can be opened by itself.
 fn enough() -> (Int, Int) { (500, 32 * 1024 * 1024) }
 
-pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section] {
+pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section] { compare_all(mut r, changes, false) }
+
+fn compare_all(mut r: git.Repo, changes: List[git.Change], quiet: Bool) -> List[doc.Section] {
     let mut weight = 0
     let mut both: List[Result[(Bytes, Bytes), Str]] = []
     for (i, c) in changes.with_index() {
@@ -1343,7 +1351,7 @@ pub fn sections(mut r: git.Repo, changes: List[git.Change]) -> List[doc.Section]
             g.go(|| some.map(|p| {
                 let (c, texts) = p
                 match texts {
-                    Ok((a, b)) => if git.is_live(c) { doc.live(c.path, c.was, app.letter(c.how), a, b) } else { doc.section(c.path, c.was, app.letter(c.how), a, b) },
+                    Ok((a, b)) => (if git.is_live(c) { doc.live(c.path, c.was, app.letter(c.how), a, b) } else { doc.section(c.path, c.was, app.letter(c.how), a, b) }).hushed(quiet),
                     Err(e) => doc.said(c.path, c.was, app.letter(c.how), e),
                 }
             }))

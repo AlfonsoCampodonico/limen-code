@@ -102,15 +102,22 @@ if subprocess.run(["git", "-C", repo, "rev-parse", "-q", "--verify", "HEAD"], ca
 else:
     same("head", lines[0], f"branch {branch} {git('rev-parse', 'HEAD').strip()}")
     commits, now = {}, None
+    quiet = {}
     for l in probe("log", n, "--files"):
         if l.startswith("commit "):
             now = l[7:47]
             commits[now] = (l[48:], [])
         else:
             commits[now][1].append(l)
+    for l in probe("log", n, "--files", "--quiet"):
+        if l.startswith("commit "):
+            now = l[7:47]
+        elif not l.startswith("R"):
+            k, was, path, *c = l.split("\t")
+            quiet[now, path] = c
     want = git("log", "--format=%H %at %an: %s", "-n", n).splitlines()
     same("the commits", set(commits), {w[:40] for w in want})
-    more = files = 0
+    more = quieter = files = 0
     for w in want:
         if w[:40] not in commits:
             continue
@@ -139,6 +146,14 @@ else:
                 else:
                     more += int(c[0]) - int(g[0])
         same(w[:10] + " files", seen, set(theirs))
+        # and without the changes that are only of spaces
+        for l in git("diff", "-w", "--minimal", "--numstat", "--no-renames", "--ignore-submodules=none", base, w[:40]).splitlines():
+            a, d, path = l.split("\t")
+            c = quiet.get((w[:40], path))
+            if c and len(c) == 2 and "-" not in (a, d):
+                if int(c[0]) - int(c[1]) != int(a) - int(d):
+                    same(f"{w[:10]} {path} without spaces", c, [a, d])
+                quieter += int(c[0]) - int(a)
     refs = {}
     for l in git("show-ref", "-d").splitlines():
         at, name = l.split(" ", 1)
@@ -163,11 +178,11 @@ else:
     pairs = pairs[:: max(1, len(pairs) // 200)]
     for (x, y), at in zip(pairs, probe("bases", *[n for p in pairs for n in p])):
         r = subprocess.run(["git", "-C", repo, "merge-base", "--all", x, y], capture_output=True)
-        want = r.stdout.decode().split()
-        if at not in (want or [""]):
-            same(f"where {x} and {y} parted", at, want)
+        there = r.stdout.decode().split()
+        if at not in (there or [""]):
+            same(f"where {x} and {y} parted", at, there)
     print(f"{len(pairs)} pairs of commits")
     print(f"{len(refs)} branches and tags, {len(tree)} commits in the tree")
-    print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal")
+    print(f"{len(want)} commits, {files} files; {more} more changed lines than git --minimal, {quieter} with -w")
 print("FAILED" if bad else "ok")
 sys.exit(bool(bad))

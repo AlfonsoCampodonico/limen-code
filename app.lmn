@@ -99,6 +99,8 @@ pub struct App {
     recent: List[Str],
     split: Bool,
     whole: Bool,
+    // changes of nothing but spaces are left out
+    quiet: Bool,
     size: Float,
     // whether who wrote each line stands beside it, and the file that is being
     // looked through for that
@@ -527,6 +529,8 @@ pub enum Ask {
     Branches,
     // two branches or commits to compare from now on, "" for none
     Versus(Str),
+    // whether changes of nothing but spaces are left out from now on
+    Quiet(Bool),
     // up to so many commits that changed a file, "" for none any more
     Trace(Str, Int),
     // to a branch, made from what comes second if that is not ""
@@ -599,6 +603,7 @@ pub enum Msg {
     Refresh,
     Split,
     Whole,
+    Quietly,
     // who wrote the lines, and what is known of that
     Names,
     Written(Str, whose.Whose),
@@ -849,6 +854,7 @@ pub fn first() -> App {
         recent: [],
         split: true,
         whole: false,
+        quiet: false,
         size: 12.5,
         names: false,
         looks: "",
@@ -2007,6 +2013,7 @@ fn commands(a: App) -> List[(Str, List[Command])] {
             line,
             tick("Side by Side", "D", a.split, Split),
             tick("Whole Files", "E", a.whole, Whole),
+            tick("Hide Whitespace Changes", "", a.quiet, Quietly),
             tick("Who Changed Each Line", "alt+L", a.names, Names),
             line,
             tick("Show as Page", "shift+V", paged(a) == Page, AsPage(true)),
@@ -4489,7 +4496,7 @@ fn part_here(a: App) -> Option[(git.Change, Bool, Int, Int)] {
 }
 
 // A file that has one change is staged with all there is to it, as its mode.
-fn is_all(c: git.Change, s: doc.Section, run: Int) -> Bool { run < 0 || c.how != Modified || s.was != s.path || s.runs.count(|r| !r.same) == 1 }
+fn is_all(c: git.Change, s: doc.Section, run: Int) -> Bool { run < 0 || c.how != Modified || s.was != s.path || !s.quiet && s.runs.count(|r| !r.same) == 1 }
 
 // Away from the changes it only goes to one: what is staged is what was seen.
 fn stage_it(mut a: App) {
@@ -5106,6 +5113,7 @@ fn put(mut a: App, of: Target, from: List[git.Change], sections: List[doc.Sectio
     a.tabs[i].sections = sections.map(|s| {
         if s.free && let Some(d) = a.drafts.get(s.path) && d.is_dirty() { s.with_lines(d.lines) } else { s }
     })
+    a.tabs[i].sections = a.tabs[i].sections.map(|s| s.hushed(a.quiet))
     if pull_of(of) > 0 { a.tabs[i].sections = with_talks(a, pull_of(of), a.tabs[i].sections) }
     for s in sections {
         if s.free && let Some(d) = a.drafts.get(s.path) && !d.is_dirty() && d.lines != s.new.lines { a.drafts.remove(s.path) }
@@ -5603,6 +5611,21 @@ fn act_on(mut a: App, m: Msg) {
             a.whole = !a.whole
             for i in 0..<a.tabs.len() { again(mut a, i) }
         },
+        Quietly => {
+            a.quiet = !a.quiet
+            a.asks.push(Quiet(a.quiet))
+            // compared again where the rest is
+            for (i, t) in a.tabs.with_index() {
+                match t.of {
+                    Work(..) | AllWork(_) | Made(_) | PartOf(..) if t.loaded => {
+                        // what was unfolded goes by its place among the changes
+                        a.tabs[i].look.open = map()
+                        a.asks.push(Load(t.of, t.from))
+                    },
+                    _ => {},
+                }
+            }
+        },
         Names => {
             a.names = !a.names
             if a.names && !(a.tabs.get(a.at).map(|t| if let Plain(_) = t.of { true } else { false }) ?? false) { a.said = needs_file() }
@@ -5733,7 +5756,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone + if a.quiet { [Quiet(true)] } else { [] }, quiet: a.quiet, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -7941,6 +7964,27 @@ test "a file's own history" {
     assert_eq(t.state.trace.steps.len(), 3)
     act_on(mut t.state, FileHistory(""))
     assert(!t.state.list.is_empty() && places(t.state).all(|p| !"{p.0}".contains("History of")))
+}
+
+test "changes of spaces alone are left out when asked" {
+    let mut t = opened()
+    hears(mut t, ui.Sized(900.0, 600.0))
+    t.tell(Show(Source))
+    assert(t.choose("a.go"))
+    let s = doc.live("src/a.go", "src/a.go", "M", "a\nb\nc\n".to_bytes(), "a\n  b\nd\n".to_bytes())
+    give(mut t, [s])
+    assert_eq(t.state.tabs[0].rows.blocks.len(), 1)
+    assert(t.menu("Hide Whitespace Changes"))
+    assert_eq(t.state.asks[t.state.asks.len() - 2], Quiet(true))
+    give(mut t, [s])
+    assert_eq((t.state.tabs[0].sections[0].came, t.state.tabs[0].sections[0].quiet), (1, true))
+    // what is left out does not go to the index with what is seen
+    assert(t.menu("Next Change"))
+    assert(t.menu("Stage Change"))
+    assert_eq(t.state.asks.last(), Some(Part(changed("src/a.go", Modified), false, "a\nb\nc\n", "a\nb\nd\n")))
+    assert(t.menu("Hide Whitespace Changes"))
+    give(mut t, [s])
+    assert_eq(t.state.tabs[0].sections[0].came, 2)
 }
 
 test "branches" {

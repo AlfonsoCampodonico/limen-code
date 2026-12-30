@@ -35,21 +35,29 @@ pub fn text(s: Str) -> Text {
     Text { lines: lines, open: open }
 }
 
-pub fn runs(a: Text, b: Text) -> List[Run] {
+pub fn runs(a: Text, b: Text) -> List[Run] { between(a, b, false) }
+
+// The same for one who does not care for spaces, as `git diff -w`: lines that
+// differ only in those stayed.
+pub fn quiet_runs(a: Text, b: Text) -> List[Run] { between(a, b, true) }
+
+fn between(a: Text, b: Text, quiet: Bool) -> List[Run] {
     // each different line gets a number; a last line without a break is
     // another line than the same words with one
     let mut names: Map[Str, Int] = map()
-    let x = numbers(a, mut names)
-    let y = numbers(b, mut names)
+    let x = numbers(a, quiet, mut names)
+    let y = numbers(b, quiet, mut names)
     let (gone, came) = changed(x, y, names.len())
     slide(gather(gone, came), a.lines, b.lines, x, y)
 }
 
-fn numbers(t: Text, mut names: Map[Str, Int]) -> List[Int] {
+fn squeezed(line: Str) -> Str { line.replace(" ", "").replace("\t", "").replace("\r", "") }
+
+fn numbers(t: Text, quiet: Bool, mut names: Map[Str, Int]) -> List[Int] {
     let last = t.lines.len() - 1
     let mut out: List[Int] = []
     for (i, line) in t.lines.with_index() {
-        let name = if t.open && i == last { "{line}\n" } else { line }
+        let name = if quiet { squeezed(line) } else if t.open && i == last { "{line}\n" } else { line }
         out.push(match names.get(name) {
             Some(n) => n,
             None => {
@@ -382,6 +390,12 @@ pub fn pairs(a: List[Str], b: List[Str], r: Run) -> List[Match] {
     out
 }
 
+// The same without the parts that are nothing but spaces.
+pub fn quiet_pairs(a: List[Str], b: List[Str], r: Run) -> List[Match] {
+    let loud = |line: Str, parts: List[(Int, Int)]| parts.filter(|p| line.slice(p.0, p.1).trim() != "")
+    pairs(a, b, r).map(|m| if m.a < 0 || m.b < 0 { m } else { { m with old: loud(a[m.a], m.old), new: loud(b[m.b], m.new) } })
+}
+
 // The best set of pairs of lines that are more alike than not, by their places
 // in the run, both going up.
 fn alike(a: List[Str], b: List[Str], r: Run) -> List[(Int, Int)] {
@@ -619,4 +633,14 @@ test "a changed line finds the one it was" {
     let got = pairs(a, b, Run { same: false, a: 0, b: 0, n: 1, m: 2 })
     assert_eq(got.map(|m| (m.a, m.b)), [(-1, 0), (0, 1)])
     assert_eq(got[1].new, [(17, 21)])
+}
+
+test "lines that differ in spaces alone stay" {
+    let (a, b) = (text("a\n  if x \{\nb = 1\nc\n"), text("a\n\tif x\{\r\n    b = 2\nc"))
+    assert_eq(quiet_runs(a, b).map(|r| (r.same, r.n, r.m)), [(true, 2, 2), (false, 1, 1), (true, 1, 1)])
+    // and in one that changed only what is no space is marked
+    let m = quiet_pairs(a.lines, b.lines, Run { same: false, a: 2, b: 2, n: 1, m: 1 })[0]
+    assert_eq((m.old, m.new), ([(4, 5)], [(8, 9)]))
+    // a line that is empty is a line
+    assert_eq(quiet_runs(text("a\nb\n"), text("a\n  \nb\n")).len(), 3)
 }

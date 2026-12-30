@@ -28,6 +28,8 @@ pub struct Section {
     pub torn: Option[torn.Torn],
     // what people said about its lines
     pub talks: List[Talk],
+    // changes of nothing but spaces are left out
+    pub quiet: Bool,
 }
 
 // A conversation about a line, which stands under it.
@@ -74,6 +76,7 @@ pub fn section(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Sectio
         free: false,
         torn: None,
         talks: [],
+        quiet: false,
     }
 }
 
@@ -86,7 +89,7 @@ pub fn live(path: Str, was: Str, mark: Str, old: Bytes, new: Bytes) -> Section {
         return if mark == "" { whole(path, new) } else { section(path, was, mark, old, new) }
     }
     let a = diff.Text { lines: old.to_str().split("\n"), open: false }
-    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true, torn: None, talks: [] }
+    let s = Section { path: path, was: was, mark: mark, old: a, new: a, old_ink: paint.lines(was, a.lines), new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: "", free: true, torn: None, talks: [], quiet: false }
     let out = s.with_lines(if old == new { a.lines } else { new.to_str().split("\n") })
     if mark == "" || out.came + out.gone > 0 { return out }
     { out with note: if was != path { "Moved from {was}, with the same content" } else if new.is_empty() { "Empty file" } else { "Only the file's mode changed" } }
@@ -129,16 +132,33 @@ pub fn conflicts(path: Str, data: Bytes, ours: Bytes, theirs: Bytes) -> Section 
         free: false,
         torn: Some(t),
         talks: [],
+        quiet: false,
     }
 }
 
 // The same file with another text on its new side.
 pub fn with_lines(self: Section, lines: List[Str]) -> Section {
     let b = diff.Text { lines: lines, open: false }
-    let runs = diff.runs(self.old, b)
-    let (came, gone) = diff.count(runs)
-    { self with new: b, new_ink: if came + gone == 0 && self.was == self.path { self.old_ink } else { paint.lines(self.path, lines) }, runs: runs, pairs: runs.map(|r| if r.same { [] } else { diff.pairs(self.old.lines, lines, r) }), came: came, gone: gone, note: "" }
+    let s = { self with new: b, note: "" }.compared()
+    { s with new_ink: if s.came + s.gone == 0 && !s.quiet && self.was == self.path { self.old_ink } else { paint.lines(self.path, lines) } }
 }
+
+fn compared(self: Section) -> Section {
+    let runs = if self.quiet { diff.quiet_runs(self.old, self.new) } else { diff.runs(self.old, self.new) }
+    let (came, gone) = diff.count(runs)
+    let (a, b) = (self.old.lines, self.new.lines)
+    { self with runs: runs, pairs: runs.map(|r| if r.same { [] } else if self.quiet { diff.quiet_pairs(a, b, r) } else { diff.pairs(a, b, r) }), came: came, gone: gone }
+}
+
+// The same without the changes that are only of spaces, or with them.
+pub fn hushed(self: Section, quiet: Bool) -> Section {
+    // of a file that is only shown, or has no lines or conflicts, nothing is left out
+    if self.quiet == quiet || self.mark == "" || self.torn.is_some() || self.note != "" && self.note != only_spaces() { return self }
+    let s = { self with quiet: quiet }.compared()
+    { s with note: if quiet && s.came + s.gone == 0 { only_spaces() } else { "" } }
+}
+
+pub fn only_spaces() -> Str { "Only whitespace changed, which is hidden" }
 
 // The text of one of its sides, as the file has it.
 pub fn text_of(self: Section, old: Bool) -> Str { self.joined(if old { self.old } else { self.new }) }
@@ -186,13 +206,14 @@ pub fn whole(path: Str, data: Bytes) -> Section {
         free: false,
         torn: None,
         talks: [],
+        quiet: false,
     }
 }
 
 // A file with only words to say about it.
 pub fn said(path: Str, was: Str, mark: Str, note: Str) -> Section {
     let none = diff.text("")
-    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false, torn: None, talks: [] }
+    Section { path: path, was: was, mark: mark, old: none, new: none, old_ink: [], new_ink: [], runs: [], pairs: [], came: 0, gone: 0, note: note, free: false, torn: None, talks: [], quiet: false }
 }
 
 fn is_binary(b: Bytes) -> Bool {
@@ -568,4 +589,19 @@ test "a side with one change as the other has it" {
         assert_eq(s.but_for(true, k), "a\nB\nc\nd\ne")
         assert_eq(s.but_for(false, k), "a\nb\nc\nd\ne\nf\n")
     }
+}
+
+test "changes of spaces alone can be left out" {
+    let s = section("a", "a", "M", "a\nb\nc\nd\ne\nf\n".to_bytes(), "a\n  b\nc\nd\nE\nf\n".to_bytes())
+    let q = s.hushed(true)
+    assert_eq((s.came, q.came, q.runs.count(|r| !r.same)), (2, 1, 1))
+    assert_eq(q.hushed(false).runs, s.runs)
+    // what is left out is not staged with the rest
+    assert_eq(q.but_for(true, 1), "a\nb\nc\nd\nE\nf\n")
+    let only = section("a", "a", "M", "a\nb\n".to_bytes(), "a\n\tb\n".to_bytes()).hushed(true)
+    assert_eq((only.came, only.note), (0, only_spaces()))
+    assert_eq(only.hushed(false).note, "")
+    // and while it is written in
+    let l = live("a", "a", "M", "a\nb".to_bytes(), "a\nc".to_bytes()).hushed(true)
+    assert_eq(l.with_lines(["a", " b"]).came, 0)
 }
