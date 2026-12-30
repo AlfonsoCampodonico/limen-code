@@ -277,6 +277,7 @@ fn number(f: Frame, x: Float, middle: Float, line: Int, ink: ui.Ink, mut out: Li
 // `bold` says how wide a text is in bold letters.
 pub fn head(f: Frame, s: doc.Section, y: Float, bold: fn(Str) -> Float, mut out: List[ui.Shape]) {
     let middle = y + f.tall / 2.0
+    out.push(ui.Box(0.0, y, f.body(), f.tall, ui.Sheer(ui.Grey, 0.07)))
     out.push(ui.Box(0.0, y + f.tall - 1.0, f.body(), 1.0, line()))
     let cut = (s.path.last_index_of("/") ?? -1) + 1
     let name = s.path.slice(cut, s.path.len())

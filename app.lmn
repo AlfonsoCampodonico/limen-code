@@ -1473,13 +1473,14 @@ pub fn view(a: App) -> ui.Node[Msg] {
         let sides = if a.name == "" { [sides[0], sides[3]] } else { sides }
         let on = sides.with_index().find(|p| p.1.2 == a.side).map(|p| p.0) ?? 0
         // one that is on already stays
-        ui.Switched(sides.map(|s| (s.0, s.1)), on, |i| if i == on && !(sides[i].2 == Explorer && shows_past(a)) { All([]) } else { Show(sides[i].2) }, ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
+        let placed = ui.Switched(sides.map(|s| (s.0, s.1)), on, |i| if i == on && !(sides[i].2 == Explorer && shows_past(a)) { All([]) } else { Show(sides[i].2) }, ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
             Agents => "Filter agents",
             _ if a.name == "" => "Filter folders",
             Explorer => "Filter files",
             Search => "Search",
             Source => "Filter changes",
         }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page))))))
+        ui.Dense(ui.Footed(underfoot(a), placed))
     }
     // one alone has its name over its text
     let several = if a.tabs.len() > 1 { a.tabs } else { [] }
@@ -1496,8 +1497,21 @@ pub fn view(a: App) -> ui.Node[Msg] {
         [ui.Toggle(ui.Columns, "Page Beside Text", paged(a) == Both, AsPage(false)), ui.Toggle(ui.Sheet, "Page", paged(a) == Page, AsPage(true))]
     } else {
         [ui.Toggle(ui.Columns, "Side by Side", a.split, Split)]
-    } + [ui.Space] + (if a.helped && a.name != "" { [ui.Toggle(ui.Star, "Agent", a.aside, if a.aside { NoAgent } else { ToAgent })] } else { [] }) + [if a.is_repo { ui.Toggle(ui.Branch, "Git Graph", in_tree(a), History) } else { ui.NoAction(ui.Branch, "Git Graph") }], titled))
+    } + [ui.Space] + (if a.helped && a.name != "" { [ui.Toggle(ui.Sparkles, "Agent", a.aside, if a.aside { NoAgent } else { ToAgent })] } else { [] }) + [if a.is_repo { ui.Toggle(ui.Branch, "Git Graph", in_tree(a), History) } else { ui.NoAction(ui.Branch, "Git Graph") }], titled))
 }
+
+// At the sidebar's foot: the branch, and how far it is from its other one.
+// Without the sidebar the bar has them.
+fn underfoot(a: App) -> List[ui.Tool[Msg]] {
+    let name = branch_name(a)
+    if name == "" { return [] }
+    let far = standing(a)
+    let icon = if far.starts_with("✓") { ui.Done } else { ui.Reload }
+    let words = far.replace("✓ ", "")
+    [ui.Action(ui.Branch, name, to_branch(a))] + if far == "" { [] } else if a.helped && a.doing == "" { [ui.Action(icon, words, ToSync)] } else { [ui.NoAction(icon, words)] }
+}
+
+fn to_branch(a: App) -> Msg { if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) } }
 
 // Over the changes, the message for a commit, and what is done with it.
 fn to_write(a: App, page: ui.Node[Msg]) -> ui.Node[Msg] {
@@ -1744,7 +1758,7 @@ fn status(a: App) -> Str {
         return "{many(a.tree.count(|x| x.commit.id != ""), "commit")}{if a.tree_ended { "" } else { " and more" }}, {if branches == 1 { "1 branch" } else { "{branches} branches" }}"
     }
     let Some(t) = a.tabs.get(a.at) else {
-        return if unread(a) { "Reading…" } else if a.is_repo { "{many(a.staged.len() + a.changed.len(), "change")}" } else { "" }
+        return if unread(a) { "Reading…" } else { "" }
     }
     if !t.loaded { return "Loading…" }
     if let Talk(kind, _) = t.of {
@@ -2530,10 +2544,10 @@ fn unsure(a: App) -> Option[Str] {
 // What is at its left end: the branch, and how far it is from its other one.
 fn bar_begins(a: App) -> List[(Float, Float, Str, Option[Msg])] {
     let name = branch_name(a)
-    if name == "" { return [] }
+    if name == "" || !a.hidden { return [] }
     // and the sign of a branch before it
     let wide = across(a, name, 11.0) + 36.0
-    let mut out = [(8.0, wide, name, Some(if a.is_repo && a.head.commit != "" { Field(Which(false)) } else { Show(Source) }))]
+    let mut out = [(8.0, wide, name, Some(to_branch(a)))]
     let far = standing(a)
     let can = a.helped && a.doing == ""
     if far != "" {
@@ -2546,10 +2560,11 @@ fn draw_bar(a: App, mut out: List[ui.Shape]) {
     let (w, y) = a.room
     let middle = y + bar() / 2.0
     out.push(ui.Box(0.0, y, w, bar(), ui.Paper))
-    out.push(ui.Box(0.0, y, w, 1.0, draw.line()))
     // between its buttons, which are the system's
     let end = bar_parts(a).last().map(|p| p.0) ?? w
     let from = bar_begins(a).last().map(|p| p.0 + p.1 + 8.0) ?? 12.0
+    // with nothing in it, it is as the page is
+    if end < w || from > 12.0 || status(a) != "" || a.low { out.push(ui.Box(0.0, y, w, 1.0, draw.line())) }
     let ink = if a.trouble != "" { ui.Red } else { ui.Faint }
     out.push(ui.Within(from, y, greater(end - 6.0 - from, 0.0), bar(), [ui.Words(from, middle + 0.5, status(a), 11.0, ui.Beside, ink)]))
 }
@@ -2566,7 +2581,7 @@ pub fn controls(a: App) -> List[ui.Control] {
     let y = a.room.1 + 3.0
     for (i, (x, wide, text, does)) in bar_begins(a).with_index() {
         let c = quiet(begins() + i, x, y, wide, bar() - 5.0, text)
-        out.push({ c with icon: if i == 0 { Some(ui.Web) } else { None }, both: i == 0, off: does.is_none() })
+        out.push({ c with icon: if i == 0 { Some(ui.Branch) } else { None }, both: i == 0, off: does.is_none() })
     }
     for (i, (x, wide, text, _)) in bar_parts(a).with_index() { out.push(quiet(ends() + i, x, y, wide, bar() - 5.0, text)) }
     if let Some((x, y, staged)) = deeds_box(a) {
@@ -2577,6 +2592,10 @@ pub fn controls(a: App) -> List[ui.Control] {
             out.push(float(0, ui.Main, x, "Stage"))
             out.push(float(1, ui.Push, x - deed_wide() - 8.0, "Discard"))
         }
+    }
+    if a.tabs.is_empty() && !a.low && a.changed.len() > 0 {
+        let (w, h) = a.area
+        out.push(ui.control(reviews(), ui.Main, w / 2.0 - 75.0, empty_top(h) + 50.0, 150.0, 28.0, "Review Changes"))
     }
     over_controls(a, mut out)
     if !aside_shown(a) { return out }
@@ -2619,6 +2638,8 @@ pub fn picture(a: App) -> List[ui.Shape] {
 // Where the numbers of each kind begin.
 fn opens() -> Int { 1 }
 
+fn reviews() -> Int { 2 }
+
 fn begins() -> Int { 10 }
 
 fn ends() -> Int { 20 }
@@ -2652,6 +2673,10 @@ fn pressed(mut a: App, id: Int) {
     }
     // it may be gone since
     if !controls(a).any(|c| c.id == id && !c.off) { return }
+    if id == reviews() {
+        act_on(mut a, Next)
+        return
+    }
     if inner(id) >= 0 {
         aside_focus(mut a)
         return within_pane(mut a, |mut p: App| pane_pressed(mut p, inner(id)))
@@ -2720,7 +2745,9 @@ fn all_staged(w: Float, h: Float, mut out: List[ui.Shape]) {
     out.push(ui.Words(w / 2.0, h * 0.35 + 28.0, "⇧⌘C to write the message", 13.0, ui.Around, ui.Faint))
 }
 
-// Without a tab the keys to begin with are there, as in VSCode.
+fn empty_top(h: Float) -> Float { (h * 0.28).to_int().to_float() }
+
+// Without a tab there is how the folder stands, and the keys to begin with.
 fn nothing_open(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
     let mut out = [ui.Box(0.0, 0.0, w, h, ui.Paper)]
@@ -2728,13 +2755,30 @@ fn nothing_open(a: App) -> List[ui.Shape] {
         all_staged(w, h, mut out)
         return out
     }
-    let keys = [("Show All Commands", "⇧⌘P"), ("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Source Control", "⌥⌘G"), ("Terminal", "⌘J"), ("Toggle Side Bar", "⌘B")]
+    let mut top = empty_top(h)
+    let n = a.changed.len()
+    if a.is_repo && !unread(a) {
+        let names = a.changed.take(2).map(|c| base(c.path)) + if n > 2 { ["{n - 2} more"] } else { [] }
+        let under = if n > 0 { listed(names) } else { "Nothing is different from the last commit" }
+        out.push(ui.Lettered(w / 2.0, top, if n == 0 { "No Changes" } else if n == 1 { "1 Changed File" } else { "{n:,} Changed Files" }, 20.0, true, false, ui.Around, ui.Plain))
+        out.push(ui.Words(w / 2.0, top + 27.0, shortened(a, under, 13.0, w - 40.0), 13.0, ui.Around, ui.Faint))
+        top = top + if n > 0 { 116.0 } else { 74.0 }
+    }
+    // a terminal leaves less room
+    if top + 90.0 > h { return out }
+    let keys = [("Go to File", "⌘P"), ("Find in Files", "⇧⌘F"), ("Terminal", "⌘J"), ("Show All Commands", "⇧⌘P")]
     for (i, (text, k)) in keys.with_index() {
-        let y = h * 0.35 + i.to_float() * 30.0
+        let y = top + i.to_float() * 26.0
         out.push(ui.Words(w / 2.0 - 10.0, y, text, 13.0, ui.Before, ui.Faint))
         out.push(ui.Words(w / 2.0 + 10.0, y, k, 13.0, ui.Beside, ui.Plain))
     }
     out
+}
+
+// "a, b and c"
+fn listed(names: List[Str]) -> Str {
+    if names.len() < 2 { return names.join("") }
+    "{names.take(names.len() - 1).join(", ")} and {names[names.len() - 1]}"
 }
 
 // ---------- the tree of commits ----------
@@ -7592,7 +7636,14 @@ test "what git does with other computers" {
     t.tell(Worked("push"))
     assert_eq(status(t.state), "Pushed main to origin/main")
     t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, ours: [], gone: false }) }))
-    assert_eq(bar_begins(t.state).map(|p| p.2), ["main", "↓1 ↑2"])
+    let foot = |a: App| underfoot(a).map(|x| match x {
+        Action(_, text, _) => text,
+        _ => "",
+    })
+    assert_eq(foot(t.state), ["main", "↓1 ↑2"])
+    // which the bar has while the sidebar is not there
+    assert_eq(bar_begins(t.state), [])
+    assert_eq(bar_begins({ t.state with hidden: true }).map(|p| p.2), ["main", "↓1 ↑2"])
     // whether that is so now takes a look there
     t.tell(Checked("origin", "ssh: no route"))
     assert_eq(standing(t.state), "↓1 ↑2, not checked")
@@ -8592,6 +8643,21 @@ test "from change to change, and on into the next file" {
     assert(t.menu("Previous Change"))
     give(mut t, [part_of("a.go", "one\ntwo\nthree\nfour\nfive\n", "one\n2\nthree\nfive\n")])
     assert_eq(at(t), ([Work("a.go", false)], "Change 2 of 2"))
+}
+
+test "with nothing open there is what changed, and a button to begin with it" {
+    let mut t = began()
+    t.tell(Found({ git.nothing() with head: t.state.head, changed: [changed("a.go", Modified), changed("z/b.go", Modified), changed("z/c.go", Modified)], files: ["a.go", "z/b.go", "z/c.go"] }))
+    hears(mut t, ui.Sized(900.0, 600.0))
+    let shown = "{board(t.state)}"
+    assert(shown.contains("3 Changed Files") && shown.contains("a.go, b.go and 1 more"))
+    assert(t.click("Review Changes"))
+    assert_eq(t.state.tabs.map(|x| x.of), [Work("a.go", false)])
+    let mut clean = began()
+    clean.tell(Found({ git.nothing() with head: clean.state.head, files: ["a.go"] }))
+    hears(mut clean, ui.Sized(900.0, 600.0))
+    assert("{board(clean.state)}".contains("No Changes"))
+    assert(!clean.click("Review Changes"))
 }
 
 test "the buttons of a change cover no code where there is room near it" {
