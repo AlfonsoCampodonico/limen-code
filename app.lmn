@@ -8631,7 +8631,7 @@ test "files unfold, and a search finds one" {
 test "ignored files are there too, and are looked into when they are unfolded" {
     let mut t = opened()
     t.tell(Found({ git.nothing() with head: t.state.head, files: ["src/a.go"], ignored: [".env", "node_modules/", "src/out.log"] }))
-    let faint = |a: App, name: Str| places(a).any(|p| "{p.0}".contains("\"{name}\"") && "{p.0}".contains("Faint"))
+    let faint = |a: App, name: Str| places(a).any(|p| "{p.0}".contains("\"{name}\"") && "{p.0}".contains("Grey"))
     assert(faint(t.state, ".env") && faint(t.state, "node_modules"))
     assert(lists(t.state, "src") && !faint(t.state, "src"))
     assert(t.choose("src"))
