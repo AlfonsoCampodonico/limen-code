@@ -7619,9 +7619,21 @@ fn box_key(mut a: App, c: chat.Chat, k: Str, held: ui.Held) -> Bool {
             c.pick = if k == "Down" { (c.pick + 1) % n } else if c.pick <= 0 { n - 1 } else { c.pick - 1 }
             keep_chat(mut a, c)
         },
+        // the field takes letters itself: these came while it was away
+        _ if !held.command && !is_named(k) => {
+            let before = typed.len() - c.text.len()
+            c.write(typed.slice(0, before + c.from) + k + typed.slice(before + c.to, typed.len()), before + c.from + k.len())
+            a.trouble = ""
+            keep_chat(mut a, c)
+        },
         _ => page_key(mut a, k, held),
     }
     true
+}
+
+// A key by its name, and not what it types.
+fn is_named(k: Str) -> Bool {
+    ["Left", "Right", "Up", "Down", "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End", "PageUp", "PageDown"].contains(k) || (k.len() > 1 && k.starts_with("F") && k.slice(1, k.len()).parse_int().is_some())
 }
 
 // What the clipboard has of what came to the field at once.
@@ -9998,8 +10010,13 @@ test "a session that is gone to has the keys, wherever they were" {
     // again, as from the sidebar: the field goes and comes, and takes them
     t.tell(NewChat)
     assert(field(t.state).is_none() && t.state.asks.last() == Some(Blink) && controls(t.state).any(|c| c.hint == "Message Claude Code"))
+    // what is typed meanwhile is not lost
+    hears(mut t, ui.Pressed("h", no_keys()))
+    hears(mut t, ui.Pressed("é", no_keys()))
     t.tell(Blinked)
-    assert(field(t.state).is_some())
+    hears(mut t, ui.Pressed(" ", no_keys()))
+    let f = field(t.state)
+    assert_eq(f.map(|f| (f.text, f.from, f.to)), Some(("hé ", 4, 4)))
 }
 
 test "several lines in a session's field" {
