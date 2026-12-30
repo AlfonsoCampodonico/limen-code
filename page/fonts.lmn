@@ -20,6 +20,9 @@ pub struct Fonts {
 
 pub fn load() -> Fonts { read(embed("widths.txt")) }
 
+// The same with another fixed-width font, so many thousandths of its size wide.
+pub fn coded(self: Fonts, wide: Int) -> Fonts { { self with code: self.code.map(|w| if w == 0 { 0 } else { wide + 1 }) } }
+
 // Lines of `FACE FIRST WIDTH...`, `pair FACE LETTER SECOND MORE...`, `code FIRST LAST WIDTH` and `size SIZE SCALE`.
 fn read(table: Str) -> Fonts {
     let mut f = Fonts { faces: [[], [], [], []], pairs: [[], [], [], []], code: [], sizes: [] }

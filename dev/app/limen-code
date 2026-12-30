@@ -26,4 +26,12 @@ fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/limen-code.XXXXXX") && mkfifo -m 600 "$dir/ask" "$dir/tell" ||
   exec "$window" "$@" < /dev/null
 /bin/sh "$runner/start" "$dir" < /dev/null > /dev/null 2>&1 &
-exec "$window" "$@" < <(exec cat "$dir/tell") > "$dir/ask"
+# The first line that the window reads, as its first word says, is what the user
+# has set (keeper.lmn): fonts and colours are chosen before there is a window.
+kept=$HOME/.config/limen-code
+[ "$(uname)" = Darwin ] && kept="$HOME/Library/Application Support/Limen Code"
+exec "$window" settings "$@" < <(
+  line=$(head -n 1 "$kept/start.json" 2> /dev/null)
+  printf '%s\n' "${line:-{\}}"
+  exec cat "$dir/tell"
+) > "$dir/ask"

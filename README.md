@@ -140,6 +140,10 @@ Apple silicon comes first, and it runs on Linux too.
   folder from the search: a line, a file, or everything after a question, which
   *Undo Replace in Files* takes back. *Match Case* (⌥⌘C) counts for both.
 - **Long lines** go on in the next row with *Wrap Long Lines* (⌥⌘Z), in a diff too.
+- **Settings…** (⌘,): one of five themes, each light and dark as the system is, any
+  fixed-width font you have, the text's size, how diffs show, and keys of your own
+  for every command. They are in a file that you can also write yourself, see
+  [Settings](#settings).
 - **It starts where you left it**: the last folder, its worktree, and the files that
   were open, each at its line.
 - It follows the folder: a file that is made, saved or deleted elsewhere shows within
@@ -292,8 +296,45 @@ and code is in the desktop's font, whose words can overlap.
 | ⌘N | a new file |
 | ⌘+, ⌘−, ⌘0 | text size |
 
+Most of them can be others: see [Settings](#settings). The Settings window lists each
+command with the keys it has now, and so does ⇧⌘P.
+
 In what is only to read, a commit for one, `n` and `p` go to the next and the
 previous change, `]` and `[` to files, and space scrolls.
+
+## Settings
+
+⌘, opens them, and what you change there holds at once. They are kept in
+`~/Library/Application Support/Limen Code/settings.json`, and on Linux in
+`~/.config/limen-code/settings.json`:
+
+```json
+{
+  "theme": "Gruvbox",
+  "font": "Menlo",
+  "textSize": 13,
+  "sideBySide": true,
+  "wholeFiles": false,
+  "hideWhitespaceChanges": false,
+  "wrapLongLines": true,
+  "notifyWhenAgentWaits": true,
+  "keys": {
+    "Save All": "cmd+shift+S",
+    "Git Graph": "F6",
+    "Delete Line": ""
+  }
+}
+```
+
+The themes are Limen, GitHub, One, Solarized and Gruvbox. Without a `font` it is
+JetBrains Mono, which the app brings. `keys` has commands by their names in the menus,
+with `cmd` (`ctrl` on Linux), which may have `alt` and `shift` beside it, and a letter,
+digit, sign or arrow, or with one of F1 to F12. `""` takes a command's keys away, and
+keys that you give to one command are no longer another's. The app reads the file when
+it starts and when Settings opens. One that is broken is said and left as it is.
+`start.json` beside it is the app's own, so that its window opens as it was.
+
+On Linux another font shows from the next start on, and takes a Limen after 0.9.30.
 
 ## What it does not do yet
 
@@ -351,6 +392,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `errands.lmn`, `runner.lmn` | have other programs started, and start them; `dev/app` has the scripts that join the two |
 | `termwork.lmn`, `seat.lmn` | make a terminal, and put the shell in it |
 | `shells.lmn` | which shells there are, and the one that was chosen |
+| `settings.lmn`, `themes.lmn` | what the user can set, as it is written down, and the colours |
+| `keeper.lmn`, `faces.lmn` | keep that in the user's files, and find the fonts there are |
 | `signs.lmn` | keys in the window's texts, as the system writes them |
 | `term.lmn` | what the bytes that programs write make of a screen |
 | `shell.lmn` | a terminal as it is shown |

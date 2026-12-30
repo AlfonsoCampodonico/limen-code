@@ -1,0 +1,96 @@
+// Keeps the settings for the window, which has no disk of its own: beside the
+// shell that was chosen, in settings.json. What the window needs before it can
+// show itself is in start.json, on one line, which dev/app/limen-code passes on
+// to it: so it opens with its font and its colours, and does not wait for this.
+use base64
+use faces
+use json
+use settings
+use shells
+
+fn text(ask: json.Value, key: Str) -> Str { ask.get(key).flat_map(|v| v.as_str()) ?? "" }
+
+fn inner(path: Str) -> Str { path.slice(1, path.len()) }
+
+// What the file says, {} where there is none.
+fn kept(p: shells.Places) -> Result[json.Value, Str] {
+    let at = "{shells.kept_in()}/settings.json"
+    if !p.home.1.exists(at) { return Ok(json.Value.Obj([])) }
+    let s = p.home.1.read(at).map_error(|e| "Your settings can't be read: {e.message()}")?
+    if s.trim() == "" { return Ok(json.Value.Obj([])) }
+    match json.parse(s) {
+        Ok(json.Value.Obj(f)) => Ok(json.Value.Obj(f)),
+        Ok(_) => Err("{where_(p)} is no JSON object, so nothing is kept in it"),
+        Err(why) => Err("{where_(p)} is no JSON, so nothing is kept in it: {why}"),
+    }
+}
+
+fn where_(p: shells.Places) -> Str { "{p.home.0}/{shells.kept_in()}/settings.json" }
+
+fn font(p: shells.Places, name: Str) -> Result[json.Value, Str] {
+    let f = faces.find(p.disk, inner(p.home.0), name)?
+    Ok(json.Value.Obj([json.field("name", json.Value.Str(name)), json.field("width", json.Value.Int(f.width)), json.field("files", json.Value.Arr(f.files.map(|b| json.Value.Str(base64.encode(b)))))]))
+}
+
+// Writes down what the next start begins with. That it can't is no trouble: the
+// window asks for the rest once it is there.
+fn prepare(p: shells.Places, v: json.Value) {
+    let (s, _) = settings.read(v)
+    let own = if s.font == "" { [] } else if let Ok(f) = font(p, s.font) { [json.field("font", f)] } else { [] }
+    let line = json.stringify(json.Value.Obj([json.field("settings", s.value())] + own)) + "\n"
+    let at = "{shells.kept_in()}/start.json"
+    if p.home.1.read(at).ok() != Some(line) { let _ = put(p, "start.json", line) }
+}
+
+// Whole or not at all, as the app can end meanwhile.
+fn put(p: shells.Places, name: Str, text: Str) -> Result[(), Str] {
+    shells.make_place(p)
+    let at = "{shells.kept_in()}/{name}"
+    let why = |e: IoError| "Your settings can't be kept: {e.message()}"
+    p.home.1.write("{at}.new", text).map_error(why)?
+    p.home.1.rename("{at}.new", at).map_error(why)
+}
+
+pub fn answer(p: shells.Places, ask: json.Value) -> Result[json.Value, Str] {
+    match text(ask, "what") {
+        "read" => {
+            let v = kept(p)?
+            prepare(p, v)
+            Ok(json.Value.Obj([json.field("settings", v), json.field("at", json.Value.Str(where_(p)))]))
+        },
+        "write" => {
+            // one that a person got wrong is not written over
+            let v = settings.over(kept(p)?, ask.get("settings") ?? json.Value.Obj([]))
+            put(p, "settings.json", settings.pretty(v) + "\n")?
+            prepare(p, v)
+            Ok(json.Value.Null)
+        },
+        "fonts" => Ok(json.Value.Arr(faces.all(p.disk, inner(p.home.0)).map(|n| json.Value.Str(n)))),
+        "font" => font(p, text(ask, "name")),
+        what => Err("`{what}` is not known here"),
+    }
+}
+
+test "settings are kept beside the shell, and what the next start needs" (fs: virtual Fs) {
+    for d in ["h", "usr", "usr/share", "usr/share/fonts"] { assert(fs.make_dir(d).is_ok()) }
+    assert(fs.write("usr/share/fonts/a.ttf", embed_bytes("assets/JetBrainsMonoNL-Regular.ttf").to_str()).is_ok())
+    let p = shells.places(fs, "/h", "", "")
+    let ask = |what: Str, more: List[json.Field]| answer(p, json.Value.Obj([json.field("what", json.Value.Str(what))] + more))
+    let dir = "h/{shells.kept_in()}"
+    let Ok(v) = ask("read", []) else { panic("no settings") }
+    assert_eq(v.get("settings"), Some(json.Value.Obj([])))
+    assert(!fs.exists("{dir}/settings.json"))
+    let now = { settings.usual() with theme: "One", font: "JetBrains Mono NL" }
+    assert(ask("write", [json.field("settings", now.value())]).is_ok())
+    let Ok(v) = ask("read", []) else { panic("no settings") }
+    assert_eq(settings.read(v.get("settings") ?? json.Value.Null), (now, []))
+    let Ok(s) = fs.read("{dir}/start.json") else { panic("no start") }
+    assert_eq(s.lines().len(), 1)
+    let Ok(v) = json.parse(s) else { panic("no JSON") }
+    assert_eq(v.get("font").flat_map(|f| f.get("width")).flat_map(|w| w.as_int()), Some(600))
+    assert_eq(ask("fonts", []).ok().map(|v| json.stringify(v)), Some("[\"JetBrains Mono NL\"]"))
+    // what a person broke stays, and it is said
+    assert(fs.write("{dir}/settings.json", "\{ \"theme\": ").is_ok())
+    assert(ask("read", []).is_err() && ask("write", [json.field("settings", now.value())]).is_err())
+    assert_eq(fs.read("{dir}/settings.json").ok(), Some("\{ \"theme\": "))
+}

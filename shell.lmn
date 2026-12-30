@@ -16,16 +16,15 @@ pub struct Shell {
     // the lines in sight, drawn, by their marks, and what they were drawn with
     drawn: Map[Int, ui.Picture],
     size: Float,
+    // how wide a letter is
+    wide: Float,
 }
 
 pub fn new(id: Int, at: Str, columns: Int, rows: Int) -> Shell {
-    Shell { id: id, at: at, term: term.new(columns, rows), up: 0, from: (0, 0), to: (0, 0), drawn: map(), size: 0.0 }
+    Shell { id: id, at: at, term: term.new(columns, rows), up: 0, from: (0, 0), to: (0, 0), drawn: map(), size: 0.0, wide: 0.0 }
 }
 
 pub fn tall(size: Float) -> Float { (size * 1.32).to_int().to_float() }
-
-// JetBrains Mono's letters are 0.6 of its size wide
-pub fn letter(size: Float) -> Float { size * 0.6 }
 
 pub fn feed(mut self: Shell, b: Bytes) {
     let was = self.term.gone + self.term.len()
@@ -71,20 +70,21 @@ pub fn unselect(mut self: Shell) { self.to = self.from }
 pub fn line_in(self: Shell, row: Int) -> Int { self.term.gone + self.term.past.len() - self.up + row }
 
 // Draws the lines that are in sight and not drawn yet.
-pub fn prepare(mut self: Shell, size: Float) {
+pub fn prepare(mut self: Shell, size: Float, wide: Float) {
     let mut now: Map[Int, ui.Picture] = map()
     let was = if self.size == size { self.drawn } else { map() }
     for r in 0..<self.term.rows {
         let Some(l) = self.term.line(self.line_in(r) - self.term.gone) else { continue }
-        now[l.mark] = was.get(l.mark) ?? picture(l, self.term.columns, size)
+        now[l.mark] = was.get(l.mark) ?? picture(l, self.term.columns, size, wide)
     }
     self.drawn = now
     self.size = size
+    self.wide = wide
 }
 
 // With its top left corner there. `keys` is whether it has the keyboard.
 pub fn draw(self: Shell, x: Float, y: Float, keys: Bool, mut out: List[ui.Shape]) {
-    let (high, wide) = (tall(self.size), letter(self.size))
+    let (high, wide) = (tall(self.size), self.wide)
     let (from, to) = if self.to < self.from { (self.to, self.from) } else { (self.from, self.to) }
     for r in 0..<self.term.rows {
         let n = self.line_in(r)
@@ -122,8 +122,8 @@ pub fn pen(self: Shell) -> (Int, Int) {
     (x, y + self.up)
 }
 
-fn picture(l: term.Line, columns: Int, size: Float) -> ui.Picture {
-    let (high, wide) = (tall(size), letter(size))
+fn picture(l: term.Line, columns: Int, size: Float, wide: Float) -> ui.Picture {
+    let high = tall(size)
     let n = columns.min(l.cells.len())
     let mut out: List[ui.Shape] = []
     // the grounds first, as letters can reach out of their cells
@@ -256,7 +256,7 @@ test "what is read stays while more is written" {
 test "a line is drawn in as few pieces as it can be" {
     let mut s = new(1, "/", 20, 1)
     s.feed("  ab \u{1b}[31mcd\u{1b}[m 漢x\u{1b}[7m \u{1b}[m".to_bytes())
-    s.prepare(10.0)
+    s.prepare(10.0, 6.0)
     let mut out: List[ui.Shape] = []
     s.draw(0.0, 0.0, true, mut out)
     let line = "{out[0]}"

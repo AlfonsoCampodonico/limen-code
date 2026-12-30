@@ -21,6 +21,7 @@ use rendered
 use sheet
 use shelf
 use signs
+use themes
 use trace
 use ui
 use versus
@@ -836,7 +837,7 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
 
 // Has the runner keep the terminals and the sessions of agents, in a task
 // of its own: a key is not to wait for a repository that is read.
-pub fn keep(clock: Clock, with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
+pub fn keep(desk: Ui, clock: Clock, with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut known: Map[Int, Int] = map()
     let mut chats: Map[Int, Int] = map()
     while let Some(ask) = asks.recv() {
@@ -863,6 +864,7 @@ pub fn keep(clock: Clock, with: errands.Errands, asks: Chan[app.Ask], inbox: Cha
             inbox.send(app.Msg.Blinked)
             continue
         }
+        if settle(desk, with, ask, inbox) { continue }
         let Shell(id, what) = ask else { continue }
         match what {
             Start(at, columns, rows) => {
@@ -887,6 +889,62 @@ pub fn keep(clock: Clock, with: errands.Errands, asks: Chan[app.Ask], inbox: Cha
             },
         }
     }
+}
+
+// The app's own font for code, the usual face and the bold one.
+fn letters() -> List[Bytes] { [embed_bytes("assets/JetBrainsMonoNL-Regular.ttf"), embed_bytes("assets/JetBrainsMonoNL-Bold.ttf")] }
+
+// The files of the font that keeper.lmn sends.
+fn sent_font(v: json.Value) -> List[Bytes] { (v.get("files").flat_map(|x| x.as_list()) ?? []).flat_map(|x| if let Some(s) = x.as_str() && let Ok(b) = base64.decode(s) { [b] } else { [] }) }
+
+// Whether another font can come while the window is there. On Linux there is only
+// the family that was given first (limen_ui_gtk.c), before there was a window.
+@os("macos", "ios")
+fn fonts_change() -> Bool { true }
+
+@os("linux", "wasi", "bare")
+fn fonts_change() -> Bool { false }
+
+// Has code in a font that keeper.lmn sent, before there is a window.
+pub fn dress_first(desk: Ui, font: Option[json.Value]) -> Result[(), IoError] {
+    let sent = if let Some(f) = font { sent_font(f) } else { [] }
+    // the last one of a face holds on macOS, and the first of all on Linux
+    if fonts_change() {
+        ui.code_font(desk, letters())?
+        let _ = ui.code_font(desk, sent)
+    } else {
+        let _ = ui.code_font(desk, sent)
+        ui.code_font(desk, letters())?
+    }
+    Ok(())
+}
+
+// What is asked about the user's settings; false for anything else.
+fn settle(desk: Ui, with: errands.Errands, ask: app.Ask, inbox: Chan[app.Msg]) -> Bool {
+    let send = |what: Str, more: List[(Str, json.Value)], end: fn(Result[json.Value, Str])| {
+        let _ = (with.send)("settings", [("what", json.Value.Str(what))] + more, |_| (), end)
+    }
+    match ask {
+        Settle => send("read", [], |r| inbox.send(match r {
+            Ok(v) => app.Msg.Settled(v.get("settings") ?? json.Value.Null, v.get("at").flat_map(|x| x.as_str()) ?? ""),
+            Err(why) => app.Msg.Unsettled(why),
+        })),
+        Retain(s) => send("write", [("settings", s.value())], |r| inbox.send(app.Msg.Retained(r.map(|_| ())))),
+        Fonts => send("fonts", [], |r| if let Ok(v) = r { inbox.send(app.Msg.Fonts_((v.as_list() ?? []).flat_map(|x| if let Some(s) = x.as_str() { [s] } else { [] }))) }),
+        Dress(name) if !fonts_change() => inbox.send(app.Msg.Dressed(name, Err("Code has the other font when Limen Code starts again"))),
+        Dress("") => inbox.send(app.Msg.Dressed("", ui.code_font(desk, letters()).map(|_| 600).map_error(|e| e.message()))),
+        Dress(name) => send("font", [("name", json.Value.Str(name))], |r| inbox.send(app.Msg.Dressed(name, match r {
+            // the app's own first, for the faces that the other has not
+            Ok(v) => ui.code_font(desk, letters() + sent_font(v)).map(|_| v.get("width").flat_map(|x| x.as_int()) ?? 600).map_error(|e| e.message()),
+            Err(why) => Err(why),
+        }))),
+        Dye(name) => {
+            let _ = ui.palette(desk, themes.inks(name, true))
+            inbox.send(app.Msg.Dyed)
+        },
+        _ => { return false },
+    }
+    true
 }
 
 // The repository a folder is in, as far as that is held, or the folder itself.

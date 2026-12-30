@@ -1,0 +1,196 @@
+// The fixed-width fonts on this computer, for the window to have code in: it
+// reads no disk itself. Only what a font says of itself is read here (OpenType's
+// tables), its letters are the system's to draw.
+
+pub struct Face {
+    pub family: Str,
+    // from 100 to 900, 400 for the usual one
+    weight: Int,
+    slanted: Bool,
+    pub path: Str,
+    // where the font starts in the file, which can have several
+    at: Int,
+}
+
+pub struct Font {
+    pub name: Str,
+    // how wide its letters are, in thousandths of the size
+    pub width: Int,
+    // the files' bytes
+    pub files: List[Bytes],
+}
+
+fn two(b: Bytes, i: Int) -> Int { if i >= 0 && i + 1 < b.len() { b[i] * 256 + b[i + 1] } else { 0 } }
+
+fn four(b: Bytes, i: Int) -> Int { two(b, i) * 65536 + two(b, i + 2) }
+
+fn piece(disk: Fs, path: Str, from: Int, n: Int) -> Bytes { disk.read_at(path, from, n) ?? bytes([]) }
+
+// Where a table of the font that starts at `at` is, and how long.
+fn table(head: Bytes, name: Str) -> Option[(Int, Int)] {
+    let want = name.to_bytes()
+    for i in 0..<two(head, 4).min(200) {
+        let r = 12 + i * 16
+        if r + 16 > head.len() { return None }
+        if (0..<4).all(|k| head[r + k] == want[k]) { return Some((four(head, r + 8), four(head, r + 12))) }
+    }
+    None
+}
+
+fn read_table(disk: Fs, path: Str, head: Bytes, name: Str, most: Int) -> Bytes {
+    match table(head, name) {
+        Some((from, n)) => piece(disk, path, from, n.min(most)),
+        None => bytes([]),
+    }
+}
+
+// Where the fonts of a file start: one, or those of a collection.
+fn starts(disk: Fs, path: Str) -> List[Int] {
+    let b = piece(disk, path, 0, 12 + 4 * 64)
+    match four(b, 0) {
+        0x74746366 => (0..<four(b, 8).min(64)).map(|i| four(b, 12 + i * 4)),
+        0x00010000 | 0x4f54544f | 0x74727565 => [0],
+        _ => [],
+    }
+}
+
+// The name of the family, the one that takes in all its weights if it says that.
+fn family(b: Bytes) -> Str {
+    let mut best = (0, "")
+    let from = two(b, 4)
+    for i in 0..<two(b, 2) {
+        let r = 6 + i * 12
+        let (platform, language, id) = (two(b, r), two(b, r + 4), two(b, r + 6))
+        let (n, at) = (two(b, r + 8), from + two(b, r + 10))
+        if id != 1 && id != 16 || at + n > b.len() { continue }
+        // Windows' names in English, in UTF-16, or the old Mac's
+        let score = if platform == 3 && language == 0x409 { 2 } else if platform == 1 && language == 0 { 1 } else { continue }
+        let score = score + if id == 16 { 10 } else { 0 }
+        if score <= best.0 { continue }
+        let letters = if platform == 3 { (0..<n / 2).map(|k| two(b, at + k * 2)) } else { (0..<n).map(|k| b[at + k]) }
+        if letters.is_empty() || letters.any(|c| c < 32 || c > 126) { continue }
+        best = (score, bytes(letters).to_str())
+    }
+    best.1
+}
+
+fn faces(disk: Fs, path: Str) -> List[Face] {
+    let mut out: List[Face] = []
+    for at in starts(disk, path) {
+        let head = piece(disk, path, at, 12 + 16 * 60)
+        let own = |name: Str, most: Int| read_table(disk, path, head, name, most)
+        // most are not fixed, and that is all that is read of them
+        let (post, os2) = (own("post", 16), own("OS/2", 64))
+        if four(post, 12) == 0 && !(os2.len() > 35 && os2[32] == 2 && os2[35] == 9) { continue }
+        let name = family(own("name", 65536))
+        // the system's own, which are not to be asked for
+        if name == "" || name.starts_with(".") { continue }
+        let style = two(own("head", 54), 44)
+        out.push(Face { family: name, weight: if os2.len() > 6 { two(os2, 4) } else if style % 2 == 1 { 700 } else { 400 }, slanted: style / 2 % 2 == 1 || two(os2, 62) % 2 == 1, path: path, at: at })
+    }
+    out
+}
+
+// How wide "M" is, in thousandths of the size.
+fn wide(disk: Fs, f: Face) -> Option[Int] {
+    let head = piece(disk, f.path, f.at, 12 + 16 * 60)
+    let own = |name: Str, most: Int| read_table(disk, f.path, head, name, most)
+    let units = two(own("head", 54), 18)
+    let count = two(own("hhea", 36), 34)
+    let glyph = glyph_of(own("cmap", 1_000_000), 77)?
+    if units == 0 || count == 0 { return None }
+    let (from, _) = table(head, "hmtx")?
+    let w = two(piece(disk, f.path, from + glyph.min(count - 1) * 4, 2), 0) * 1000 / units
+    if w >= 300 && w <= 1000 { Some(w) } else { None }
+}
+
+// Which glyph a character of the first 65536 has.
+fn glyph_of(b: Bytes, c: Int) -> Option[Int] {
+    for i in 0..<two(b, 2) {
+        let r = 4 + i * 8
+        let platform = two(b, r)
+        if platform != 0 && platform != 3 { continue }
+        let t = four(b, r + 4)
+        match two(b, t) {
+            4 => {
+                let n = two(b, t + 6) / 2
+                for k in 0..<n {
+                    if two(b, t + 14 + k * 2) < c { continue }
+                    let start = two(b, t + 16 + (n + k) * 2)
+                    if start > c { break }
+                    let (delta, place) = (two(b, t + 16 + (n * 2 + k) * 2), t + 16 + (n * 3 + k) * 2)
+                    let far = two(b, place)
+                    let g = if far == 0 { c } else { two(b, place + far + (c - start) * 2) }
+                    let g = if g == 0 { 0 } else { (g + delta) % 65536 }
+                    if g != 0 { return Some(g) }
+                    break
+                }
+            },
+            12 => {
+                for k in 0..<four(b, t + 12) {
+                    let g = t + 16 + k * 12
+                    if four(b, g) <= c && c <= four(b, g + 4) { return Some(four(b, g + 8) + c - four(b, g)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    None
+}
+
+// Every font file in the folders that programs look in. `home` is without the
+// slash it begins with, as all paths here.
+fn files(disk: Fs, home: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut look = ["Library/Fonts", "System/Library/Fonts", "usr/share/fonts", "usr/local/share/fonts"].map(|d| (d, 0)) + ["Library/Fonts", ".local/share/fonts", ".fonts", ".nix-profile/share/fonts"].map(|d| ("{home}/{d}", 0))
+    while let Some((dir, deep)) = look.first() {
+        look = look.skip(1)
+        for name in disk.list(dir) ?? [] {
+            let path = "{dir}/{name}"
+            let low = name.to_lower()
+            if [".ttf", ".otf", ".ttc", ".otc"].any(|e| low.ends_with(e)) { out.push(path) } else if deep < 4 && !name.contains(".") && disk.is_dir(path) { look.push((path, deep + 1)) }
+        }
+    }
+    out
+}
+
+fn is_text(f: Face) -> Bool { !f.slanted && f.weight >= 350 && f.weight <= 500 }
+
+// The families that code can be in.
+pub fn all(disk: Fs, home: Str) -> List[Str] {
+    let mut out: Map[Str, Bool] = map()
+    for path in files(disk, home) {
+        for f in faces(disk, path) { if is_text(f) && !f.family.contains("Emoji") { out[f.family] = true } }
+    }
+    out.keys().sort_by(|n| n.to_lower())
+}
+
+// One of them: the files with its usual face and, as far as there are any, the
+// bold and the slanted ones.
+pub fn find(disk: Fs, home: Str, name: Str) -> Result[Font, Str] {
+    let some = files(disk, home).flat_map(|p| faces(disk, p)).filter(|f| f.family.to_lower() == name.to_lower())
+    let near = |to: Int, slanted: Bool| some.filter(|f| f.slanted == slanted && (f.weight - to).abs() <= 100).sort_by(|f| (f.weight - to).abs()).first()
+    let Some(text) = near(400, false) else { return Err("There is no fixed-width font “{name}” here") }
+    let Some(width) = wide(disk, text) else { return Err("“{name}” can't be read as a font for code") }
+    let mut paths: List[Str] = []
+    // the usual one last, so that it counts where a file has more than its own
+    for f in [near(700, true), near(400, true), near(700, false), Some(text)] {
+        if let Some(f) = f && !paths.contains(f.path) { paths.push(f.path) }
+    }
+    let most = 8_000_000
+    let files = paths.map(|p| piece(disk, p, 0, most + 1))
+    if files.any(|b| b.len() > most) { return Err("“{name}” is too large a font") }
+    Ok(Font { name: text.family, width: width, files: files })
+}
+
+test "a font says what it is" (fs: virtual Fs) {
+    for d in ["usr", "usr/share", "usr/share/fonts", "usr/share/fonts/jet"] { assert(fs.make_dir(d).is_ok()) }
+    let own = [("a.ttf", embed_bytes("assets/JetBrainsMonoNL-Regular.ttf")), ("b.ttf", embed_bytes("assets/JetBrainsMonoNL-Bold.ttf"))]
+    for (name, b) in own { assert(fs.write("usr/share/fonts/jet/{name}", b.to_str()).is_ok()) }
+    assert(fs.write("usr/share/fonts/c.ttf", "no font").is_ok())
+    assert_eq(all(fs, "h"), ["JetBrains Mono NL"])
+    let Ok(f) = find(fs, "h", "jetbrains mono nl") else { panic("not found") }
+    assert_eq((f.name, f.width), ("JetBrains Mono NL", 600))
+    assert_eq(f.files.map(|b| b.len()), [own[1].1.len(), own[0].1.len()])
+    assert(find(fs, "h", "Comic Sans").is_err())
+}

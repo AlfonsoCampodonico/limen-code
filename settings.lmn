@@ -1,0 +1,192 @@
+// What the user has set: how code looks, how diffs are shown, and which keys do
+// what. It is kept in settings.json (keeper.lmn), which can be written by hand too.
+use json
+use themes
+
+pub struct Settings {
+    pub theme: Str,
+    // the font of code, or "" for the app's own
+    pub font: Str,
+    pub size: Float,
+    pub split: Bool,
+    pub whole: Bool,
+    pub quiet: Bool,
+    pub wrap: Bool,
+    pub notifies: Bool,
+    // the keys of commands that have others than the usual ones, by the
+    // command's name, as `ui.Item` has them; "" for none
+    pub keys: Map[Str, Str],
+}
+
+pub fn usual() -> Settings {
+    Settings { theme: themes.usual(), font: "", size: 12.5, split: true, whole: false, quiet: false, wrap: false, notifies: true, keys: map() }
+}
+
+pub fn least() -> Float { 8.5 }
+
+pub fn most() -> Float { 24.5 }
+
+// ---------- keys ----------
+
+@os("macos", "ios")
+fn main_key() -> Str { "cmd" }
+
+@os("linux", "wasi", "bare")
+fn main_key() -> Str { "ctrl" }
+
+fn arrows() -> List[Str] { ["Up", "Down", "Left", "Right"] }
+
+// Whether they are one of F1 to F12, which need no ⌘ and are in no menu.
+pub fn is_function(keys: Str) -> Bool {
+    let last = keys.slice((keys.last_index_of("+") ?? -1) + 1, keys.len())
+    last.len() > 1 && last.starts_with("F") && !last.slice(1, 2).starts_with("0") && last.slice(1, last.len()).parse_int().map(|n| n >= 1 && n <= 12) == Some(true)
+}
+
+// What the system does with ⌘ and these is not the app's to have.
+fn is_taken(keys: Str) -> Bool { ["H", "alt+H", "Q", "M"].contains(keys) }
+
+// Keys as a person writes them, "cmd+shift+K" or "F5", as `ui.Item` has them.
+pub fn read_keys(text: Str) -> Option[Str] {
+    let parts = text.split("+").map(|p| p.trim())
+    let last = parts.last() ?? ""
+    let mut main = false
+    let mut alt = false
+    let mut shift = false
+    for p in parts.take(parts.len() - 1) {
+        match p.to_lower() {
+            "cmd" | "command" | "ctrl" | "control" => { main = true },
+            "alt" | "option" | "opt" => { alt = true },
+            "shift" => { shift = true },
+            _ => { return None },
+        }
+    }
+    let with = "{if alt { "alt+" } else { "" }}{if shift { "shift+" } else { "" }}"
+    let key = last.to_upper()
+    if is_function(key) { return if main { None } else { Some(with + key) } }
+    if !main { return None }
+    if let Some(a) = arrows().find(|a| a.to_upper() == key) { return Some(with + a) }
+    let b = key.to_bytes()
+    if b.len() != 1 || b[0] <= 32 || b[0] == 127 { return None }
+    // with ⇧ another sign is on the key, by the keyboard
+    if shift && !(b[0] >= 65 && b[0] <= 90) { return None }
+    if is_taken(with + key) { None } else { Some(with + key) }
+}
+
+// The same the other way round.
+pub fn write_keys(keys: Str) -> Str {
+    if keys == "" { "" } else if is_function(keys) { keys } else { "{main_key()}+{keys}" }
+}
+
+// All that can be pressed with ⌘, for the menu that hears which it was.
+pub fn all_keys() -> List[Str] {
+    let letters = (65..<91).map(|c| bytes([c]).to_str())
+    let signs = "0123456789,./;'[]-=\\`".chars()
+    let each = letters.flat_map(|c| [c, "shift+{c}", "alt+{c}", "alt+shift+{c}"]) + signs.flat_map(|c| [c, "alt+{c}"]) + arrows().flat_map(|c| [c, "shift+{c}", "alt+{c}", "alt+shift+{c}"])
+    each.filter(|k| !is_taken(k))
+}
+
+// ---------- the file ----------
+
+// What a file says, and what in it is not understood, a sentence each. What it
+// does not say is as usual.
+pub fn read(v: json.Value) -> (Settings, List[Str]) {
+    let mut s = usual()
+    let mut wrong: List[Str] = []
+    let json.Value.Obj(fields) = v else { return (s, ["The settings are no JSON object"]) }
+    let yes = |mut wrong: List[Str], f: json.Field, or: Bool| f.value.as_bool() ?? {
+        wrong.push("“{f.key}” is to be true or false")
+        or
+    }
+    for f in fields {
+        match f.key {
+            "theme" => match f.value.as_str().flat_map(|n| themes.names().find(|t| t.to_lower() == n.to_lower())) {
+                Some(t) => { s.theme = t },
+                None => wrong.push("“theme” is one of {themes.names().join(", ")}"),
+            },
+            "font" => match f.value.as_str() {
+                Some(n) => { s.font = n },
+                None => wrong.push("“font” is to be the name of a font"),
+            },
+            "textSize" => match f.value.as_num() {
+                Some(n) if n >= least() && n <= most() => { s.size = n },
+                _ => wrong.push("“textSize” is from {least()} to {most()}"),
+            },
+            "sideBySide" => { s.split = yes(mut wrong, f, s.split) },
+            "wholeFiles" => { s.whole = yes(mut wrong, f, s.whole) },
+            "hideWhitespaceChanges" => { s.quiet = yes(mut wrong, f, s.quiet) },
+            "wrapLongLines" => { s.wrap = yes(mut wrong, f, s.wrap) },
+            "notifyWhenAgentWaits" => { s.notifies = yes(mut wrong, f, s.notifies) },
+            "keys" => if let json.Value.Obj(keys) = f.value {
+                for k in keys {
+                    match k.value.as_str().flat_map(|t| if t.trim() == "" { Some("") } else { read_keys(t) }) {
+                        Some(to) => { s.keys[k.key] = to },
+                        None => wrong.push("“{k.value.as_str() ?? json.stringify(k.value)}” can't be the keys of {k.key}"),
+                    }
+                }
+            } else { wrong.push("“keys” is to be an object") },
+            // of a later version, maybe
+            _ => {},
+        }
+    }
+    (s, wrong)
+}
+
+pub fn value(self: Settings) -> json.Value {
+    json.Value.Obj([
+        json.field("theme", json.Value.Str(self.theme)),
+        json.field("font", json.Value.Str(self.font)),
+        json.field("textSize", json.Value.Num(self.size)),
+        json.field("sideBySide", json.Value.Bool(self.split)),
+        json.field("wholeFiles", json.Value.Bool(self.whole)),
+        json.field("hideWhitespaceChanges", json.Value.Bool(self.quiet)),
+        json.field("wrapLongLines", json.Value.Bool(self.wrap)),
+        json.field("notifyWhenAgentWaits", json.Value.Bool(self.notifies)),
+        json.field("keys", json.Value.Obj(self.keys.entries().sort().map(|p| json.field(p.0, json.Value.Str(write_keys(p.1)))))),
+    ])
+}
+
+// `new` in place of what `old` says of the same, with the rest of that.
+pub fn over(old: json.Value, new: json.Value) -> json.Value {
+    let json.Value.Obj(had) = old else { return new }
+    let json.Value.Obj(some) = new else { return new }
+    json.Value.Obj(had.map(|f| some.find(|n| n.key == f.key) ?? f) + some.filter(|n| !had.any(|f| f.key == n.key)))
+}
+
+// JSON for people: a line for each member.
+pub fn pretty(v: json.Value, deep: Int = 0) -> Str {
+    let json.Value.Obj(fields) = v else { return json.stringify(v) }
+    if fields.is_empty() { return "\{\}" }
+    let pad = (0..<deep + 1).map(|_| "  ").join("")
+    let out = pad.slice(0, pad.len() - 2)
+    "\{\n{fields.map(|f| "{pad}{json.quote(f.key)}: {pretty(f.value, deep + 1)}").join(",\n")}\n{out}\}"
+}
+
+test "keys as a person writes them" for (text, keys) in [("cmd+shift+k", Some("shift+K")), ("Shift + Alt + Cmd + K", Some("alt+shift+K")), ("ctrl+=", Some("=")), ("cmd+left", Some("Left")), ("f5", Some("F5")), ("shift+F12", Some("shift+F12")), ("F13", None), ("F0", None), ("F05", None), ("cmd+F5", None), ("K", None), ("alt+K", None), ("cmd+", None), ("", None), ("cmd+shift+1", None), ("cmd+Q", None), ("cmd+é", None), ("hyper+K", None)] {
+    assert_eq(read_keys(text), keys)
+    if let Some(k) = keys { assert_eq(read_keys(write_keys(k)), Some(k)) }
+}
+
+test "all keys that are offered can be kept" {
+    let all = all_keys()
+    assert(all.len() > 150 && !all.contains("Q") && all.contains("alt+shift+K"))
+    for k in all { assert_eq(read_keys(write_keys(k)), Some(k)) }
+}
+
+test "settings are kept as they were, with what is not known here" {
+    let mut s = { usual() with theme: "One", font: "Menlo", size: 14.0, wrap: true }
+    s.keys["Save"] = "F2"
+    s.keys["Find"] = ""
+    let Ok(old) = json.parse("\{\"later\": [1], \"theme\": \"GitHub\"\}") else { panic("no JSON") }
+    let text = pretty(over(old, s.value()))
+    assert(text.starts_with("\{\n  \"later\": [1],\n  \"theme\": \"One\",\n"))
+    let Ok(v) = json.parse(text) else { panic(text) }
+    assert_eq(read(v), (s, []))
+    assert_eq(read(json.Value.Obj([])), (usual(), []))
+}
+
+test "what is wrong in the file is said, and the rest counts" {
+    let Ok(v) = json.parse("\{\"theme\": \"nope\", \"textSize\": 400, \"sideBySide\": \"no\", \"wrapLongLines\": true, \"keys\": \{\"Save\": \"cmd+Q\", \"Find\": \"cmd+alt+J\"\}\}") else { panic("no JSON") }
+    let (s, wrong) = read(v)
+    assert_eq(wrong.len(), 4)
+    assert_eq((s.wrap, s.split, s.size, s.keys.entries()), (true, true, 12.5, [("Find", "alt+J")]))
+}
