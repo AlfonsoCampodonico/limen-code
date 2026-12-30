@@ -35,6 +35,13 @@ to the reader of `.git`.
 - **A terminal's bytes cross to the window** as they are, and the window makes
   the screen of them. The runner only holds the pseudo-terminal, which takes C:
   Limen has none of its own. The user chose that a shell starts without asking.
+- **A commit is rendered in a repository of its own**, which borrows the objects of
+  the user's: only the folder, and what its files name outside it, is checked out
+  there, so nothing is written to the user's files, index or worktree list. What a
+  commit renders to is kept until the window closes.
+- **Rendered text is compared by resource**, its kind, namespace and name, as Helm
+  and Kustomize put them in another order when one is added. The letters at the end
+  of a ConfigMap's name that say what is in it are left out of that.
 - **Nushell starts through another shell**, `zsh -l -c` for most, as it reads none
   of the files that say where Homebrew's programs are. `$SHELL` stays the user's
   own, for programs that give it a line of `sh`.
@@ -71,10 +78,12 @@ to the reader of `.git`.
 20. LaTeX and Beamer as a page, read by the app itself.
 21. PDFs, page by page as macOS draws them, and the old pages beside the new.
 22. Nushell, or another shell, in the terminals.
+23. Two branches or commits held against each other, and the history of one file.
+24. Staging single lines, and leaving out changes of nothing but spaces.
+25. Images, before and after.
+26. What Helm and Kustomize make of a change, resource by resource.
 
 ## Next
 
-1. Compare two branches or commits.
-2. A history of one file.
-3. Rename and delete files in the explorer.
-4. A notarised download, and Linux, where Limen's `ui` uses GTK 4.
+1. Rename and delete files in the explorer.
+2. A notarised download, and Linux, where Limen's `ui` uses GTK 4.

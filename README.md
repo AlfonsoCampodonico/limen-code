@@ -18,6 +18,20 @@ Apple silicon comes first.
   F7 too, also from the sidebar. ⌘Y stages the one you are at and goes on, *Discard*
   takes it out of the file, which ⌘Z undoes, and after the last one ⇧⌘C goes to the
   message. The status bar says which change it is, of how many.
+- **Single lines**: select some lines of a diff, and ⌘Y stages or unstages only
+  those. *Discard Selected Lines* takes them out of the file.
+- **Compare Branches…** holds two branches, tags or commits against each other: what
+  one changed since it parted from the other, as a pull request has it, or all that
+  is another between the two. Source Control lists the files, and follows both.
+- **File History** lists every commit that changed a file, also under the names it
+  had before, and what each did to it.
+- **Rendered Manifests…** shows what a change does to Kubernetes: what Helm makes of a
+  chart, or Kustomize of a folder, resource by resource, before and after, in your
+  working tree, a commit, a comparison or a pull request. A chart is there once more
+  for each `values-….yaml` beside it, and *Values Files…* takes in others. It follows as
+  you save.
+- **Images** show as pictures, and a changed one before and after, side by side.
+- **Hide Whitespace Changes**, in the View menu, leaves out what only changed in spaces.
 - **Write in a file, also inside its diff**, and see the diff change as you
   type. The old side is only to read. A file that was changed elsewhere
   meanwhile is not written over without asking.
@@ -137,15 +151,22 @@ changes with git and with this app, and holds the results against each other.
 What takes another program is started by a second one beside the window,
 [runner.lmn](runner.lmn). It is not held by the sandbox, as what it starts needs
 your files, your settings and the network. What holds it is a short list. It can
-start `git`, `gh`, `claude`, `codex`, `opencode` and what shows a notification, and
+start `git`, `gh`, `claude`, `codex`, `opencode`, what shows a notification, and
+[a script](dev/app/render) that renders with `helm`, `kustomize` or `kubectl kustomize`, and
 nothing else of its own accord, and the window can ask only for what [gitwork.lmn](gitwork.lmn),
-[hubwork.lmn](hubwork.lmn), [replies.lmn](replies.lmn) and
+[hubwork.lmn](hubwork.lmn), [renderwork.lmn](renderwork.lmn), [replies.lmn](replies.lmn) and
 [chatwork.lmn](chatwork.lmn) know, not for a command.
 A terminal is the exception: the shell in it is started when you open one, runs
 as you, and can do all that you can. The window sends it what you type and paste
 and what programs in it ask of any terminal, without asking you first.
 The shell you choose has to be one that the second program finds itself, and is
 kept in `~/Library/Application Support/Limen Code/shell`.
+Helm and Kustomize are started only when you open what they render, and again when
+files change while that tab is open. They ask no cluster. What a commit has is laid
+out in a folder for the while, so nothing of yours is written to. Charts that a
+commit's chart depends on are taken from its `charts` folder on your disk while they
+are the same, and else fetched by `helm dependency build`. A kustomization that names
+something on the web has Kustomize fetch it.
 GitHub is asked by `gh`, with the sign-in it has: the app never sees a token. It
 is asked only while the list or a pull request shows, and then once a minute, and
 told only what you send: a new pull request, a reply, a review or a merge.
@@ -218,7 +239,7 @@ With `:ro` after the path it can write nothing.
 | ⌘↑, ⌘↓ | the command before, the next one, in a terminal |
 | ⌘B | the sidebar |
 | ⌘], ⌘[ or F7, ⇧F7 | next and previous change, also in other files |
-| ⌘Y | stage the change you are at, and go to the next; unstage it in what is staged |
+| ⌘Y | stage the change you are at, or the lines that are selected, and go to the next; unstage it in what is staged |
 | ⌥⌘↓, ⌥⌘↑ | next and previous file |
 | ⌥⌘→, ⌥⌘← | next and previous tab |
 | ⌘W, ⇧⌘T | close a tab, and open it again |
@@ -254,6 +275,10 @@ previous change, `]` and `[` to files, and space scrolls.
   what the page draws with, not by how it looks: a program that numbers its letters
   anew can make a page count as changed that looks the same, and a font that alone
   changed is not seen. Of all files at once, a PDF still shows only its size.
+- What a chart makes up anew each time, as `randAlphaNum` or `now` do, shows as
+  changed. A chart is rendered without a cluster, so `lookup` finds nothing, and
+  plugins of Kustomize and its charts of Helm are not started.
+- An image shows only its first frame, and SVG shows as text.
 - LaTeX is read by the app itself, not by TeX: it looks like the document, but
   lines and pages end elsewhere, and the letters are the system's. TikZ and
   other drawings show as their name, what packages define is unknown unless it
@@ -299,6 +324,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `torn.lmn` | files with the marks of conflicts |
 | `gitwork.lmn` | what git itself does for the app |
 | `whose.lmn`, `blame.lmn`, `lines.lmn` | who last changed each line, as `git blame` finds it |
+| `versus.lmn`, `trace.lmn` | two branches held against each other, and the commits that changed a file |
+| `rendered.lmn`, `renderwork.lmn` | what Helm and Kustomize make, resource by resource, and has them make it |
 | `hubwork.lmn`, `pulls.lmn` | what `gh` does for it, and pull requests as they are shown |
 | `edit.lmn` | what typing does to a text, and undo |
 | `find.lmn` | texts in files, and names by a few letters |
@@ -307,7 +334,8 @@ previous change, `]` and `[` to files, and space scrolls.
 | `paint.lmn` | colours for code |
 | `doc.lmn`, `draw.lmn` | rows, and how they are drawn |
 | `pdf.lmn` | finds a PDF's pages, and makes of one a file that the platform draws |
-| `shelf.lmn` | the pages of a PDF under each other, and which to draw |
+| `book.lmn` | what is shown as pages: a PDF, or an image |
+| `shelf.lmn` | the pages of a PDF or the sides of an image, and which to draw |
 | `sheet.lmn` | which line of a Markdown or LaTeX file is where on its page |
 | `tex/` | reads LaTeX documents, Beamer's slides and BibTeX |
 | `md/`, `page/` | read Markdown and formulas, and lay out pages; from Limark, with colours for code and pictures of HTML added |
