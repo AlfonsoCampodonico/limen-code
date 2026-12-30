@@ -114,6 +114,10 @@ pub struct App {
     said: Str,
     // the time, in seconds and to the minute, or 0
     now: Int,
+    // the folders that were opened before, the last one first, and the
+    // program's own picture
+    before: List[Str],
+    pub logo: Option[ui.Photo],
     // which version of a file's text a change was thrown away in, to write the
     // file again when that is undone
     struck: Map[Str, Int],
@@ -444,6 +448,8 @@ pub enum Ask {
     Session(Int, ToChat),
     Shell(Int, ToShell),
     AskFolder,
+    // one that was opened before
+    AskAgain(Str),
     // another folder of the repository; and this one again, with one that it needs
     Enter(Str),
     Allow(Str),
@@ -547,6 +553,9 @@ pub enum Msg {
     SearchAll,
     ToggleSide,
     Pick,
+    // one that was opened before, and which there are
+    Again(Str),
+    Before_(List[Str]),
     // to a worktree or submodule, by its path
     GoIn(Str),
     Permit(Str),
@@ -803,6 +812,8 @@ pub fn first() -> App {
         settled: [],
         said: "",
         now: 0,
+        before: [],
+        logo: None,
         struck: map(),
         code: None,
         tree: [],
@@ -966,7 +977,10 @@ test "a path is cut to its last folders" {
 fn places(a: App) -> List[(ui.Place, Act)] {
     if a.side == Side.Agents { return agent_places(a) }
     if a.name == "" {
-        return [(ui.Section("No folder open"), Stay)]
+        let q = a.query.to_lower()
+        let some = a.before.filter(|p| has(p, q))
+        if some.is_empty() { return [(ui.Section(if q == "" { "No Recent Folders" } else { "No such folder" }), Stay)] }
+        return [(ui.Section("Recent Folders"), Stay)] + some.map(|p| (ui.Noted(base(p), at_home(over(p))), Does(Again(p))))
     }
     match a.side {
         Explorer => files(a),
@@ -980,6 +994,21 @@ fn places(a: App) -> List[(ui.Place, Act)] {
         },
         Agents => [],
     }
+}
+
+// The folder that one is in, and a path as it is written with the user's own
+// folder left out.
+fn over(path: Str) -> Str { path.slice(0, (path.last_index_of("/") ?? 0).max(1)) }
+
+fn at_home(path: Str) -> Str {
+    let parts = path.split("/")
+    if parts.len() > 2 && ["Users", "home"].contains(parts[1]) { (["~"] + parts.skip(3)).join("/") } else { path }
+}
+
+test "a folder is said as it is from the user's own" {
+    assert_eq(at_home(over("/Users/me/src/limen-code")), "~/src")
+    assert_eq(at_home(over("/Users/me/notes")), "~")
+    assert_eq(at_home(over("/srv")), "/")
 }
 
 // The sidebar's lines, to look at without a window.
@@ -1026,7 +1055,7 @@ fn changes(a: App) -> List[(ui.Place, Act)] {
         out.push((ui.Section("Its history is elsewhere"), Stay))
         out.push((ui.Place(ui.Folder, "Choose {base(a.away)}…"), Needs(a.away)))
     } else if out.is_empty() {
-        out.push((ui.Section(if !a.is_repo { "Not a git repository" } else if q != "" { "No such changes" } else { "No changes" }), Stay))
+        out.push((if !a.is_repo { ui.Section("Not a git repository") } else if q != "" { ui.Section("No such changes") } else { ui.Place(ui.Done, "No changes") }, Stay))
     }
     out
 }
@@ -1118,20 +1147,30 @@ fn pull_of(of: Target) -> Int {
     }
 }
 
+// Some commits under a title, unless it is folded, which it says.
+fn commits(a: App, title: Str, some: List[git.Commit], mut out: List[(ui.Place, Act)]) -> Bool {
+    let open = !a.shut.contains(title)
+    out.push((ui.Fold(open, ui.Section(title)), Turn(title)))
+    if !open { return false }
+    for c in some {
+        out.push((ui.WithMenu(ui.Brief(c.title, "", since(a, c))), Commit(c)))
+        if a.open.contains(c.id) { by_folder(a.touched.get(c.id) ?? [], 1, |f| PartOf(c.id, f.path), mut out) }
+    }
+    true
+}
+
 fn history(a: App, mut out: List[(ui.Place, Act)]) {
     if !a.is_repo { return }
     let q = a.query.to_lower()
-    let open = !a.shut.contains("Commits")
-    out.push((ui.Fold(open, ui.Section("Commits")), Turn("Commits")))
-    if !open { return }
-    for c in a.log {
-        if q != "" && !has(c.title, q) && !has(c.author, q) && !c.id.starts_with(q) { continue }
-        let unfolded = a.open.contains(c.id)
-        out.push((ui.WithMenu(ui.Brief(c.title, "", since(a, c))), Commit(c)))
-        if unfolded {
-            by_folder(a.touched.get(c.id) ?? [], 1, |f| PartOf(c.id, f.path), mut out)
-        }
+    let some = a.log.filter(|c| q == "" || has(c.title, q) || has(c.author, q) || c.id.starts_with(q))
+    // first those that are nowhere else yet
+    let ours = a.up.map(|u| u.ours) ?? []
+    let (here, there) = if ours.is_empty() { ([], some) } else {
+        let ours: Map[Str, ()] = map(ours.map(|id| (id, ())))
+        (some.filter(|c| ours.contains(c.id)), some.filter(|c| !ours.contains(c.id)))
     }
+    if here.len() > 0 { let _ = commits(a, "Not Pushed", here, mut out) }
+    if !commits(a, "Commits", there, mut out) { return }
     if !a.log_ended && a.log.len() > 0 {
         out.push((ui.Place(ui.Icon.Down, "Older commits"), More))
     }
@@ -1413,17 +1452,21 @@ pub fn view(a: App) -> ui.Node[Msg] {
         let on = sides.with_index().find(|p| p.1.2 == a.side).map(|p| p.0) ?? 0
         // one that is on already stays
         ui.Switched(sides.map(|s| (s.0, s.1)), on, |i| if i == on && !(sides[i].2 == Explorer && shows_past(a)) { All([]) } else { Show(sides[i].2) }, ui.Sidebar(a.list.map(|p| p.0), at, |i| Go(i), ui.Searched(a.query, match a.side {
+            Agents => "Filter agents",
+            _ if a.name == "" => "Filter folders",
             Explorer => "Filter files",
             Search => "Search",
             Source => "Filter changes",
-            Agents => "Filter agents",
         }, |s| Query(s), ui.Searching(a.seeks, ui.PlaceMenu(|i| place_menu(a, i), to_write(a, page))))))
     }
     // one alone has its name over its text
     let several = if a.tabs.len() > 1 { a.tabs } else { [] }
     let tabbed = ui.Tabs(several.map(|t| ui.Place(icon(t.of), if unsaved(a, t).is_empty() { title(a, t.of) } else { "● {title(a, t.of)}" })), a.at, |i| ToTab(i), |i| CloseTab(i), sided)
     let titled = ui.Titled(if a.name == "" { "Limen Code" } else { a.name }, if a.name == "" { "" } else { branch_name(a) }, tabbed)
-    ui.Menus(commands(a).map(|m| ui.Menu(m.0, m.1.map(|c| entry(c)))), ui.Toolbar(what_is_next(a) + [
+    let menus = commands(a).map(|m| ui.Menu(m.0, m.1.flat_map(|c| if c.title == "Open Folder…" { [entry(c), usable(a.before.len() > 0, ui.Submenu(ui.Menu("Open Recent", a.before.map(|p| ui.Item(at_home(p), "", Again(p))))))] } else { [entry(c)] })))
+    // nothing to do yet but to open one
+    if a.name == "" && a.tabs.is_empty() { return ui.Menus(menus, ui.Toolbar([], titled)) }
+    ui.Menus(menus, ui.Toolbar(what_is_next(a) + [
         ui.Action(ui.Icon.Up, "Previous Change", Before),
         ui.Action(ui.Icon.Down, "Next Change", Next),
         ui.Space,
@@ -1626,25 +1669,28 @@ fn index_menu(some: List[git.Change], staged: Bool) -> List[ui.Entry[Msg]] {
 
 fn ask_to_drop(n: git.Near) -> Msg { Question("Remove the worktree {base(n.path)}? Its branch stays, and what git ignores in it goes too", [("Cancel", All([])), ("Remove its folder", DropIt(n.path, false))]) }
 
-// Where the button of the start page is.
+// Where the start page begins: it is a little over the middle.
+fn start_top(a: App) -> Float { greater((a.area.1 - 216.0) * 0.45, 12.0) }
+
+// Where its button is.
 fn button(a: App) -> (Float, Float, Float, Float) {
     let (wide, tall) = (130.0, 28.0)
-    ((a.area.0 - wide) / 2.0, a.area.1 * 0.4 + 40.0, wide, tall)
+    ((a.area.0 - wide) / 2.0, start_top(a) + 188.0, wide, tall)
 }
 
 fn start(a: App) -> List[ui.Shape] {
     let (w, h) = a.area
     let middle = w / 2.0
-    let top = h * 0.4
-    let (_, y, _, tall) = button(a)
+    let top = start_top(a)
     let line = |at: Float, text: Str, ink: ui.Ink| ui.Words(middle, at, text, 13.0, ui.Around, ink)
     let mut out = [
         ui.Box(0.0, 0.0, w, h, ui.Paper),
-        ui.Words(middle, top - 34.0, "Limen Code", 26.0, ui.Around, ui.Plain),
-        line(top, "Open a git repository to see what changed in it, or any other folder to read its files.", ui.Plain),
-        line(y + tall + 34.0, "It only writes what you save, commit or make. What you type in its terminal runs as you.", ui.Faint),
+        ui.Lettered(middle, top + 126.0, "Limen Code", 26.0, true, false, ui.Around, ui.Plain),
+        line(top + 156.0, "Open a folder to see its files and what changed in it", ui.Faint),
     ]
-    if a.trouble != "" { out.push(line(y + tall + 62.0, a.trouble, ui.Red)) }
+    // a tenth of the picture is empty on each side
+    if let Some(p) = a.logo { out.push(ui.Shot(middle - 64.0, top - 14.0, 128.0, 128.0, p)) }
+    if a.trouble != "" { out.push(line(top + 240.0, a.trouble, ui.Red)) }
     out
 }
 
@@ -5019,6 +5065,12 @@ fn act_on(mut a: App, m: Msg) {
             a.entering = None
             a.asks.push(AskFolder)
         },
+        Again(path) => if a.has_unsaved() { ask_to_save(mut a, dirty(a), "Open another folder", Again(path)) } else {
+            a.entering = None
+            a.asks.push(AskAgain(path))
+        },
+        // those where agents keep their sessions are no projects
+        Before_(some) => { a.before = some.filter(|p| !agents.every().any(|k| p.ends_with(agents.home(k).replace("~", "")))) },
         // what went wrong before is not about this
         Question(title, all) => {
             a.trouble = ""
@@ -5396,7 +5448,7 @@ fn act_on(mut a: App, m: Msg) {
             let tabs = a.tabs.filter(|t| is_talk(t.of))
             for s in a.shelves.values() { a.asks.push(Forget(s.pictures())) }
             let gone = a.asks.filter(|x| if let Forget(_) = x { true } else { false })
-            a = { first() with jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
+            a = { first() with now: a.now, before: a.before, logo: a.logo, jots: a.jots, asks: gone, name: name, is_repo: is_repo, hidden: a.hidden, area: a.area, split: a.split, whole: a.whole, size: a.size, paged: a.paged, beside: a.beside, fonts: a.fonts, side: a.entering.map(|e| e.0) ?? Explorer, entering: a.entering, tabs: tabs, at: (tabs.len() - 1).max(0), agents: a.agents, lacks: a.lacks, met: a.met, helped: a.helped, notifies: a.notifies, chats: a.chats, chats_ever: a.chats_ever, trusted: a.trusted, going: a.going, aside: a.aside, aside_wide: a.aside_wide, aside_keys: a.aside_keys, aside_tab: a.aside_tab, aside_sheet: a.aside_sheet, aside_over: a.aside_over, window: a.window, watched: a.watched, talked: a.talked, reveal: a.seeking, room: a.room, shells: a.shells, shell: a.shell, shells_ever: a.shells_ever, low: a.low, low_tall: a.low_tall, typing: a.typing, typed: a.typed, typed_was: a.typed_was }
         },
         Away(path) => {
             a.away = path
@@ -6636,6 +6688,35 @@ fn hears(mut t: ui.Trial[App, Msg], what: ui.Input) {
 // Whether the sidebar has a line that says so.
 fn lists(a: App, text: Str) -> Bool { places(a).any(|p| "{p.0}".contains("\"{text}\"")) }
 
+test "folders that were opened before are there to open again" {
+    let mut t = ui.start(first(), view, step)
+    assert_eq(lines(t.state).len(), 0)
+    t.tell(Before_(["/Users/me/src/limen-code", "/Users/me/.claude", "/srv/data"]))
+    assert(lists(t.state, "limen-code"))
+    assert(lists(t.state, "~/src"))
+    assert(t.choose("data"))
+    assert_eq(t.state.asks, [AskAgain("/srv/data")])
+    // they stay for the menu, and so does the time, without which no commit has one
+    t.tell(Now(60))
+    t.tell(Opened("data", false))
+    assert_eq(t.state.before.len(), 2)
+    assert_eq(t.state.now, 60)
+}
+
+test "commits that are nowhere else are apart" {
+    let mut t = opened()
+    let some = ["one", "two"].map(|id| git.Commit { id: id, tree: "", parents: [], author: "Ann", time: 1767225600, made: 0, zone: 0, title: "Do {id}", message: "" })
+    t.tell(Logged(some, true))
+    t.tell(Show(Source))
+    assert(!lists(t.state, "Not Pushed"))
+    t.tell(Found({ git.nothing() with head: t.state.head, up: Some(git.Up { name: "origin/main", ahead: 1, behind: 0, ours: [some[0].id], gone: false }) }))
+    let all = lines(t.state)
+    let at = |what: Str| all.with_index().find(|p| p.1.contains(what)).map(|p| p.0) ?? -1
+    assert(at("Not Pushed") >= 0)
+    assert_eq(at(some[0].title), at("Not Pushed") + 1)
+    assert(at("\"Commits\"") > at(some[0].title))
+}
+
 fn no_keys() -> ui.Held { ui.held(false, false, false) }
 
 test "a folder opens on its files, and shows what changed when asked" {
@@ -7234,7 +7315,7 @@ test "what changed is staged, and a commit is made of it" {
 test "a commit is pushed, and what git does with branches and the stash" {
     let mut t = began()
     hears(mut t, ui.Sized(900.0, 600.0))
-    let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files, remotes: ["origin"], up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }
+    let s = { git.nothing() with head: t.state.head, changed: t.state.changed, files: t.state.files, remotes: ["origin"], up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, ours: [], gone: false }) }
     t.tell(Found(s))
     t.tell(Helped(true))
     t.tell(Worded("One"))
@@ -7251,7 +7332,7 @@ test "a commit is pushed, and what git does with branches and the stash" {
     assert_eq((t.state.next, t.state.asks.last()), ("", Some(Sync("pull", ""))))
     t.state.over = None
     // with nothing to commit, the button does what comes next
-    t.tell(Found({ s with changed: [], up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
+    t.tell(Found({ s with changed: [], up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, ours: [], gone: false }) }))
     assert(!t.click("Commit") && t.click("Sync ↓1 ↑2"))
     t.tell(Worked("pull"))
     t.tell(Worked("push"))
@@ -7325,10 +7406,10 @@ test "what git does with other computers" {
     assert_eq((t.state.asks.last(), status(t.state)), (Some(Sync("push", "origin")), "Pushing…"))
     // one thing at a time
     assert(!t.menu("Fetch"))
-    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }))
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, ours: [], gone: false }) }))
     t.tell(Worked("push"))
     assert_eq(status(t.state), "Pushed main to origin/main")
-    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, ours: [], gone: false }) }))
     assert_eq(bar_begins(t.state).map(|p| p.2), ["main", "↓1 ↑2"])
     // whether that is so now takes a look there
     t.tell(Checked("origin", "ssh: no route"))
@@ -7336,7 +7417,7 @@ test "what git does with other computers" {
     t.tell(ToSync)
     assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Pull 1 commit", "Push 2 commits", "Fetch", "Cancel", "ssh: no route"]))
     hears(mut t, ui.Pressed("Escape", no_keys()))
-    let level = { s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, gone: false }) }
+    let level = { s with up: Some(git.Up { name: "origin/main", ahead: 0, behind: 0, ours: [], gone: false }) }
     t.tell(Found(level))
     assert_eq(standing(t.state), "Not checked")
     t.tell(Checked("origin", ""))
@@ -7345,11 +7426,11 @@ test "what git does with other computers" {
     assert_eq(t.state.over.map(|o| o.title), Some("main is up to date with origin/main"))
     hears(mut t, ui.Pressed("Escape", no_keys()))
     // another remote is another thing
-    t.tell(Found({ level with remotes: ["fork", "origin"], up: Some(git.Up { name: "fork/main", ahead: 0, behind: 0, gone: false }) }))
+    t.tell(Found({ level with remotes: ["fork", "origin"], up: Some(git.Up { name: "fork/main", ahead: 0, behind: 0, ours: [], gone: false }) }))
     assert_eq(standing(t.state), "Checking…")
     t.tell(Found(s))
     assert_eq(standing(t.state), "No upstream")
-    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, gone: false }) }))
+    t.tell(Found({ s with up: Some(git.Up { name: "origin/main", ahead: 2, behind: 1, ours: [], gone: false }) }))
     assert(t.menu("Pull"))
     t.tell(Halted("pull", "hint: a\n\nfatal: b"))
     assert_eq(t.state.over.map(|o| o.list.map(|c| c.text)), Some(["Close", "Merge origin/main into main", "Rebase main on origin/main", "fatal: b"]))

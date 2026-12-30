@@ -462,6 +462,7 @@ fn over(mut self: Rounds, j: Job, good: Bool, now: Int) {
 pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes, with: errands.Errands, asks: Chan[app.Ask], inbox: Chan[app.Msg]) {
     let mut on: Option[Desk] = None
     let mut held = ground.none()
+    tell_before(desk, inbox)
     if let Some((at, fs)) = here {
         held = held.with(at, fs)
         on = open(fs, at, clock, held, inbox)
@@ -554,9 +555,20 @@ pub fn run(desk: Ui, clock: Clock, here: Option[(Str, Fs)], homes: agents.Homes,
                 Ok(Some(f)) => {
                     held = held.with(f.path, f.fs)
                     on = open(f.fs, f.path, clock, held, inbox)
+                    tell_before(desk, inbox)
                 },
                 Ok(None) => {},
                 Err(e) => inbox.send(app.Msg.Trouble(e.message())),
+            },
+            AskAgain(path) => {
+                match ui.open_recent(desk, path) {
+                    Ok(f) => {
+                        held = held.with(f.path, f.fs)
+                        on = open(f.fs, f.path, clock, held, inbox)
+                    },
+                    Err(_) => inbox.send(app.Msg.Trouble("{app.base(path)} can't be opened. It may have been moved or deleted")),
+                }
+                tell_before(desk, inbox)
             },
             Enter(path) | Allow(path) => if let Some(d) = on {
                 let to = if let Allow(_) = ask { d.at } else { path }
@@ -692,6 +704,11 @@ pub fn top(held: ground.Ground, path: Str) -> Str {
         at = ground.above(at)
     }
     path
+}
+
+// Which folders were opened before, where it may know them.
+fn tell_before(desk: Ui, inbox: Chan[app.Msg]) {
+    if let Ok(some) = ui.recent_folders(desk) { inbox.send(app.Msg.Before_(some)) }
 }
 
 // Has the user pick a folder, or one it is in: a path alone opens nothing.

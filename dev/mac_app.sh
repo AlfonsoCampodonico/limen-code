@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.."
 limen=${LIMEN:-limen}
 app="build/Limen Code.app"
 # links and the files that can be run take what came with this one
-need=0.9.28
+need=0.9.29
 have=$("$limen" --version | sed 's/^limen //')
 if [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" != "$need" ]; then
   echo "Limen Code needs Limen $need or later, and this is $have: brew update && brew upgrade limen" >&2
@@ -21,7 +21,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
 # All the window may ever do: show itself, read and write the folder picked in
 # the system's dialog, and use the clipboard. That is built into it.
-grants="--grant ui=window --grant ui=files --grant ui=clipboard"
+grants="--grant ui=window --grant ui=files --grant ui=recent --grant ui=clipboard"
 if [ -n "$AGENTS" ]; then
   for f in "claude=$HOME/.claude/projects" "claude_open=$HOME/.claude/sessions" \
            "codex=$HOME/.codex/sessions" "opencode=$HOME/.local/share/opencode"; do
