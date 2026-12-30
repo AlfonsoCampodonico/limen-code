@@ -366,10 +366,10 @@ fn keep_small(fs: Fs, path: Str, text: Str) {
     let _ = fs.write(path, text)
 }
 
-fn stand(d: Desk, files: List[(Str, Int)], at: Int) {
+fn stand(d: Desk, files: List[(Str, Int)], at: Int, apart: (Int, Int)) {
     let Some(Ok(w)) = d.repo.map(|r| r.place(d.held, "")) else { return }
     let all = files.map(|f| json.Value.Obj([json.field("path", json.Value.Str(f.0)), json.field("line", json.Value.Int(f.1))]))
-    keep_small(w.git, open_at(), json.stringify(json.Value.Obj([json.field("files", json.Value.Arr(all)), json.field("at", json.Value.Int(at))])))
+    keep_small(w.git, open_at(), json.stringify(json.Value.Obj([json.field("files", json.Value.Arr(all)), json.field("at", json.Value.Int(at))] + if apart.0 < 0 { [] } else { [json.field("right", json.Value.Int(apart.0)), json.field("other", json.Value.Int(apart.1))] })))
 }
 
 // Tells which files were open here, and keeps that this is the last worktree.
@@ -379,7 +379,8 @@ fn stood(d: Desk, inbox: Chan[app.Msg]) {
     let Ok(s) = w.git.read(open_at()) else { return }
     let Ok(v) = json.parse(s) else { return }
     let files = (v.get("files").flat_map(|x| x.as_list()) ?? []).map(|f| (f.get("path").flat_map(|x| x.as_str()) ?? "", f.get("line").flat_map(|x| x.as_int()) ?? 0))
-    if files.len() > 0 { inbox.send(app.Msg.Stood(files, v.get("at").flat_map(|x| x.as_int()) ?? 0)) }
+    let number = |name: Str, none: Int| v.get(name).flat_map(|x| x.as_int()) ?? none
+    if files.len() > 0 { inbox.send(app.Msg.Stood(files, number("at", 0), (number("right", -1), number("other", -1)))) }
 }
 
 // Opens the folder that was open the last time, and in it the worktree. One
@@ -1320,8 +1321,8 @@ pub fn answer(mut d: Desk, ask: app.Ask, inbox: Chan[app.Msg]) -> Result[(), Str
             inbox.send(app.Msg.Tidied)
             return Ok(())
         },
-        Stand(files, at) => {
-            stand(d, files, at)
+        Stand(files, at, apart) => {
+            stand(d, files, at, apart)
             return Ok(())
         },
         Move(from, to) => {
@@ -1775,7 +1776,7 @@ test "what was open is kept in git's folder, for each worktree, and which of tho
     let mut d = d
     let stood = |all: List[app.Msg]| all.filter(|m| if let Stood(..) = m { true } else { false })
     assert_eq(stood(heard(inbox)), [])
-    assert_eq(answer(mut d, app.Ask.Stand([("a.txt", 7)], 0), inbox), Ok(()))
+    assert_eq(answer(mut d, app.Ask.Stand([("a.txt", 7), ("b.txt", 0)], 0, (1, 1)), inbox), Ok(()))
     assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
     assert(open(fs.under("side"), "/x/side", clock, held, inbox).is_some())
     assert_eq(stood(heard(inbox)), [])
@@ -1784,7 +1785,7 @@ test "what was open is kept in git's folder, for each worktree, and which of tho
     assert(fs.remove("side/.git").is_ok())
     assert_eq(last_tree(fs.under("main"), "/x/main", held).0, "/x/main")
     assert(open(fs.under("main"), "/x/main", clock, held, inbox).is_some())
-    assert_eq(stood(heard(inbox)), [app.Msg.Stood([("a.txt", 7)], 0)])
+    assert_eq(stood(heard(inbox)), [app.Msg.Stood([("a.txt", 7), ("b.txt", 0)], 0, (1, 1))])
 }
 
 test "a text is replaced in files, and back" (fs: virtual Fs, clock: virtual Clock) {

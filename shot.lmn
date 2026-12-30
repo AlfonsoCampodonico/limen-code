@@ -5,7 +5,7 @@
 //
 // A step is a command's title ("Side by Side"), a line of the sidebar by its
 // number ("#3"), a key ("key Down", "key shift+End"), a text for the field
-// that is open ("=text"), a press ("at 200,40"), or how far to scroll ("by 300").
+// that is open ("=text"), a press ("at 200,40", "at alt+200,40"), or how far to scroll ("by 300").
 // "Terminal" shows one with no program in it, and "wrote PATH" has a file of the
 // folder written there, as a program would; "said PATH" has it said by Claude Code.
 // With "helped" git itself does its part, given --grant exec=git too, and gh with exec=gh.
@@ -52,8 +52,8 @@ fn main(root: Root) -> Result[(), Str] {
             let key = s.slice((s.last_index_of("+") ?? 3) + 1, s.len())
             app.Msg.In(ui.Pressed(key, ui.held(s.contains("shift+"), s.contains("alt+"), s.contains("command+"))))
         } else if s.starts_with("at ") {
-            let at = s.slice(3, s.len()).split(",")
-            app.Msg.In(ui.Down(number(at[0]).to_float(), number(at[1]).to_float(), 1, ui.held(false, false, false)))
+            let at = s.slice((s.last_index_of("+") ?? 2) + 1, s.len()).split(",")
+            app.Msg.In(ui.Down(number(at[0]).to_float(), number(at[1]).to_float(), 1, ui.held(s.contains("shift+"), s.contains("alt+"), s.contains("command+"))))
         } else if s.starts_with("wrote ") {
             // in the terminal, which no program is in here
             app.Msg.Wrote(1, (root.fs.read(s.slice(6, s.len())).map_error(|e| e.message())?).to_bytes())

@@ -139,6 +139,14 @@ Apple silicon comes first, and it runs on Linux too.
 - **Replace** in a file (⌥⌘F), one by one with ↩ or all of them, or in the whole
   folder from the search: a line, a file, or everything after a question, which
   *Undo Replace in Files* takes back. *Match Case* (⌥⌘C) counts for both.
+- **Two files at once** (⌘\): each side has its own tabs, and a click or ⌘1 and ⌘2 go
+  from one to the other. *Open to the Side* is in the explorer's menu. The same file
+  on both sides is one text, to read at one place and write at another. The line
+  between them can be drawn, and both sides are there again the next time.
+- **Several cursors**: ⌥ and a click, ⌥⇧⌘↓ for the next line, *Add Cursors to Line
+  Ends* for what is selected, and ⇧⌘D and ⇧⌘L for more places with the same text.
+  All that typing does happens at each of them and is undone in one step. What was
+  copied at several is pasted each to its own.
 - **Long lines** go on in the next row with *Wrap Long Lines* (⌥⌘Z), in a diff too.
 - **Settings…** (⌘,): one of five themes, each light and dark as the system is, any
   fixed-width font you have, the text's size, how diffs show, and keys of your own
@@ -282,6 +290,9 @@ and code is in the desktop's font, whose words can overlap.
 | ⌘W, ⇧⌘T | close a tab, and open it again |
 | ⌘K | keep a tab: the next file opens beside it |
 | ⌘D | side by side or one column |
+| ⌘\ | two sides: the file on another one too, or more of them there |
+| ⌘1, ⌘2 | the left side, and the right one |
+| ⌥⇧⌘→, ⌥⇧⌘← | move the tab to the other side |
 | ⌥⌘Z | wrap long lines |
 | ⌘E | whole files or only what is near a change |
 | ⌥⌘K, ⌥⇧⌘K | stage a file, and unstage it |
@@ -290,6 +301,10 @@ and code is in the desktop's font, whose words can overlap.
 | ⌥⌘B | go to another branch, or make one |
 | ⌘S, ⌥⌘S | save, and save all |
 | ⌘Z, ⇧⌘Z | undo and redo |
+| ⌥ and a click | one more cursor, or one less |
+| ⇧⌘D, ⇧⌘L | select the next place with the same text too, and all of them |
+| ⌥⇧⌘↑, ⌥⇧⌘↓ | one more cursor, on the line above and below |
+| Esc | back to one cursor |
 | ⌘/, ⇧⌘K | comment lines, and delete them |
 | ⌥↑, ⌥↓, with ⇧ too | move lines, and copy them |
 | ⌥⌘V, ⇧⌘V | the page of Markdown or LaTeX beside the text, and alone |

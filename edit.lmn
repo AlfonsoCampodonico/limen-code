@@ -8,6 +8,8 @@ pub struct Draft {
     // what is selected: the caret is at `to`
     pub from: (Int, Int),
     pub to: (Int, Int),
+    // what else is selected, each as from where to where, as it was gone over
+    pub more: List[((Int, Int), (Int, Int))],
     // what the file held when it was last read or written
     pub base: Str,
     done: List[Step],
@@ -15,22 +17,32 @@ pub struct Draft {
     // the step after which the text is that on the disk, or 0 for the start
     saved: Int,
     steps: Int,
+    // while something is done: that, so far, and whether it is only typed letters
+    busy: Bool,
+    edits: List[Edit],
+    quick: Bool,
 }
 
-// Text that others took the place of.
-struct Step {
-    number: Int,
+// Text that another took the place of.
+struct Edit {
     from: (Int, Int),
     gone: List[Str],
     came: List[Str],
-    // what was selected before
-    was: ((Int, Int), (Int, Int)),
+}
+
+// What was done at once, one after the other, from the text's end to its start.
+struct Step {
+    number: Int,
+    edits: List[Edit],
+    // what was selected before, and after, the caret first
+    was: List[((Int, Int), (Int, Int))],
+    now: List[((Int, Int), (Int, Int))],
     // letters typed one after the other are one step
     typed: Bool,
 }
 
 pub fn draft(lines: List[Str]) -> Draft {
-    Draft { lines: lines, from: (0, 0), to: (0, 0), base: lines.join("\n"), done: [], undone: [], saved: 0, steps: 0 }
+    Draft { lines: lines, from: (0, 0), to: (0, 0), more: [], base: lines.join("\n"), done: [], undone: [], saved: 0, steps: 0, busy: false, edits: [], quick: false }
 }
 
 pub fn text(self: Draft) -> Str { self.lines.join("\n") }
@@ -122,17 +134,122 @@ fn put(mut self: Draft, from: (Int, Int), to: (Int, Int), text: Str, typed: Bool
 }
 
 fn put_lines(mut self: Draft, from: (Int, Int), to: (Int, Int), came: List[Str], typed: Bool) {
-    let was = (self.from, self.to)
     let gone = self.swap(from, to, came)
     self.from = end_of(from, came)
     self.to = self.from
-    self.undone = []
-    self.steps = self.steps + 1
-    if typed && from == to && came.len() == 1 && let Some(s) = self.done.last() && s.typed && s.number != self.saved && end_of(s.from, s.came) == from && s.came.len() == 1 && !(came[0] == " " && !s.came[0].ends_with(" ")) {
-        self.done[self.done.len() - 1] = { s with came: [s.came[0] + came[0]], number: self.steps }
+    self.edits.push(Edit { from: from, gone: gone, came: came })
+    self.quick = self.quick && typed && came.len() == 1
+}
+
+// All that is selected, the caret first.
+pub fn spots(self: Draft) -> List[((Int, Int), (Int, Int))] { [(self.from, self.to)] + self.more }
+
+pub fn choose(mut self: Draft, all: List[((Int, Int), (Int, Int))]) {
+    self.from = all[0].0
+    self.to = all[0].1
+    self.more = all.skip(1)
+}
+
+// Whatever `does` changes is one step to take back.
+fn once(mut self: Draft, does: fn(mut Draft)) {
+    if self.busy {
+        does(mut self)
         return
     }
-    self.done.push(Step { number: self.steps, from: from, gone: gone, came: came, was: was, typed: typed && came.len() == 1 })
+    let was = self.spots()
+    self.busy = true
+    self.quick = true
+    does(mut self)
+    self.busy = false
+    let edits = self.edits
+    self.edits = []
+    self.choose(apart(self.spots()))
+    if edits.is_empty() { return }
+    let now = self.spots()
+    self.undone = []
+    self.steps = self.steps + 1
+    // letters typed one after the other are one step
+    if self.quick && edits.all(|e| e.gone == [""]) && let Some(s) = self.done.last() && s.typed && s.number != self.saved && s.now == was && s.edits.len() == edits.len() && was.all(|p| p.0 == p.1) && !(edits[0].came[0] == " " && !s.edits[0].came[0].ends_with(" ")) {
+        self.done[self.done.len() - 1] = { s with edits: s.edits.with_index().map(|p| { p.1 with came: [p.1.came[0] + edits[p.0].came[0]] }), now: now, number: self.steps }
+        return
+    }
+    self.done.push(Step { number: self.steps, edits: edits, was: was, now: now, typed: self.quick })
+}
+
+fn in_order(p: ((Int, Int), (Int, Int))) -> ((Int, Int), (Int, Int)) { if p.0 <= p.1 { p } else { (p.1, p.0) } }
+
+// Selections of which no two have a place in common: those that have are one.
+// The first stays the first.
+pub fn apart(all: List[((Int, Int), (Int, Int))]) -> List[((Int, Int), (Int, Int))] {
+    if all.len() < 2 { return all }
+    let mut out: List[((Int, Int), (Int, Int))] = []
+    let mut first = 0
+    for (i, p) in all.with_index().sort_by(|p| in_order(p.1)) {
+        let (from, to) = in_order(p)
+        if let Some(last) = out.last() {
+            let (a, b) = in_order(last)
+            // where one only ends as the next begins, both stay, if both have a text
+            if from < b || from == b && (a == b || from == to) {
+                let end = if to > b { to } else { b }
+                // it goes the way that the caret's goes, or one that has a text
+                let back = if i == 0 || first != out.len() - 1 && last.0 == last.1 { p.0 > p.1 } else { last.0 > last.1 }
+                out[out.len() - 1] = if back { (end, a) } else { (a, end) }
+                if i == 0 { first = out.len() - 1 }
+                continue
+            }
+        }
+        if i == 0 { first = out.len() }
+        out.push(p)
+    }
+    [out[first]] + out.take(first) + out.skip(first + 1)
+}
+
+// Where a place is after a change that began before it, or there.
+fn carried(p: (Int, Int), old: (Int, Int), new: (Int, Int)) -> (Int, Int) {
+    // what was between is gone
+    if p < old { new } else if p.0 == old.0 { (new.0, new.1 + p.1 - old.1) } else { (p.0 + new.0 - old.0, p.1) }
+}
+
+// Does the same wherever there is a caret, from the last to the first, so that
+// what is still to come is where it was. `does` hears which one it is, by its
+// place in the text.
+fn everywhere(mut self: Draft, does: fn(mut Draft, Int)) {
+    self.once(|mut d: Draft| {
+        if d.more.is_empty() {
+            does(mut d, 0)
+            return
+        }
+        // the last one first, each with whether it is the caret
+        let all = d.spots().with_index().sort_by(|p| in_order(p.1)).reverse()
+        let n = all.len()
+        d.more = []
+        let mut out: List[((Int, Int), (Int, Int))] = []
+        let mut first = 0
+        let mut i = 0
+        while i < n {
+            d.from = all[i].1.0
+            d.to = all[i].1.1
+            let had = d.edits.len()
+            does(mut d, n - 1 - i)
+            if all[i].0 == 0 { first = out.len() }
+            i = i + 1
+            for e in d.edits.skip(had) {
+                let (old, new) = (end_of(e.from, e.gone), end_of(e.from, e.came))
+                let mut j = out.len() - 1
+                while j >= 0 && (new.0 != old.0 || out[j].0.0 <= old.0 || out[j].1.0 <= old.0) {
+                    out[j] = (carried(out[j].0, old, new), carried(out[j].1, old, new))
+                    j = j - 1
+                }
+                // what went took carets along
+                while i < n && in_order(all[i].1).1 > e.from {
+                    if all[i].0 == 0 { first = out.len() }
+                    i = i + 1
+                }
+            }
+            out.push((d.from, d.to))
+        }
+        d.choose([out[first]] + out.take(first).reverse() + out.skip(first + 1).reverse())
+    })
 }
 
 // Has other lines in the place of `n` from `at` on, as one step, with the caret
@@ -140,40 +257,40 @@ fn put_lines(mut self: Draft, from: (Int, Int), to: (Int, Int), came: List[Str],
 pub fn swap_lines(mut self: Draft, at: Int, n: Int, others: List[Str]) {
     if n == 0 && others.is_empty() { return }
     let count = self.lines.len()
-    self.from = (at.min(count - 1), 0)
-    self.to = self.from
-    let end = |i: Int| (i, self.lines[i].len())
-    if n > 0 && others.len() > 0 || n == count {
-        self.put_lines((at, 0), end(at + n - 1), if others.is_empty() { [""] } else { others }, false)
-    } else if at + n < count {
-        self.put_lines((at, 0), (at + n, 0), others + [""], false)
-    } else if n > 0 {
-        self.put_lines(end(at - 1), end(count - 1), [""], false)
-    } else {
-        self.put_lines(end(count - 1), end(count - 1), [""] + others, false)
-    }
+    self.choose([((at.min(count - 1), 0), (at.min(count - 1), 0))])
+    self.once(|mut d: Draft| {
+        let end = |i: Int| (i, d.lines[i].len())
+        if n > 0 && others.len() > 0 || n == count {
+            d.put_lines((at, 0), end(at + n - 1), if others.is_empty() { [""] } else { others }, false)
+        } else if at + n < count {
+            d.put_lines((at, 0), (at + n, 0), others + [""], false)
+        } else if n > 0 {
+            d.put_lines(end(at - 1), end(count - 1), [""], false)
+        } else {
+            d.put_lines(end(count - 1), end(count - 1), [""] + others, false)
+        }
+    })
 }
 
 // Has other lines from a line on, as many as are there now, as one step.
 pub fn redo_lines(mut self: Draft, at: Int, others: List[Str]) {
     if others.is_empty() || at + others.len() > self.lines.len() { return }
     let last = at + others.len() - 1
-    self.put_lines((at, 0), (last, self.lines[last].len()), others, false)
+    self.more = []
+    self.once(|mut d: Draft| d.put_lines((at, 0), (last, d.lines[last].len()), others, false))
 }
 
 pub fn undo(mut self: Draft) {
     let Some(s) = self.done.pop() else { return }
-    let _ = self.swap(s.from, end_of(s.from, s.came), s.gone)
-    self.from = s.was.0
-    self.to = s.was.1
+    for e in s.edits.reverse() { let _ = self.swap(e.from, end_of(e.from, e.came), e.gone) }
+    self.choose(s.was)
     self.undone.push(s)
 }
 
 pub fn redo(mut self: Draft) {
     let Some(s) = self.undone.pop() else { return }
-    let _ = self.swap(s.from, end_of(s.from, s.gone), s.came)
-    self.from = end_of(s.from, s.came)
-    self.to = self.from
+    for e in s.edits { let _ = self.swap(e.from, end_of(e.from, e.gone), e.came) }
+    self.choose(s.now)
     self.done.push({ s with typed: false })
 }
 
@@ -181,10 +298,32 @@ pub fn can_undo(self: Draft) -> Bool { !self.done.is_empty() }
 
 pub fn can_redo(self: Draft) -> Bool { !self.undone.is_empty() }
 
-// Writes a text where the caret is, over what is selected.
+// Writes a text wherever a caret is, over what is selected.
 pub fn write(mut self: Draft, text: Str) {
-    let (from, to) = self.sorted()
-    self.put(from, to, text, text.len() < 5)
+    self.everywhere(|mut d: Draft, _: Int| {
+        let (from, to) = d.sorted()
+        d.put(from, to, text, text.len() < 5)
+    })
+}
+
+// The same with what was copied: if that has a line for each caret, each has its own.
+pub fn paste(mut self: Draft, text: Str) {
+    let whole = text.replace("\r\n", "\n")
+    let some = (if whole.ends_with("\n") { whole.slice(0, whole.len() - 1) } else { whole }).split("\n")
+    if self.more.is_empty() || some.len() != self.more.len() + 1 { return self.write(text) }
+    self.everywhere(|mut d: Draft, i: Int| {
+        let (from, to) = d.sorted()
+        d.put(from, to, some[i], false)
+    })
+}
+
+// Takes away what is selected, or, where nothing is, the lines.
+pub fn cut(mut self: Draft) {
+    if self.spots().all(|p| p.0 == p.1) { return self.drop_lines() }
+    self.everywhere(|mut d: Draft, _: Int| {
+        let (from, to) = d.sorted()
+        d.put(from, to, "", false)
+    })
 }
 
 // What a line is moved in by: a tab, or as many spaces as the file has.
@@ -198,7 +337,20 @@ pub fn unit(self: Draft) -> Str {
     if least == 2 { "  " } else { "    " }
 }
 
+// Every caret to the end of its line.
+pub fn to_ends(mut self: Draft) {
+    self.choose(apart(self.spots().map(|p| {
+        let end = (p.1.0, length(self.lines[p.1.0]))
+        (end, end)
+    })))
+}
+
 pub fn enter(mut self: Draft) {
+    let unit = self.unit()
+    self.everywhere(|mut d: Draft, _: Int| d.enter_here(unit))
+}
+
+fn enter_here(mut self: Draft, unit: Str) {
     let (from, to) = self.sorted()
     let line = self.lines[from.0]
     let before = line.slice(0, from.1)
@@ -207,7 +359,7 @@ pub fn enter(mut self: Draft) {
     let opens = end.ends_with("\{") || end.ends_with("[") || end.ends_with("(")
     let after = self.lines[to.0].slice(to.1, self.lines[to.0].len()).trim()
     let closes = after.starts_with("\}") || after.starts_with("]") || after.starts_with(")")
-    let more = if opens || end.ends_with(":") { self.unit() } else { "" }
+    let more = if opens || end.ends_with(":") { unit } else { "" }
     if opens && closes {
         // the closing one goes on a line of its own
         self.put(from, to, "\n{lead}{more}\n{lead}", false)
@@ -222,6 +374,11 @@ pub fn enter(mut self: Draft) {
 // Takes away what is selected, or else a letter, a word ("word") or what is
 // left of the line ("line"), after the caret or before it.
 pub fn erase(mut self: Draft, what: Str, by: Int) {
+    let n = self.unit().len()
+    self.everywhere(|mut d: Draft, _: Int| d.erase_here(what, by, n))
+}
+
+fn erase_here(mut self: Draft, what: Str, by: Int, n: Int) {
     let (from, to) = self.sorted()
     if from != to {
         self.put(from, to, "", false)
@@ -239,102 +396,135 @@ pub fn erase(mut self: Draft, what: Str, by: Int) {
         (line, match what {
             "word" => word_end(b, at, by),
             "line" => if by < 0 { 0 } else { b.len() },
-            _ => {
-                // in the room before a line, as much as Tab puts there
-                let n = self.unit().len()
-                if by < 0 && n > 1 && at % n == 0 && b.slice(0, at).to_str().trim() == "" { at - n } else { letter_by(b, at, by) }
-            },
+            // in the room before a line, as much as Tab puts there
+            _ => if by < 0 && n > 1 && at % n == 0 && b.slice(0, at).to_str().trim() == "" { at - n } else { letter_by(b, at, by) },
         })
     }
     if by < 0 { self.put(there, self.to, "", false) } else { self.put(self.to, there, "", false) }
 }
 
 // The lines that are selected, not one the selection only touches the start of.
-fn block(self: Draft) -> (Int, Int) {
-    let (from, to) = self.sorted()
+fn block(p: ((Int, Int), (Int, Int))) -> (Int, Int) {
+    let (from, to) = in_order(p)
     (from.0, if to.0 > from.0 && to.1 == 0 { to.0 - 1 } else { to.0 })
 }
 
-// Puts others in the place of whole lines, and keeps the selection about
+// The same for all that is selected, from the text's start. Lines that follow
+// one another are together.
+fn blocks(self: Draft) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    for (first, last) in self.spots().map(|p| block(p)).sort() {
+        if let Some((a, b)) = out.last() && first <= b + 1 { out[out.len() - 1] = (a, b.max(last)) } else { out.push((first, last)) }
+    }
+    out
+}
+
+fn each_block(mut self: Draft, does: fn(mut Draft, Int, Int)) {
+    self.once(|mut d: Draft| {
+        for (first, last) in d.blocks().reverse() { does(mut d, first, last) }
+    })
+}
+
+// Puts others in the place of whole lines, and keeps what is selected about
 // where it was, by how many lines further.
 fn relined(mut self: Draft, first: Int, last: Int, lines: List[Str], by: Int) {
-    let (from, to) = (self.from, self.to)
-    let old = |p: (Int, Int)| if p.0 >= first && p.0 <= last { self.lines[p.0].len() } else { -1 }
-    let (a, b) = (old(from), old(to))
+    let was = self.spots()
+    let old = part(self.lines, first, last + 1).map(|l| l.len())
+    let further = lines.len() - old.len()
     self.put((first, 0), (last, self.lines[last].len()), lines.map(|l| l.slice(0, length(l))).join("\n") + (if self.lines[last].ends_with("\r") { "\r" } else { "" }), false)
     let all = self.lines
-    let moved = |p: (Int, Int), was: Int| {
+    let moved = |p: (Int, Int), below: Int| {
+        if p.0 < first { return p }
+        if p.0 > last { return ((p.0 + below).min(all.len() - 1), p.1) }
         let line = (p.0 + by).max(0).min(all.len() - 1)
         // from the line's end the place is the same
-        let more = if was < 0 || by != 0 || p.1 == 0 { 0 } else { all[line].len() - was }
+        let more = if by != 0 || p.1 == 0 { 0 } else { all[line].len() - old[p.0 - first] }
         (line, (p.1 + more).max(0).min(length(all[line])))
     }
-    self.from = moved(from, a)
-    self.to = moved(to, b)
+    self.choose(was.map(|p| {
+        // one of these lines can end where the line after them begins
+        let below = if in_order(p).0.0 >= first && in_order(p).0.0 <= last { by } else { further }
+        (moved(p.0, below), moved(p.1, below))
+    }))
 }
 
 pub fn tab(mut self: Draft, back: Bool) {
     let unit = self.unit()
-    let (first, last) = self.block()
-    if !back && first == last {
+    if !back && self.spots().all(|p| block(p).0 == block(p).1) {
         // up to the next stop
-        let at = self.sorted().0.1
-        self.write(if unit == "\t" { unit } else { unit.slice(0, unit.len() - at % unit.len()) })
+        self.everywhere(|mut d: Draft, _: Int| {
+            let (from, to) = d.sorted()
+            d.put(from, to, if unit == "\t" { unit } else { unit.slice(0, unit.len() - from.1 % unit.len()) }, true)
+        })
         return
     }
-    self.relined(first, last, part(self.lines, first, last + 1).map(|l| if back {
+    self.each_block(|mut d: Draft, first: Int, last: Int| d.relined(first, last, part(d.lines, first, last + 1).map(|l| if back {
         if l.starts_with("\t") { l.slice(1, l.len()) } else { l.slice(blank(l).min(unit.len()), l.len()) }
-    } else if l.trim() == "" { l } else { unit + l }), 0)
+    } else if l.trim() == "" { l } else { unit + l }), 0))
 }
 
 // Moves the lines one up or down.
 pub fn shift(mut self: Draft, by: Int) {
-    let (first, last) = self.block()
-    if first + by < 0 || last + by >= self.lines.len() { return }
-    let some = part(self.lines, first, last + 1)
-    if by < 0 {
-        self.relined(first - 1, last, some + [self.lines[first - 1]], by)
-    } else {
-        self.relined(first, last + 1, [self.lines[last + 1]] + some, by)
-    }
+    self.each_block(|mut d: Draft, first: Int, last: Int| {
+        if first + by < 0 || last + by >= d.lines.len() { return }
+        let some = part(d.lines, first, last + 1)
+        if by < 0 {
+            d.relined(first - 1, last, some + [d.lines[first - 1]], by)
+        } else {
+            d.relined(first, last + 1, [d.lines[last + 1]] + some, by)
+        }
+    })
 }
 
 // Writes the lines a second time, and goes to the upper or the lower ones.
 pub fn double(mut self: Draft, by: Int) {
-    let (first, last) = self.block()
-    let some = part(self.lines, first, last + 1)
-    self.relined(first, last, some + some, if by > 0 { some.len() } else { 0 })
+    self.each_block(|mut d: Draft, first: Int, last: Int| {
+        let some = part(d.lines, first, last + 1)
+        d.relined(first, last, some + some, if by > 0 { some.len() } else { 0 })
+    })
 }
 
 pub fn drop_lines(mut self: Draft) {
-    let (first, last) = self.block()
-    let at = self.to.1
-    if last + 1 < self.lines.len() {
-        self.put((first, 0), (last + 1, 0), "", false)
-    } else if first > 0 {
-        self.put((first - 1, length(self.lines[first - 1])), (last, self.lines[last].len()), "", false)
-    } else {
-        self.put((0, 0), (last, self.lines[last].len()), "", false)
-    }
-    let line = first.min(self.lines.len() - 1)
-    self.from = (line, at.min(length(self.lines[line])))
-    self.to = self.from
+    self.once(|mut d: Draft| {
+        let all = d.blocks()
+        let was = d.spots()
+        for (first, last) in all.reverse() {
+            if last + 1 < d.lines.len() {
+                d.put((first, 0), (last + 1, 0), "", false)
+            } else if first > 0 {
+                d.put((first - 1, length(d.lines[first - 1])), (last, d.lines[last].len()), "", false)
+            } else {
+                d.put((0, 0), (last, d.lines[last].len()), "", false)
+            }
+        }
+        // a caret for each, at the column it had
+        let mut gone = 0
+        let mut out: List[((Int, Int), (Int, Int))] = []
+        let mut main = 0
+        for (i, (first, last)) in all.with_index() {
+            let line = (first - gone).min(d.lines.len() - 1)
+            if was[0].1.0 >= first && block(was[0]).0 <= last { main = i }
+            let mine = if main == i { was[0] } else { was.find(|p| block(p).0 >= first && block(p).0 <= last) ?? was[0] }
+            let at = (line, mine.1.1.min(length(d.lines[line])))
+            out.push((at, at))
+            gone = gone + last - first + 1
+        }
+        d.choose([out[main]] + out.take(main) + out.skip(main + 1))
+    })
 }
 
 // Makes the lines comments, or no more if all of them are.
 pub fn comment(mut self: Draft, sign: Str) {
-    let (first, last) = self.block()
-    let some = part(self.lines, first, last + 1)
-    let full = some.filter(|l| l.trim() != "")
+    let full = self.blocks().flat_map(|b| part(self.lines, b.0, b.1 + 1)).filter(|l| l.trim() != "")
     if sign == "" || full.is_empty() { return }
     let off = full.all(|l| l.trim().starts_with(sign))
     let least = full.map(|l| blank(l)).min() ?? 0
-    self.relined(first, last, some.map(|l| {
+    self.each_block(|mut d: Draft, first: Int, last: Int| d.relined(first, last, part(d.lines, first, last + 1).map(|l| {
         if l.trim() == "" { return l }
         if !off { return "{l.slice(0, least)}{sign} {l.slice(least, l.len())}" }
         let rest = l.slice(blank(l) + sign.len(), l.len())
         l.slice(0, blank(l)) + (if rest.starts_with(" ") { rest.slice(1, rest.len()) } else { rest })
-    }), 0)
+    }), 0))
 }
 
 // ---------- tests ----------
@@ -424,7 +614,12 @@ test "any steps can be taken back" (rand: Rand) {
             }
             d.from = spot(rand)
             d.to = if rand.int(0, 2) == 0 { d.from } else { spot(rand) }
-            match rand.int(0, 11) {
+            d.more = apart([(d.from, d.to)] + (0..<rand.int(0, 5)).map(|_| {
+                let p = spot(rand)
+                (p, if rand.int(0, 2) == 0 { p } else { spot(rand) })
+            })).skip(1)
+            d.choose(apart(d.spots()))
+            match rand.int(0, 13) {
                 0 => d.write("x"),
                 1 => d.write("one\ntwo"),
                 2 => d.enter(),
@@ -435,9 +630,13 @@ test "any steps can be taken back" (rand: Rand) {
                 7 => d.shift(-1),
                 8 => d.double(1),
                 9 => d.comment("#"),
+                10 => d.paste("p\nq"),
+                11 => d.cut(),
                 _ => d.drop_lines(),
             }
-            assert(d.lines.len() > 0 && d.to.0 < d.lines.len() && d.to.1 <= length(d.lines[d.to.0]))
+            let all = d.spots()
+            assert(all.all(|p| [p.0, p.1].all(|x| x.0 >= 0 && x.0 < d.lines.len() && x.1 >= 0 && x.1 <= length(d.lines[x.0]))))
+            assert_eq(apart(all), all)
         }
         let end = d.lines
         while d.can_undo() { d.undo() }
@@ -462,4 +661,103 @@ test "lines in the place of others" for (at, n, others, want) in [
     assert_eq(d.lines.join("|"), want)
     d.undo()
     assert_eq(d.lines.join("|"), "a|b|c")
+}
+
+// Texts with "|" where carets are, and "<" and ">" around what is selected.
+fn marked(text: Str) -> Draft {
+    let mut all: List[((Int, Int), (Int, Int))] = []
+    let mut lines: List[Str] = []
+    let mut begun = (0, 0)
+    for (i, line) in text.split("\n").with_index() {
+        let mut out = ""
+        for c in line.chars() {
+            let here = (i, out.len())
+            match "{c}" {
+                "|" => all.push((here, here)),
+                "<" => { begun = here },
+                ">" => all.push((begun, here)),
+                _ => { out = "{out}{c}" },
+            }
+        }
+        lines.push(out)
+    }
+    let mut d = draft(lines)
+    d.choose(all)
+    d
+}
+
+fn shown(d: Draft) -> Str {
+    let mut lines = d.lines
+    for (from, to) in d.spots().map(|p| in_order(p)).sort().reverse() {
+        let put = |line: Str, at: Int, sign: Str| line.slice(0, at) + sign + line.slice(at, line.len())
+        if from == to { lines[to.0] = put(lines[to.0], to.1, "|") } else {
+            lines[to.0] = put(lines[to.0], to.1, ">")
+            lines[from.0] = put(lines[from.0], from.1, "<")
+        }
+    }
+    lines.join("\n")
+}
+
+test "several carets" for (what, before, after) in [
+    ("x", "a|b\nc|d", "ax|b\ncx|d"),
+    ("x", "a|b|c|", "ax|bx|cx|"),
+    ("x", "<ab>c<d>", "x|cx|"),
+    ("back", "a|b|\n|c", "|c"),
+    ("back", "ab|c<de>f|", "a|c||"),
+    ("word back", "one two| th|ree", "one | |ree"),
+    ("word back", "ab|cd|e", "|e"),
+    ("word", "a|bc|d e", "a| e"),
+    ("enter", "  a|b|c", "  a\n  |b\n  |c"),
+    ("tab", "a|\n  b|", "a |\n  b |"),
+    ("indent", "<a\nb>\nc\nd|", "<    a\n    b>\nc\n    d|"),
+    ("up", "a\nb|\nc\nd|", "b|\na\nd|\nc"),
+    ("down", "a|\nb|\nc\nd", "c\na|\nb|\nd"),
+    ("double", "a|\nb\nc|", "a\na|\nb\nc\nc|"),
+    ("drop", "a|b\nc\nd|e\nf", "c|\nf|"),
+    ("drop", "ab|\ncd\nef|", "cd||"),
+    ("comment", "a|\nb\n# c|", "# a|\nb\n# # c|"),
+    ("comment", "# a|\nb\n# |c|", "a|\nb\n|c|"),
+    ("paste", "a|\nb|", "a1|\nb2|"),
+    ("cut", "<a>b|c<d>", "|b|c|"),
+    ("ends", "|ab\n|cd|e", "ab|\ncde|"),
+] {
+    let mut d = marked(before)
+    match what {
+        "x" => d.write("x"),
+        "back" => d.erase("", -1),
+        "word back" => d.erase("word", -1),
+        "word" => d.erase("word", 1),
+        "enter" => d.enter(),
+        "tab" | "indent" => d.tab(false),
+        "up" => d.shift(-1),
+        "down" => d.shift(1),
+        "double" => d.double(1),
+        "drop" => d.drop_lines(),
+        "comment" => d.comment("#"),
+        "paste" => d.paste("1\n2\n"),
+        "cut" => d.cut(),
+        _ => d.to_ends(),
+    }
+    // places that came together are one
+    let mut want = after
+    while want.contains("||") { want = want.replace("||", "|") }
+    assert_eq(shown(d), want)
+    let now = d.spots()
+    if what == "ends" { return }
+    d.undo()
+    assert_eq(shown(d), before)
+    d.redo()
+    assert_eq(d.spots(), now)
+}
+
+test "what is typed at several carets is one step a word" {
+    let mut d = marked("a|\nb|, c|")
+    for c in ["o", "n", "e", " ", "t"] { d.write(c) }
+    assert_eq(shown(d), "aone t|\nbone t|, cone t|")
+    d.undo()
+    assert_eq(shown(d), "aone|\nbone|, cone|")
+    d.undo()
+    assert_eq((shown(d), d.can_undo()), ("a|\nb|, c|", false))
+    d.redo()
+    assert_eq(shown(d), "aone|\nbone|, cone|")
 }
