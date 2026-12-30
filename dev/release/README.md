@@ -5,11 +5,11 @@ Apple, a cask in the Homebrew tap that installs and updates the same image, and
 a `.deb` and a tarball for Linux, on amd64 and arm64.
 
 ```sh
-git tag v0.18.0 && git push origin v0.18.0       # `version` in limen.toml
+git tag v0.19.0 && git push origin v0.19.0       # `version` in limen.toml
 gh release download v0.9.30 --repo AlfonsoCampodonico/homebrew-limen --pattern '*.deb' --dir dist
 sh dev/release/linux.sh                          # Docker; dist/*.deb and dist/*.tar.gz
 SIGN="Developer ID Application: …" sh dev/release/macos.sh    # dist/*.dmg
-$EDITOR dist/notes-0.18.0.md
+$EDITOR dist/notes-0.19.0.md
 sh dev/release/publish.sh                        # shows what it would do
 sh dev/release/publish.sh --yes                  # the GitHub release and the cask
 ```
@@ -21,7 +21,7 @@ and the line above then.
 Then the `.deb`s go to Limen's apt repository, from limen-lang:
 
 ```sh
-LIMEN_APT_DIST=PATH/TO/limen-code/dist dev/release/apt.sh --package limen-code 0.18.0
+LIMEN_APT_DIST=PATH/TO/limen-code/dist dev/release/apt.sh --package limen-code 0.19.0
 ```
 
 Everything before `publish.sh --yes` stays on the machine, but for what Apple's
